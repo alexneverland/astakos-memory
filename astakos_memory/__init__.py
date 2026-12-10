@@ -1,0 +1,617 @@
+"""Astakos Memory — Production-hardened Hermes MemoryProvider plugin."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+import json
+import logging
+import os
+from pathlib import Path
+import sys
+import threading
+from typing import Any, Dict, List, Optional
+
+from .authz import (
+    AccessContext,
+    canonical_profile_id,
+    normalize_visibility,
+    resolve_verified_channel,
+)
+from .curator import AstakosCurator, CuratorConfig, LLMCallable
+from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
+from .gates import select_prefetch_facts
+from .store import AstakosStore
+from .text_norm import contains_secret, redact_secrets, should_skip_prefetch
+
+logger = logging.getLogger(__name__)
+
+# Strict Hermes import: fail loudly if running inside an incompatible Hermes host!
+# Fall back ONLY when `agent` is completely absent (isolated offline unit test runner).
+try:
+    from agent.memory_provider import (  # type: ignore
+        MemoryProvider,
+        RecallStatus,
+        is_trivial_prompt,
+    )
+    _HERMES_HOST_PRESENT = True
+except ModuleNotFoundError as _imp_err:
+    if _imp_err.name not in {"agent", "agent.memory_provider"} or "agent" in sys.modules:
+        raise
+    _HERMES_HOST_PRESENT = False
+
+    @dataclass(frozen=True)
+    class RecallStatus:  # type: ignore[no-redef]
+        provider_label: str
+        count: int
+        glyph: str = "🦞"
+
+    def is_trivial_prompt(text: Optional[str]) -> bool:
+        return not (text or "").strip()
+
+    class MemoryProvider(ABC):  # type: ignore[no-redef]
+        pre_compress_checkpoint_api_version = 1
+
+        @property
+        @abstractmethod
+        def name(self) -> str: ...
+        @abstractmethod
+        def is_available(self) -> bool: ...
+        @abstractmethod
+        def initialize(self, session_id: str, **kwargs) -> None: ...
+        @abstractmethod
+        def get_tool_schemas(self) -> list[dict[str, Any]]: ...
+
+
+def _schema(name: str, description: str, properties: Dict[str, Any], required: tuple = ()) -> Dict[str, Any]:
+    return {
+        "name": name,
+        "description": description,
+        "parameters": {"type": "object", "properties": properties, "required": list(required)},
+    }
+
+
+def _prop(desc: str, typ: str = "string", **extra) -> Dict[str, Any]:
+    return {"type": typ, "description": desc, **extra}
+
+
+_TOOL_SCHEMAS: List[Dict[str, Any]] = [
+    _schema(
+        "astakos_remember",
+        "Save or update a structured atomic fact in long-term memory (never raw transcripts or secrets).",
+        {
+            "content": _prop("Self-contained declarative fact to store."),
+            "slot_key": _prop("Optional canonical key (e.g. 'codex.fallback_model') for updates."),
+            "entity": _prop("Primary entity."),
+            "attribute": _prop("Attribute name (e.g. 'port', 'version', 'schedule')."),
+            "domain": _prop("Optional functional domain tag."),
+            "memory_type": _prop("fact|preference|decision|event|procedure|relationship|temporary_state"),
+            "visibility": _prop("'global' (default), 'session', or 'user_private'.", enum=["global", "session", "user_private"]),
+            "applicable_channel": _prop("Optional channel where this fact applies (telegram|whatsapp|desktop|discord|slack|signal)."),
+            "importance": _prop("Importance 0.0-1.0 (default 0.8).", "number"),
+            "replaces_id": _prop("Optional ID of an older active fact superseded by this update."),
+        },
+        ("content",),
+    ),
+    _schema(
+        "astakos_recall",
+        "Search authorized active durable facts using multilingual semantic + FTS5 hybrid recall.",
+        {
+            "query": _prop("What to search for (Greek, Greeklish, or English)."),
+            "limit": _prop("Max results (default 5, max 15).", "integer"),
+        },
+        ("query",),
+    ),
+    _schema(
+        "astakos_forget",
+        "Soft-forget an authorized active memory by ID (preserves audit trail).",
+        {
+            "fact_id": _prop("Fact ID to forget."),
+            "reason": _prop("Optional short reason."),
+        },
+        ("fact_id",),
+    ),
+    _schema(
+        "astakos_history",
+        "Inspect historical (superseded & archived) and active authorized versions of a fact or slot.",
+        {
+            "query": _prop("Topic, keywords, or question."),
+            "slot_key": _prop("Optional canonical slot_key."),
+            "entity": _prop("Optional entity filter."),
+            "limit": _prop("Max history entries (default 8).", "integer"),
+        },
+    ),
+    _schema(
+        "astakos_merge",
+        "Safely merge >=2 compatible active facts into one unified fact, keeping full supersession lineage.",
+        {
+            "source_ids": {"type": "array", "items": {"type": "string"}, "description": "List of >=2 active fact IDs."},
+            "content": _prop("Unified self-contained fact preserving all non-conflicting details."),
+            "slot_key": _prop("Optional canonical slot_key."),
+            "entity": _prop("Primary entity."),
+            "attribute": _prop("Combined attribute label."),
+            "domain": _prop("Optional functional domain tag."),
+            "applicable_channel": _prop("Optional channel if all fragments share that channel."),
+            "importance": _prop("Importance 0.0-1.0 (default 0.85).", "number"),
+        },
+        ("source_ids", "content"),
+    ),
+    _schema(
+        "astakos_archive_stale",
+        "Soft-archive old low-importance facts with zero recalls (VIP >= 0.8 protected).",
+        {
+            "older_than_days": _prop("Age threshold in days (default 30).", "integer"),
+            "max_importance": _prop("Max importance ceiling (default 0.5).", "number"),
+            "dry_run": _prop("If true, preview count without archiving.", "boolean"),
+        },
+    ),
+    _schema(
+        "astakos_stats",
+        "Return sanitized memory & retrieval diagnostics (counts, cache hit ratio, integrity status).",
+        {},
+    ),
+]
+
+
+class AstakosMemoryProvider(MemoryProvider):
+    """Per-agent Hermes MemoryProvider with isolated profile binding, strict authz, and serialized writes."""
+
+    pre_compress_checkpoint_api_version = 1
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._closed = False
+        self._store: Optional[AstakosStore] = None
+        self._curator: Optional[AstakosCurator] = None
+        self._embedder: Optional[Embedder] = None
+        self._owns_embedder = False
+        self._ctx: Optional[AccessContext] = None
+        self._default_visibility: str = "global"
+        self._last_recall_status: Optional[RecallStatus] = None
+        self._hermes_home: Optional[Path] = None
+        self._previous_assistant_by_session: Dict[str, str] = {}
+        self._session_flags: Dict[str, Any] = {}
+
+    @property
+    def name(self) -> str:
+        return "astakos-memory"
+
+    def is_available(self) -> bool:
+        try:
+            import sqlite3  # noqa: F401
+            import fastembed  # noqa: F401
+            import numpy  # noqa: F401
+            return True
+        except Exception:
+            return False
+
+    def initialize(self, session_id: str, **kwargs) -> None:
+        raw_home = kwargs.get("hermes_home") or os.environ.get("HERMES_HOME") or ""
+        if not raw_home:
+            raw_home = str(Path.home() / ".hermes")
+        home_path = Path(raw_home)
+        prof_id = canonical_profile_id(home_path)
+        self._hermes_home = home_path
+
+        platform = str(kwargs.get("platform") or "").strip().lower()
+        gsk = str(kwargs.get("gateway_session_key") or "").strip()
+        agent_ctx = str(kwargs.get("agent_context") or "primary").strip().lower()
+        agent_id = str(kwargs.get("agent_identity") or "primary").strip()
+        user_id = str(kwargs.get("user_id") or kwargs.get("user_id_alt") or "").strip()
+        actual_sid = str(session_id or "").strip()
+
+        self._ctx = AccessContext(
+            profile_id=prof_id,
+            agent_identity=agent_id,
+            user_id=user_id,
+            session_id=actual_sid,
+            gateway_session_key=gsk,
+            origin_channel=platform,
+            verified_channel=resolve_verified_channel(platform, gsk),
+            agent_context=agent_ctx,
+            is_multiplexed=bool(kwargs.get("is_multiplexed", False)),
+        )
+        self._default_visibility = normalize_visibility(kwargs.get("default_visibility"), kwargs.get("default_scope"))
+
+        # Load profile-specific non-secret plugin config if present
+        cfg_file = home_path / "astakos_memory" / "config.json"
+        file_cfg: Dict[str, Any] = {}
+        if cfg_file.exists():
+            try:
+                file_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            except Exception:
+                file_cfg = {}
+
+        db_path = Path(kwargs["db_path"]) if kwargs.get("db_path") else (home_path / "astakos_memory" / "astakos_memory.db")
+        cache_dir = Path(kwargs["cache_dir"]) if kwargs.get("cache_dir") else (home_path / "cache" / "fastembed")
+        cache_db = db_path.parent / "embeddings_cache.db"
+        model_name = str(kwargs.get("model_name") or file_cfg.get("model_name") or DEFAULT_MODEL)
+        local_only = bool(kwargs.get("local_files_only", file_cfg.get("local_files_only", False)))
+        use_vec = bool(kwargs.get("use_sqlite_vec", file_cfg.get("use_sqlite_vec", False)))
+
+        embedder: Optional[Embedder] = kwargs.get("embedder")
+        if embedder is None:
+            embedder = FastEmbedMultilingualEmbedder(
+                model_name=model_name,
+                cache_dir=cache_dir,
+                cache_db_path=cache_db,
+                local_files_only=local_only,
+            )
+            self._owns_embedder = True
+        else:
+            self._owns_embedder = False
+
+        self._embedder = embedder
+        self._store = AstakosStore(db_path, embedder, profile_id=prof_id, use_sqlite_vec=use_vec)
+        curator_cfg = CuratorConfig(
+            provider=str(kwargs.get("curator_provider") or file_cfg.get("curator_provider") or "openai-codex"),
+            model=str(kwargs.get("curator_model") or file_cfg.get("curator_model") or "gpt-6.2-sol"),
+            allow_fallback=bool(kwargs.get("allow_fallback", file_cfg.get("allow_fallback", False))),
+        )
+        self._curator = AstakosCurator(self._store, llm_fn=kwargs.get("llm_fn"), config=curator_cfg)
+        self._closed = False
+        self._last_recall_status = None
+        self._session_flags = {
+            "resumed": bool(kwargs.get("resumed", False)),
+            "message_count": int(kwargs.get("message_count", 0) or 0),
+            "parent_session_id": str(kwargs.get("parent_session_id") or ""),
+        }
+
+    def _turn_ctx(self, *, session_id: str = "", turn_author: Optional[Dict[str, Any]] = None) -> AccessContext:
+        assert self._ctx is not None
+        sid = str(session_id or "").strip() or self._ctx.session_id
+        uid = self._ctx.user_id
+        if isinstance(turn_author, dict) and turn_author.get("id") is not None:
+            uid = str(turn_author.get("id") or "").strip()
+        return self._ctx.with_turn(session_id=sid, user_id=uid)
+
+    def identity_signature(self) -> Dict[str, Any]:
+        if self._ctx is None:
+            return {"astakos_provider": self.name}
+        return {
+            "astakos_profile": canonical_entity_id_safe(self._ctx.profile_id),
+            "astakos_agent": self._ctx.agent_identity,
+        }
+
+    def backup_paths(self) -> List[str]:
+        return []  # Everything lives under $HERMES_HOME/astakos_memory/
+
+    def get_config_schema(self) -> List[Dict[str, Any]]:
+        return [
+            {"key": "curator_provider", "description": "Curator LLM provider", "default": "openai-codex", "type": "text"},
+            {"key": "curator_model", "description": "Curator LLM model", "default": "gpt-6.2-sol", "type": "text"},
+            {"key": "allow_fallback", "description": "Allow fallback LLM providers on outage", "default": False, "type": "boolean"},
+            {"key": "local_files_only", "description": "Use local cached MPNet ONNX only", "default": True, "type": "boolean"},
+            {"key": "use_sqlite_vec", "description": "Optional sqlite-vec index", "default": False, "type": "boolean"},
+        ]
+
+    def save_config(self, values: Dict[str, Any], hermes_home: str) -> None:
+        target = Path(hermes_home) / "astakos_memory" / "config.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        allowed = {f["key"] for f in self.get_config_schema()}
+        clean = {k: values[k] for k in values if k in allowed and not contains_secret(str(values[k]))}
+        target.write_text(json.dumps(clean, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def read_config_fields(self, hermes_home: str) -> Dict[str, Any]:
+        target = Path(hermes_home) / "astakos_memory" / "config.json"
+        vals: Dict[str, Any] = {}
+        if target.exists():
+            try:
+                vals = json.loads(target.read_text(encoding="utf-8"))
+            except Exception:
+                vals = {}
+        placeholders = {f["key"]: str(f["default"]) for f in self.get_config_schema()}
+        return {"values": vals, "placeholders": placeholders}
+
+    def system_prompt_block(self) -> str:
+        if self._closed or not self._store or not self._ctx or not self._ctx.is_primary_context:
+            return ""
+        return (
+            "# Astakos Memory\n"
+            "Structured long-term memory storing curated atomic facts (never raw chat transcripts or secrets). "
+            "Use `astakos_recall` for active facts, `astakos_remember` for durable facts/updates, "
+            "`astakos_merge` to combine fragments safely, `astakos_forget` to retire wrong memories, "
+            "and `astakos_history` for superseded or archived history."
+        )
+
+    def recall_status(self) -> Optional[RecallStatus]:
+        return self._last_recall_status
+
+    def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
+        del turn_number, message
+        if self._closed or self._ctx is None:
+            return
+        with self._lock:
+            plat = str(kwargs.get("platform") or self._ctx.origin_channel or "").strip().lower()
+            aid = kwargs.get("author_id")
+            uid = str(aid).strip() if aid is not None else self._ctx.user_id
+            gsk = str(kwargs.get("caller_gsk") or self._ctx.gateway_session_key or "").strip()
+            self._ctx = self._ctx.with_turn(user_id=uid, caller_gsk=gsk, origin_channel=plat)
+
+    def prefetch(self, query: str, *, session_id: str = "") -> str:
+        with self._lock:
+            self._last_recall_status = None
+            if self._closed or not self._store or not self._ctx or not self._ctx.is_primary_context:
+                return ""
+            tctx = self._turn_ctx(session_id=session_id)
+        if is_trivial_prompt(query) or should_skip_prefetch(query):
+            return ""
+
+        candidates, norm_query = self._store.search_active(query, ctx=tctx, top_k=16)
+        if not candidates:
+            return ""
+
+        candidates = self._store.expand_structured_relationships(query, candidates, ctx=tctx)
+        ents, alias_map = self._store.active_entities_and_aliases(ctx=tctx)
+        selected, _ = select_prefetch_facts(
+            query,
+            candidates,
+            ctx=tctx,
+            verified_session_channel=tctx.verified_channel,
+            normalized_query=norm_query,
+            extra_entities=ents,
+            alias_map=alias_map,
+            limit=5,
+        )
+        if not selected:
+            return ""
+
+        self._store.mark_recalled([f["id"] for f in selected], ctx=tctx)
+        with self._lock:
+            self._last_recall_status = RecallStatus("Astakos Memory", len(selected), glyph="🦞")
+
+        lines = ["## Astakos Memory"]
+        for f in selected:
+            ts = (f.get("updated_at") or "")[:16]
+            imp = float(f.get("importance") or 0.7)
+            tags = [f"imp {imp:.2f}"]
+            if f.get("applicable_channel"):
+                tags.append(f"channel={f['applicable_channel']}")
+            vis = f.get("visibility") or "global"
+            if vis != "global":
+                tags.append(f"vis={vis}")
+            lines.append(f"  [{ts}] ({', '.join(tags)}) {f['content']}")
+        return "\n".join(lines)
+
+    def sync_turn(
+        self,
+        user_content: str,
+        assistant_content: str,
+        *,
+        session_id: str = "",
+        messages: Optional[list[dict[str, Any]]] = None,
+        turn_author: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Runs serialized inside Hermes's MemoryManager worker (no unbounded ad-hoc threads)."""
+        del messages
+        with self._lock:
+            if self._closed or not self._curator or not self._ctx or not self._ctx.is_primary_context:
+                return
+            tctx = self._turn_ctx(session_id=session_id, turn_author=turn_author)
+            prev_asst = self._previous_assistant_by_session.get(tctx.session_id, "")
+            self._previous_assistant_by_session[tctx.session_id] = str(assistant_content or "")[:800]
+
+        with self._write_lock:
+            with self._lock:
+                if self._closed or self._curator is None:
+                    return
+            try:
+                self._curator.curate_turn(
+                    user_content,
+                    assistant_content,
+                    ctx=tctx,
+                    origin_channel=tctx.origin_channel,
+                    default_scope=self._default_visibility,
+                    previous_assistant_text=prev_asst,
+                )
+            except Exception as exc:
+                logger.warning("Astakos sync_turn error: %s", type(exc).__name__)
+
+    def on_session_switch(
+        self,
+        new_session_id: str,
+        *,
+        parent_session_id: str = "",
+        reset: bool = False,
+        rewound: bool = False,
+        **kwargs,
+    ) -> None:
+        del kwargs
+        with self._lock:
+            if self._closed or self._ctx is None:
+                return
+            old_sid = self._ctx.session_id
+            if reset and old_sid:
+                self._previous_assistant_by_session.pop(old_sid, None)
+            if rewound and old_sid:
+                self._previous_assistant_by_session.pop(old_sid, None)
+            self._ctx = self._ctx.with_turn(session_id=str(new_session_id or old_sid).strip())
+            self._session_flags = {
+                "parent_session_id": str(parent_session_id or ""),
+                "reset": bool(reset),
+                "rewound": bool(rewound),
+            }
+            self._last_recall_status = None
+
+    def on_session_end(self, messages: list[dict[str, Any]]) -> None:
+        del messages
+        with self._lock:
+            self._last_recall_status = None
+
+    def on_pre_compress(self, messages: list[dict[str, Any]], **kwargs) -> str:
+        del kwargs
+        with self._lock:
+            if self._closed or not self._store or not self._ctx or not messages:
+                return ""
+            tctx = self._turn_ctx()
+        recent_user = next(
+            (str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user" and m.get("content")),
+            "",
+        )
+        if not recent_user or contains_secret(recent_user):
+            return ""
+        hits, _ = self._store.search_active(recent_user, ctx=tctx, top_k=3)
+        if not hits:
+            return ""
+        return "Active Astakos facts: " + " | ".join(redact_secrets(h["content"]) for h in hits)
+
+    def get_tool_schemas(self) -> list[dict[str, Any]]:
+        return list(_TOOL_SCHEMAS)
+
+    def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
+        with self._lock:
+            if self._closed or not self._store or not self._ctx:
+                return json.dumps({"error": "AstakosMemoryProvider unavailable"})
+            # P0.1 Verify caller profile matches bound provider profile
+            caller_home = kwargs.get("hermes_home")
+            if caller_home and canonical_profile_id(caller_home) != self._ctx.profile_id:
+                return json.dumps({"error": "Cross-profile memory tool call denied"})
+            # NEVER allow LLM tool args to switch session_id to an arbitrary foreign session!
+            tctx = self._turn_ctx()
+
+        if tool_name == "astakos_remember":
+            content = str(args.get("content") or "").strip()
+            slot_key = str(args.get("slot_key") or "").strip()
+            replaces_id = args.get("replaces_id")
+            req_vis = normalize_visibility(args.get("visibility"), args.get("scope") or self._default_visibility)
+            common = dict(
+                ctx=tctx,
+                slot_key=slot_key,
+                entity=str(args.get("entity") or ""),
+                attribute=str(args.get("attribute") or ""),
+                domain=str(args.get("domain") or ""),
+                memory_type=str(args.get("memory_type") or "fact"),
+                visibility=req_vis,
+                applicable_channel=args.get("applicable_channel"),
+                origin_channel=tctx.origin_channel,
+                importance=float(args.get("importance", 0.8)),
+                source="tool",
+            )
+            with self._write_lock:
+                if replaces_id or (slot_key and args.get("replaces_id") is not None):
+                    res = self._store.update_fact(content, replaces_id=replaces_id, **common)
+                elif slot_key and self._store.history(ctx=tctx, slot_key=slot_key, limit=1):
+                    # Try update ONLY when caller has an active matching slot; otherwise add
+                    active_slot = [f for f in self._store.list_active(ctx=tctx) if f.get("slot_key") == slot_key]
+                    if active_slot and str(args.get("memory_type") or "fact") not in {"event", "preference", "temporary_state"}:
+                        res = self._store.update_fact(content, **common)
+                    else:
+                        res = self._store.add_fact(content, **common)
+                else:
+                    res = self._store.add_fact(content, **common)
+            return json.dumps(res, ensure_ascii=False)
+
+        if tool_name == "astakos_recall":
+            query = str(args.get("query") or "").strip()
+            limit = max(1, min(15, int(args.get("limit", 5))))
+            cands, _ = self._store.search_active(query, ctx=tctx, top_k=max(limit * 2, 10))
+            picked = cands[:limit]
+            self._store.mark_recalled([r["id"] for r in picked], ctx=tctx)
+            clean_rows = [
+                {
+                    "id": r["id"],
+                    "revision": r.get("revision", 1),
+                    "slot_key": r["slot_key"],
+                    "entity": r["entity"],
+                    "attribute": r["attribute"],
+                    "content": r["content"],
+                    "visibility": r.get("visibility") or "global",
+                    "applicable_channel": r["applicable_channel"],
+                    "importance": r["importance"],
+                    "score": round(float(r.get("score") or 0.0), 4),
+                    "dense_score": round(float(r.get("dense_score") or 0.0), 4),
+                }
+                for r in picked
+            ]
+            return json.dumps({"results": clean_rows, "count": len(clean_rows)}, ensure_ascii=False)
+
+        if tool_name == "astakos_forget":
+            fid = str(args.get("fact_id") or "").strip()
+            reason = str(args.get("reason") or "explicit_forget")
+            with self._write_lock:
+                ok = self._store.forget_fact(fid, ctx=tctx, reason=reason, source="tool")
+            return json.dumps({"forgotten": ok, "fact_id": fid}, ensure_ascii=False)
+
+        if tool_name == "astakos_history":
+            items = self._store.history(
+                ctx=tctx,
+                query=str(args.get("query") or ""),
+                slot_key=str(args.get("slot_key") or ""),
+                entity=str(args.get("entity") or ""),
+                limit=max(1, min(20, int(args.get("limit", 8)))),
+            )
+            out = [
+                {
+                    "id": r["id"],
+                    "revision": r.get("revision", 1),
+                    "status": r["status"],
+                    "label": "[ΙΣΤΟΡΙΚΟ]" if r["status"] in {"superseded", "archived"} else "[ΕΝΕΡΓΟ]",
+                    "visibility": r.get("visibility") or "global",
+                    "slot_key": r["slot_key"],
+                    "content": r["content"],
+                    "superseded_by": r["superseded_by"],
+                    "superseded_by_ids": r.get("superseded_by_ids", []),
+                    "merged_from": r.get("merged_from", []),
+                    "valid_from": r["valid_from"],
+                    "valid_until": r["valid_until"],
+                }
+                for r in items
+            ]
+            return json.dumps({"history": out, "count": len(out)}, ensure_ascii=False)
+
+        if tool_name == "astakos_merge":
+            raw_ids = args.get("source_ids") or []
+            with self._write_lock:
+                res = self._store.merge_facts(
+                    [str(x) for x in raw_ids],
+                    str(args.get("content") or ""),
+                    ctx=tctx,
+                    slot_key=str(args.get("slot_key") or ""),
+                    entity=str(args.get("entity") or ""),
+                    attribute=str(args.get("attribute") or ""),
+                    domain=str(args.get("domain") or ""),
+                    visibility=args.get("visibility") or args.get("scope"),
+                    applicable_channel=args.get("applicable_channel"),
+                    origin_channel=tctx.origin_channel,
+                    importance=float(args.get("importance", 0.85)),
+                    source="tool",
+                )
+            return json.dumps(res, ensure_ascii=False)
+
+        if tool_name == "astakos_archive_stale":
+            with self._write_lock:
+                res = self._store.archive_stale_facts(
+                    ctx=tctx,
+                    older_than_days=int(args.get("older_than_days", 30)),
+                    max_importance=float(args.get("max_importance", 0.5)),
+                    dry_run=bool(args.get("dry_run", False)),
+                    allow_profile_wide=False,
+                )
+            return json.dumps(res, ensure_ascii=False)
+
+        if tool_name == "astakos_stats":
+            return json.dumps(self._store.get_diagnostics(ctx=tctx), ensure_ascii=False)
+
+        return json.dumps({"error": f"Unknown tool: {tool_name}"})
+
+    def shutdown(self) -> None:
+        with self._write_lock:
+            with self._lock:
+                self._closed = True
+                if self._store is not None:
+                    self._store.close()
+                    self._store = None
+                if self._embedder is not None and self._owns_embedder:
+                    self._embedder.close()
+                    self._embedder = None
+
+
+def canonical_entity_id_safe(raw: str) -> str:
+    import hashlib
+    return hashlib.sha256((raw or "").encode("utf-8")).hexdigest()[:12]
+
+
+def register(ctx: Any) -> None:
+    """Register a fresh per-load Astakos MemoryProvider instance with Hermes."""
+    ctx.register_memory_provider(AstakosMemoryProvider())
