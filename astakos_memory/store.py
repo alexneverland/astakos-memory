@@ -334,6 +334,7 @@ class AstakosStore:
             # Upgrade any v1 DB columns safely before creating v2 indexes
             cols = {r[1] for r in conn.execute("PRAGMA table_info(facts)").fetchall()}
             added_visibility = "visibility" not in cols
+            added_observed_at = "observed_at" not in cols
             alter_defs = {
                 "profile_id": "TEXT NOT NULL DEFAULT ''",
                 "owner_user_id": "TEXT NOT NULL DEFAULT ''",
@@ -354,7 +355,9 @@ class AstakosStore:
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE facts ADD COLUMN {col_name} {col_def}")
 
-            if had_facts and (added_visibility or prev_version < SCHEMA_VERSION):
+            # Legacy v1 -> v2 backfill only; v2 -> v3 upgrades must preserve stored
+            # observed_at (including intentionally blank values) verbatim.
+            if had_facts and (added_visibility or prev_version < 2):
                 # Conservative backfill: legacy scope='session' MUST stay visibility='session'!
                 conn.execute(
                     "UPDATE facts SET profile_id = ? WHERE profile_id = ''",
@@ -366,10 +369,11 @@ class AstakosStore:
                     (1 if added_visibility else 0,),
                 )
                 conn.execute(
-                    "UPDATE facts SET observed_at = created_at WHERE observed_at = '' AND created_at != ''"
-                )
-                conn.execute(
                     "UPDATE facts SET entity_id = LOWER(REPLACE(TRIM(entity), ' ', '_')) WHERE entity_id = '' AND entity != ''"
+                )
+            if had_facts and (added_observed_at or prev_version < 2):
+                conn.execute(
+                    "UPDATE facts SET observed_at = created_at WHERE observed_at = '' AND created_at != ''"
                 )
 
             conn.execute(
