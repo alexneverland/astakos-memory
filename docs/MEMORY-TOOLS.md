@@ -12,10 +12,12 @@ Store or update an explicit structured atomic fact.
   - `entity`, `attribute`, `domain`, `memory_type` (`fact|preference|decision|event|procedure|relationship|temporary_state`)
   - `visibility`: `global` (default), `session`, or `user_private`
   - `applicable_channel`: `telegram|whatsapp|desktop|discord|slack|signal` (or omit for channel-neutral)
-  - `replaces_id`, `importance`
+  - `replaces_id`, `importance`. For an explicit update, send the exact current ID and optionally `expected_revision` from recall or history. Missing or unauthorized targets never fall back to a new fact. If the ID is superseded, re-read before attempting another change; do not retry against a newly selected ID without checking the user intent.
+  - `structured_value`: optional JSON object. On update, nested objects are patched recursively. Scalar values (including `null`) and arrays replace the supplied field. Keys you omit are preserved. Dates and timestamps are ISO 8601 strings; arbitrary strings are not interpreted as dates. To replace or clear the whole object, use `replace_structured_value: true` with an explicit object and `replaces_id`.
   - `valid_until` *(optional)* uses an ISO 8601 timestamp with an explicit UTC offset, e.g. `2026-12-10T18:00:00+02:00`.
 - Use `temporary_state` for a short-lived observation and `event` for a dated one-off event. Include its date in the content. Day-bound memories default to local midnight unless an earlier cutoff applies.
-- **Guarantees**: Never promotes `session` or `user_private` targets to `global` silently; rejects detected secrets.
+- Use `replaces_id` for a confirmed correction to the same event or state. Do not select events from a generic shared slot. The curator accepts explicit episode commands, e.g. `Διόρθωσε επεισόδιο <id>: <πλήρης νέα διατύπωση>` or `Μετέφερε <id> στις YYYY-MM-DD`, with the exact ID returned by recall/history. The date-moving form requires a single ISO date in the old content and replaces that date only. Ambiguous free text is not an instruction to create a competing fact or choose an ID by semantic similarity.
+- **Guarantees**: Never promotes `session` or `user_private` targets to `global` silently; rejects detected secrets. Channel-specific updates require a matching verified channel. Structured equality ignores object key order, compares JSON numbers by value, distinguishes booleans from numbers, and preserves array order. A structured-only change is versioned just like a text correction.
 
 ## 2. `astakos_recall`
 
@@ -35,16 +37,20 @@ Soft-delete (`status='forgotten'`) a specific authorized fact ID with audit logg
 Inspect version history (`[ΕΝΕΡΓΟ]` active vs `[ΙΣΤΟΡΙΚΟ]` expired, superseded or archived rows) for temporal auditing within the caller's authorized scope and verified transport channel.
 
 - **Arguments**: `query`, `slot_key`, `entity`, `limit` *(1–20, default 8)*.
+- Rows include the `structured_value` for that particular version. Do not use a historical value as current when recall finds no active match.
 
 ## 5. `astakos_merge`
 
 Consolidate two or more compatible active facts (`source_ids`) into one canonical record while marking sources `superseded` (`status='superseded'` with `superseded_by` on source rows and `merged_from` on the new canonical record).
 
-- **Guardrails**: Rejects mixed visibilities, incompatible applicable channels, missing source authorization, or distinct dated events.
+- **Guardrails**: Every source must be readable in the caller's verified channel. Sources must share visibility, owner (including profile-shared records), and applicable channel. They must share a canonical entity, exact slot, or strong technical identifier; the output label alone cannot establish relatedness. MERGE rejects dated events, time-limited memories, and conflicting evidence instead of choosing a winner.
+- **Lineage**: Complementary structured fields, entity aliases and compatible relationships carry forward. The original evidence and provenance remain on the superseded source rows; the new fact points back to these rows and uses the weakest source verification and confidence. Replaying a committed operation against its old source IDs is rejected without creating another record.
+
+For curator `SPLIT_UPDATE`, an active parent keeps its owner and channel. A single child can patch its parent’s structured object; when making several children, assign each existing top-level structured key to exactly one child so a correction cannot silently drop or duplicate it. Specify relationships on the children they support (use explicit lists on all children to replace or remove existing edges). The parent retains its original data in history and points to every child.
 
 ## 6. `astakos_archive_stale`
 
-Move low-importance, stale, non-recalled facts within the caller's authorized scope to `status='archived'`.
+Move low-importance, stale, non-recalled facts within the caller's authorized scope and verified channel to `status='archived'`.
 
 - **Arguments**: `older_than_days` *(default 30)*, `max_importance` *(default 0.5)*, `dry_run` *(default false)* (VIP `>= 0.8` protected).
 

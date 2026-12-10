@@ -1,4 +1,4 @@
-"""Read-side channel compatibility (deictic_only), dynamic Greek entity/stem & precision gates, and structured bridge selection."""
+"""Secondary read-side channel compatibility (defense-in-depth alongside authz.sql_retrieval_filter), dynamic Greek entity/stem & precision gates, and structured bridge selection."""
 
 from __future__ import annotations
 
@@ -17,13 +17,24 @@ from .text_norm import (
 
 KNOWN_CHANNELS = APPLICABLE_CHANNELS
 MESSAGING_CHANNELS = frozenset({"telegram", "whatsapp", "discord", "slack", "signal"})
+_OVERLAP_STOPWORDS = frozenset({
+    "στο", "στη", "στην", "στον", "στου", "στησ", "στα", "στις", "στους",
+    "του", "τησ", "των", "τον", "την", "τοις", "το", "τα", "τις", "τους",
+    "ενα", "ενας", "μια", "για", "απο", "και", "που", "πωσ", "οτι", "εδω",
+    "εκει", "αυτο", "αυτη", "αυτοσ", "οταν", "ειναι", "εχει", "ηταν", "δεν",
+    "μην", "ποι", "ποια", "ποιο", "ποιοσ",
+    "the", "and", "for", "with", "from", "this", "that", "what", "which",
+    "when", "where", "how", "does", "are", "was",
+})
 
 DEICTIC_CHANNEL_CUE_RE = re.compile(
     r"\b(?:"
     r"εδω|σε αυτο το καναλι|αυτο το καναλι|αυτου του καναλιου|"
     r"στο τρεχον καναλι|του τρεχοντοσ καναλιου|"
     r"this channel|current channel|here|"
-    r"edw|se auto to kanali|se afto to kanali|auto to kanali|afto to kanali"
+    r"edw|edo|se auto to kanali|se afto to kanali|se ayto to kanali|"
+    r"auto to kanali|afto to kanali|ayto to kanali|"
+    r"sto trexon kanali|sto trechon kanali"
     r")\b"
 )
 
@@ -36,7 +47,7 @@ _GREEK_PHONETIC_CHANNEL_MAP = {
     "γουατσαπ": "whatsapp",
 }
 _DESKTOP_QUERY_CHANNEL_RE = re.compile(
-    r"(?:καναλι|ροη|στο|για|channel|on|for)\s+desktop\b|\bdesktop\s+(?:καναλι|ροη|channel)"
+    r"(?:καναλι|ροη|στο|για|channel|on|for|sto|gia|kanali)\s+desktop\b|\bdesktop\s+(?:καναλι|ροη|channel|kanali)"
 )
 
 _CHANNEL_NOUN_PATTERNS: Tuple[re.Pattern[str], ...] = (
@@ -146,7 +157,7 @@ DOMAIN_USE_CASES: Tuple[Tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
     ),
     (
         "photo_media",
-        re.compile(r"\b(?:φωτογραφ\w*|βιντεο|photo|photos|video|διακοπ\w*)\b"),
+        re.compile(r"\b(?:φωτογραφ\w*|βιντεο|photo|photos|video)\b"),
         re.compile(r"\b(?:φωτογραφ\w*|βιντεο|photo|photos|video|media|εικον\w*)\b"),
     ),
     (
@@ -228,7 +239,13 @@ def check_channel_compat(
     *,
     verified_session_channel: Optional[str],
 ) -> Tuple[bool, str]:
-    """deictic_only channel gate using applicable_channel (never origin_channel)."""
+    """Secondary read-side channel gate complementing authz.sql_retrieval_filter.
+
+    Primary transport authorization is enforced in SQL by ``authz.sql_retrieval_filter``
+    using ``applicable_channel`` (while ``origin_channel`` remains provenance-only and
+    ``owner-links.json`` binds authorized cross-channel owner identity). This gate adds
+    defense-in-depth for ``text_attested`` facts, explicit channel mentions, and deictic cues.
+    """
     fact_ch, src = fact_applicable_channel(fact)
     if not fact_ch:
         return True, ""
@@ -257,10 +274,6 @@ def _entity_variants(entity: str, alias_map: Optional[Dict[str, Set[str]]] = Non
     out = {fe}
     if alias_map and fe in alias_map:
         out.update(alias_map[fe])
-    # Add stem variants for multi-character Greek tokens (Νικόλαος <-> Νικολάου)
-    st = " ".join(greek_stem(t) for t in folded_tokens(fe) if t)
-    if len(st) >= 3:
-        out.add(st)
     return out
 
 
@@ -275,10 +288,8 @@ def _entities_match(
     f_stems = greek_stems(f_ent) | greek_stems(f_content)
     variants = _entity_variants(query_entity, alias_map=alias_map)
     for cand in variants:
-        if not cand:
-            continue
-        if cand in f_ent or cand in f_content:
-            return True
+        # Compare whole words/stems, not substrings: the stem of Νικόλαος
+        # is also a prefix of the unrelated name Νικολάτος.
         c_toks = folded_tokens(cand)
         if c_toks and all((greek_stem(t) in f_stems or t in f_stems) for t in c_toks):
             return True
@@ -333,6 +344,9 @@ def check_precision(
     """Verify exact strong IDs, entity/inflection/alias, requested attribute/domain, and historical polarity."""
     q_ref = normalized_query or normalize_greeklish_query(query)
     q_folded = " ".join(folded_tokens(q_ref))
+    # Some cues (e.g. "zoni oras") are recognized in Greeklish but can be
+    # only partially transliterated by the normalization heuristics.
+    q_raw_folded = " ".join(folded_tokens(query))
     c_folded = fact.get("content_folded") or fold_greek(fact.get("content") or "")
     c_toks = " ".join(folded_tokens(c_folded))
 
@@ -360,14 +374,14 @@ def check_precision(
     # 4. Requested attribute family check
     f_attr = fold_greek(fact.get("attribute") or "")
     for fam_name, q_pat, c_pat, structured_names in ATTRIBUTE_FAMILIES:
-        if q_pat.search(q_folded):
+        if q_pat.search(q_folded) or q_pat.search(q_raw_folded):
             if not (c_pat.search(c_toks) or f_attr in structured_names):
                 return False, f"missing_requested_attribute:{fam_name}"
 
     # 5. Closed functional domain check
     f_dom = fold_greek(fact.get("domain") or "")
     for dom_name, q_pat, c_pat in DOMAIN_USE_CASES:
-        if q_pat.search(q_folded):
+        if q_pat.search(q_folded) or q_pat.search(q_raw_folded):
             if not (c_pat.search(c_toks) or dom_name in f_dom):
                 return False, f"missing_requested_domain:{dom_name}"
 
@@ -434,8 +448,8 @@ def select_prefetch_facts(
         dense = float(fact.get("dense_score") or 0.0)
         exact = int(fact.get("exact_id_hits") or 0)
         fts_rk = fact.get("fts_rank")
-        c_stems = {t for t in greek_stems(fact.get("content") or "") if len(t) >= 3}
-        overlap = len({t for t in q_stems if len(t) >= 3} & c_stems)
+        c_stems = {t for t in greek_stems(fact.get("content") or "") if len(t) >= 3 and t not in _OVERLAP_STOPWORDS}
+        overlap = len({t for t in q_stems if len(t) >= 3 and t not in _OVERLAP_STOPWORDS} & c_stems)
 
         if exact == 0 and dense < min_dense and not (fts_rk is not None and overlap >= 2):
             rejected.append((fact["id"], f"below_confidence_floor(dense={dense:.3f})"))
@@ -445,7 +459,9 @@ def select_prefetch_facts(
         kept_ids.add(fact["id"])
 
     # Structured 1-hop relationship bridges
-    has_attr_or_dom = _query_requests_attribute_or_domain(q_folded)
+    has_attr_or_dom = _query_requests_attribute_or_domain(q_folded) or _query_requests_attribute_or_domain(
+        " ".join(folded_tokens(query))
+    )
     if bridge_cands and not HISTORICAL_QUERY_RE.search(q_folded):
         # Rank valid bridges by (rel_confidence + bridge target dense_score)
         ranked_bridges = sorted(
@@ -508,8 +524,8 @@ def select_prefetch_facts(
                 continue
 
             b_dense = float(bf.get("dense_score") or 0.0)
-            b_stems = {t for t in greek_stems(bf.get("content") or "") if len(t) >= 3}
-            b_overlap = len({t for t in q_stems if len(t) >= 3} & b_stems)
+            b_stems = {t for t in greek_stems(bf.get("content") or "") if len(t) >= 3 and t not in _OVERLAP_STOPWORDS}
+            b_overlap = len({t for t in q_stems if len(t) >= 3 and t not in _OVERLAP_STOPWORDS} & b_stems)
             if not (has_attr_or_dom or b_dense >= min_dense or (bf.get("fts_rank") is not None and b_overlap >= 2)):
                 rejected.append((bf["id"], "bridge_no_attribute_or_confidence"))
                 continue

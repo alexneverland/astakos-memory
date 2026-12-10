@@ -4,18 +4,29 @@ All benchmarks use **synthetic corpora** and run locally with cached `sentence-t
 
 > **Disclaimer**: Benchmark numbers measure specific synthetic datasets on local hardware after release hardening. They do not imply universal 100% recall across unseen personal histories or languages.
 
-## 1. Multilingual MPNet Benchmark (29 Cases)
+## 1. Multilingual MPNet Benchmark (34 Cases, Policy-Aligned)
 
 Script: [`scripts/benchmark_multilingual.py`](../scripts/benchmark_multilingual.py)
 
-- **Corpus**: Fictional Greek, mixed Greeklish, English, temporal updates, partial split updates, channel-scoped limits (`whatsapp` / `telegram`), 1-hop entity relationships, private session secrets (rejected), and expired rows.
-- **Measured Result (post-hardening)**:
-  - Model load & warmup: `3,867.9 ms`
-  - Positive recall in top-5 prefetch: **`17 / 17`** (`positive_misses: []`)
+- **Corpus**: Fictional Greek, mixed Greeklish, English, temporal updates, partial split updates, verified channel-scoped limits (`whatsapp` / `telegram` / `desktop`), 1-hop entity relationships, private session secrets (rejected), expired rows, and linked-owner Desktop ↔ Telegram cross-channel cases (`owner-links.json`) with stranger / missing-owner denials.
+- **Measured Result (`v0.2.0-beta.3`, policy-aligned `pr4_verified_channel_boundary`)**:
+  - Model load & warmup: `4,356.3 ms`
+  - Positive recall in top-5 prefetch: **`16 / 16`** (`positive_misses: []`)
   - Forbidden leaks (expired / session-private / cross-channel / wrong owner): **`0`**
   - Irrelevant hits in negative questions: **`0`**
-  - Prefetch latency: **`p50 = 32.2 ms`**, **`p95 = 67.11 ms`**
+  - Prefetch latency: **`p50 = 31.46 ms`**, **`p95 = 61.67 ms`**
   - Explicit history (`astakos_history`) retains superseded & archived entries (`true`).
+
+### Policy Alignment Comparison (Historical Baseline vs. Strict Verified-Channel Boundary)
+
+| Benchmark Version | Corpus Size | Positive Hits | Forbidden Leaks | Irrelevant in Negatives | `p50 / p95` | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Pre-PR #4 historical (`0.2.0-beta.1` docs) | 29 cases | `17 / 17` | `0` | `0` | `32.2 / 67.11 ms` | Pre-`b4fd9f5` expectations before strict SQL channel filtering |
+| `0.2.0-beta.2` pre-alignment | 29 cases | `13 / 17` | `0` | `0` | `37.92 / 77.12 ms` | 4 legacy positives blocked as intended by PR #4 SQL boundary |
+| Phase 1 pre-alignment (`29a7ce2`) | 29 cases | `13 / 17` | `0` | `0` | `34.38 / 72.17 ms` | Same 4 legacy cases failing policy assertion only |
+| **`0.2.0-beta.3` policy-aligned** | **34 cases** | **`16 / 16`** | **`0`** | **`0`** | **`31.46 / 61.67 ms`** | 4 legacy cases aligned to PR #4 denial policy + 5 Desktop ↔ Telegram linked-owner cases (`--json-out` / `--csv-out` supported) |
+
+> **Important**: Moving from `13/17` to `16/16` reflects aligning expectations to PR #4's verified-channel security boundary (and filtering stopwords from `gates.py` FTS stem-overlap fallback), **not** an embedding model recall improvement.
 
 ## 2. Vector Backend Comparison: NumPy vs. `sqlite-vec`
 

@@ -45,7 +45,7 @@ Every read, prefetch, history lookup, curator candidate query, relationship expa
 - **Untrusted Data Fencing & Schema Validation**: Treat user messages, assistant replies, and retrieved facts strictly as untrusted data. Enforce `_ALLOWED_OP_KEYS` on top-level ops and `SPLIT_UPDATE` `replacement_facts`.
 - **Zero Persisted Secrets**: `contains_secret` / `payload_contains_secret` must block credentials before outbound curator prompts, embeddings, audit logs, and database writes — even under `visibility="session"` or `"user_private"`.
 - **Identity-Aware Caches & Fact-Scoped Aliases**: Include `(mutation_seq, data_version, profile_id, session_id, user_id, active_sig)` in cache keys, and build recall aliases solely from `fact_entity_aliases` rows belonging to active facts authorized in the caller's scope (ignoring unattributed legacy `entities.aliases_json`).
-- **Verified Channel Boundary & Optional Owner Links**: `sql_retrieval_filter` enforces verified `applicable_channel` before ranking/output across automatic prefetch, explicit recall, history, compression, non-admin fact/relationship diagnostics, and 1-hop relationship expansion (query text never grants channel access; aggregate `curator_metrics` telemetry and explicit `is_profile_admin=True` counts remain profile-wide). Optional `$HERMES_HOME/astakos_memory/owner-links.json` maps explicitly confirmed direct-DM sender IDs only (including Hermes Desktop `platform="desktop"` over attested `agent:<id>:local:dm:<chat>` routes, checking `"desktop"` then `"local"`, while unmapped `cli` routes remain fail-closed).
+- **Verified Channel Boundary & Optional Owner Links**: `sql_retrieval_filter` enforces verified `applicable_channel` before ranking/output across automatic prefetch, explicit recall, history, compression, non-admin fact/relationship diagnostics, and 1-hop relationship expansion (query text never grants channel access; aggregate `curator_metrics` telemetry and explicit `is_profile_admin=True` counts remain profile-wide). `origin_channel` is strictly provenance: `AstakosCurator` never copies `origin_channel` into `applicable_channel` on `ADD`, leaving ordinary personal memories shared (`applicable_channel=None`) across attested channels in `$HERMES_HOME/astakos_memory/owner-links.json` (including Hermes Desktop `platform="desktop"` over attested `agent:<id>:local:dm:<chat>` routes, checking `"desktop"` then `"local"`, while unmapped `cli` routes and unauthorized cron contexts fail closed).
 
 ## 4. Database Schema & Migration Conventions
 
@@ -79,7 +79,7 @@ Optional benchmark scripts (require `paraphrase-multilingual-mpnet-base-v2` cach
 
 ```bash
 python scripts/benchmark_vectors.py --skip-mpnet   # fast deterministic vector backend latency parity
-python scripts/benchmark_multilingual.py           # full 29-case 768-dim multilingual MPNet eval
+python scripts/benchmark_multilingual.py           # full 34-case 768-dim multilingual MPNet eval
 ```
 
 Rules when editing tests:

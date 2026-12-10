@@ -52,6 +52,7 @@ VERIFICATION_STATES = frozenset(
     {"user_confirmed", "verified", "assistant_inferred", "uncertain"}
 )
 _MULTI_VALUE_TYPES = frozenset({"event", "preference", "temporary_state", "relationship"})
+_EPISODIC_MEMORY_TYPES = frozenset({"event", "temporary_state"})
 _EPISODIC_RELATION_TYPES = frozenset({"follow_up", "state_update", "temporary_state"})
 _LITERAL_DATE_RE = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b")
 _CORRECTION_RE = re.compile(
@@ -83,6 +84,14 @@ def _earliest_expiry(*values: Optional[str]) -> Optional[str]:
     return min((value for value in values if value is not None), key=_expiry_instant, default=None)
 
 
+def _interval_is_current(start: str, end: Optional[str], now_iso: str) -> bool:
+    try:
+        now = _expiry_instant(now_iso)
+        return _expiry_instant(start) <= now and (end is None or now < _expiry_instant(end))
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
 def canonical_entity_id(name: str) -> str:
     folded = re.sub(r"\s+", " ", fold_greek(name or "")).strip()
     if not folded:
@@ -94,6 +103,10 @@ def looks_like_memory_correction(text: str) -> bool:
     return bool(_CORRECTION_RE.search(" ".join(folded_tokens(text))))
 
 
+def _is_episode(memory_type: Optional[str], relation_type: str) -> bool:
+    return memory_type in _EPISODIC_MEMORY_TYPES or relation_type.strip().lower() in _EPISODIC_RELATION_TYPES
+
+
 def memory_looks_episodic(
     new_fact: str,
     old_content: str,
@@ -102,9 +115,7 @@ def memory_looks_episodic(
     new_relation_type: str = "",
     new_state_markers: Sequence[str] = (),
 ) -> bool:
-    if str(new_memory_type or "").strip().lower() == "event":
-        return True
-    if str(new_relation_type or "").strip().lower() in _EPISODIC_RELATION_TYPES:
+    if _is_episode(new_memory_type.strip().lower(), new_relation_type):
         return True
     if new_state_markers:
         return True
@@ -127,6 +138,48 @@ def _signals_conflict(a_text: str, b_text: str, a_struct: Dict[str, Any], b_stru
     if a_struct and b_struct and a_struct != b_struct:
         return True
     return False
+
+
+def _validated_structured_object(value: Any) -> Dict[str, Any]:
+    """Copy a JSON object without silently coercing keys, tuples or non-finite numbers."""
+    def copy_item(item: Any, depth: int) -> Any:
+        if depth > 64:
+            raise ValueError("structured value too deep")
+        if type(item) is dict:
+            if any(type(key) is not str for key in item):
+                raise ValueError("JSON object keys must be strings")
+            return {key: copy_item(child, depth + 1) for key, child in item.items()}
+        if type(item) is list:
+            return [copy_item(child, depth + 1) for child in item]
+        if item is None or type(item) in (str, int, bool):
+            return item
+        if type(item) is float and float('-inf') < item < float('inf'):
+            return item
+        raise ValueError("not a JSON value")
+
+    if type(value) is not dict:
+        raise ValueError("structured value must be an object")
+    return copy_item(value, 0)
+
+
+def _patch_structured(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
+    result = dict(base)
+    for key, value in patch.items():
+        previous = result.get(key)
+        result[key] = _patch_structured(previous, value) if isinstance(previous, dict) and isinstance(value, dict) else value
+    return result
+
+
+def _structured_equal(left: Any, right: Any) -> bool:
+    if type(left) in (int, float) and type(right) in (int, float):
+        return left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_structured_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_structured_equal(a, b) for a, b in zip(left, right))
+    return left == right
 
 
 def _normalize_relationships(
@@ -163,6 +216,33 @@ def _normalize_relationships(
             "confidence": conf,
         })
     return out
+
+
+def _overlay_split_fields(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep nested metadata on the child explicitly assigned its top-level field."""
+    result = dict(base)
+    for key, value in patch.items():
+        prior = base.get(key)
+        result[key] = _overlay_split_fields(prior, value) if isinstance(prior, dict) and isinstance(value, dict) else value
+    return result
+
+
+def _merge_structured_fields(result: Dict[str, Any], fields: Dict[str, Any]) -> bool:
+    """Accumulate complementary JSON objects; do not pick a winner for conflicting leaves."""
+    for key, value in fields.items():
+        if key not in result:
+            result[key] = value
+        elif isinstance(result[key], dict) and isinstance(value, dict):
+            result[key] = dict(result[key])
+            if not _merge_structured_fields(result[key], value):
+                return False
+        elif type(result[key]) is not type(value) or result[key] != value:
+            return False
+    return True
+
+
+def _source_channel_allowed(ctx: AccessContext, channel: Optional[str]) -> bool:
+    return not channel or (channel in APPLICABLE_CHANNELS and ctx.verified_channel == channel)
 
 
 class AstakosStore:
@@ -209,6 +289,7 @@ class AstakosStore:
         )
         self._conn.row_factory = sqlite3.Row
         self._conn.create_function("expiry_is_current", 2, _expiry_is_current, deterministic=True)
+        self._conn.create_function("interval_is_current", 3, _interval_is_current, deterministic=True)
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
@@ -777,7 +858,7 @@ class AstakosStore:
                     rel["confidence"],
                     rel["polarity"],
                     valid_from,
-                    valid_until,
+                    _earliest_expiry(valid_until, rel.get("valid_until")),
                     visibility,
                     session_id,
                     owner_user_id,
@@ -842,7 +923,12 @@ class AstakosStore:
         if not clean:
             return {"status": "rejected", "reason": "empty_content"}
 
-        struct_val = dict(structured_value or {})
+        try:
+            struct_val = {} if structured_value is None else _validated_structured_object(structured_value)
+        except ValueError:
+            return {"status": "rejected", "reason": "invalid_structured_value"}
+        if "migration_batch_id" in struct_val and source != "migration":
+            return {"status": "rejected", "reason": "reserved_migration_provenance"}
         if contains_secret(clean) or payload_contains_secret({"entity": entity, "attribute": attribute, "slot_key": slot_key, "struct": struct_val, "aliases": list(aliases)}):
             self._write_tx(
                 "log_secret_add",
@@ -901,11 +987,17 @@ class AstakosStore:
                 if vis == "session" and str(old.get("session_id") or "") != eff_sid:
                     continue
                 same_slot = bool(slot_key and old["slot_key"] == slot_key)
+                # Different explicit keys identify separate instances even when their text is identical.
+                if slot_key and old["slot_key"] and not same_slot and (
+                    _is_episode(mtype, relation_type) or _is_episode(old["memory_type"], old["relation_type"])
+                ):
+                    continue
                 old_is_canonical = (
                     old["memory_type"] not in _MULTI_VALUE_TYPES
                     and old["relation_type"] not in _EPISODIC_RELATION_TYPES
                 )
-                is_exact = old["content_folded"] == folded
+                same_struct = _structured_equal(old.get("structured_value") or {}, struct_val)
+                is_exact = old["content_folded"] == folded and same_struct
                 if not _expiry_is_current(old["valid_until"], now_iso):
                     same_write = provenance_ref and provenance_ref == old["provenance_ref"]
                     same_deadline = valid_until is not None and not _expiry_is_current(valid_until, old["valid_until"])
@@ -948,7 +1040,7 @@ class AstakosStore:
                 conflict = _signals_conflict(clean, old["content"], struct_val, old.get("structured_value") or {})
                 if canonical_slot and same_slot and old_is_canonical:
                     return {"status": "conflict_active_slot", "existing_id": old["id"], "existing_revision": old["revision"], "reason": "canonical_single_slot_already_active"}
-                if not conflict and sim >= 0.96 and not memory_looks_episodic(
+                if same_struct and not conflict and sim >= 0.96 and not memory_looks_episodic(
                     clean, old["content"], new_memory_type=mtype, new_relation_type=relation_type, new_state_markers=state_markers
                 ):
                     self._log(conn, "NOOP_DEDUP", profile_id=eff_ctx.profile_id, session_id=eff_sid, target_id=old["id"], slot_key=slot_key or old["slot_key"], reason=f"semantic_dup(sim={sim:.3f})", source=source, ts=now_iso)
@@ -1023,6 +1115,22 @@ class AstakosStore:
             ).fetchall()
         return {row["id"]: int(row["revision"] or 1) for row in rows}
 
+    def _active_fact_by_id(self, fact_id: str, ctx: AccessContext, *, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
+        clause, params = sql_retrieval_filter(ctx, alias="")
+        now_iso = _utc_now(now)
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                f"SELECT * FROM facts WHERE id = ? AND status = 'active' AND expiry_is_current(valid_until, ?) AND {clause}",
+                (fact_id, now_iso, *params),
+            ).fetchone()
+        try:
+            if row is None or _expiry_instant(row["valid_from"]) > _expiry_instant(now_iso):
+                return None
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return self._row_to_dict(row)
+
     def update_fact(
         self,
         content: str,
@@ -1032,6 +1140,8 @@ class AstakosStore:
         expected_revision: Optional[int] = None,
         allow_visibility_expansion: bool = False,
         allow_channel_change: bool = False,
+        replace_structured_value: bool = False,
+        reschedule: bool = False,
         slot_key: str = "",
         entity: str = "",
         aliases: Sequence[str] = (),
@@ -1052,18 +1162,30 @@ class AstakosStore:
         provenance_ref: str = "",
         valid_until: Optional[str] = None,
         relation_type: str = "",
-        state_markers: Sequence[str] = (),
-        relationships: Sequence[Dict[str, Any]] = (),
+        state_markers: Optional[Sequence[str]] = None,
+        relationships: Optional[Sequence[Dict[str, Any]]] = None,
         source: str = "curator",
         now: Optional[datetime] = None,
         host_local_time: bool = False,
     ) -> Dict[str, Any]:
-        """Atomically supersede an authorized active target fact (fails closed, never expands scope silently)."""
+        """Supersede an active target. Only a trusted, explicit reschedule may replace an episode's deadline."""
         eff_ctx = ctx or self._ctx(session_id=session_id, origin_channel=origin_channel)
+        if reschedule and not replaces_id:
+            return {"status": "rejected", "reason": "reschedule_requires_replaces_id"}
         clean = " ".join((content or "").split())
         if not clean:
             return {"status": "rejected", "reason": "empty_content"}
-        struct_val = dict(structured_value or {})
+        if replaces_id is not None and (not isinstance(replaces_id, str) or not replaces_id
+                                        or len(replaces_id) > 256 or any(c.isspace() or not c.isprintable() for c in replaces_id)):
+            return {"status": "rejected", "reason": "invalid_replaces_id"}
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
+            return {"status": "rejected", "reason": "invalid_expected_revision"}
+        try:
+            if type(replace_structured_value) is not bool or (replace_structured_value and structured_value is None):
+                raise ValueError("replacement requires an explicit object")
+            struct_val = {} if structured_value is None else _validated_structured_object(structured_value)
+        except ValueError:
+            return {"status": "rejected", "reason": "invalid_structured_value"}
         if contains_secret(clean) or payload_contains_secret({"entity": entity, "attribute": attribute, "slot_key": slot_key, "struct": struct_val, "aliases": list(aliases)}):
             self._write_tx(
                 "log_secret_upd",
@@ -1085,9 +1207,10 @@ class AstakosStore:
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
             targets: List[Dict[str, Any]] = []
             if replaces_id:
-                row = conn.execute("SELECT * FROM facts WHERE id = ?", (replaces_id,)).fetchone()
+                clause, params = sql_retrieval_filter(eff_ctx, alias="")
+                row = conn.execute(f"SELECT * FROM facts WHERE id = ? AND {clause}", (replaces_id, *params)).fetchone()
                 if not row:
-                    return {"status": "rejected", "reason": "target_not_found"}
+                    return {"status": "rejected", "reason": "target_not_found_or_unauthorized"}
                 if row["status"] != "active":
                     return {"status": "rejected", "reason": f"target_not_active:{row['status']}"}
                 targets.append(self._row_to_dict(row))
@@ -1097,6 +1220,8 @@ class AstakosStore:
                 if req_mtype in _MULTI_VALUE_TYPES or req_rel in _EPISODIC_RELATION_TYPES:
                     return {"status": "rejected", "reason": "non_canonical_slot_requires_replaces_id"}
 
+                # Channel filtering must not turn a cross-channel ambiguous slot
+                # into a seemingly unique mutation target.
                 clause, params = sql_read_filter(eff_ctx, alias="")
                 rows = conn.execute(
                     f"SELECT * FROM facts WHERE status = 'active' AND expiry_is_current(valid_until, ?) AND slot_key = ? AND {clause}",
@@ -1163,6 +1288,8 @@ class AstakosStore:
                 if not mutable:
                     return {"status": "rejected", "reason": last_deny_reason or "target_not_found_or_unauthorized"}
                 target = mutable[0]
+                if target.get("applicable_channel") and target["applicable_channel"] != eff_ctx.verified_channel:
+                    return {"status": "rejected", "reason": "target_not_found_or_unauthorized"}
                 if slot_versions is not None and slot_versions.get(target["id"]) != int(target["revision"] or 1):
                     return {"status": "rejected", "reason": "stale_slot_target"}
                 targets.append(target)
@@ -1185,21 +1312,57 @@ class AstakosStore:
                     return {"status": "rejected", "reason": "inferred_cannot_overwrite_user_confirmed"}
 
             primary = targets[0]
+            old_struct = primary.get("structured_value") or {}
+            if not isinstance(old_struct, dict) and not replace_structured_value:
+                return {"status": "rejected", "reason": "invalid_existing_structured_value"}
+            eff_struct = struct_val if replace_structured_value else _patch_structured(old_struct, struct_val)
+            old_batch = old_struct.get("migration_batch_id") if isinstance(old_struct, dict) else None
+            if "migration_batch_id" in struct_val and (old_batch is None or struct_val["migration_batch_id"] != old_batch):
+                return {"status": "rejected", "reason": "reserved_migration_provenance"}
+            if isinstance(old_struct, dict) and "migration_batch_id" in old_struct:
+                eff_struct["migration_batch_id"] = old_struct["migration_batch_id"]
+            old_type = primary["memory_type"]
+            old_relation = primary["relation_type"]
+            old_episode = _is_episode(old_type, old_relation)
+            eff_relation = relation_type.strip() or old_relation
             eff_mtype = (memory_type or primary.get("memory_type") or "fact").strip().lower()
             if eff_mtype not in MEMORY_TYPES:
                 eff_mtype = "fact"
             try:
                 eff_mtype, eff_until = memory_validity(
-                    clean, eff_mtype, valid_until, now=now, relation_type=relation_type,
+                    clean, eff_mtype, valid_until, now=now, relation_type=eff_relation,
                     host_local_time=host_local_time,
                 )
-                eff_until = _earliest_expiry(eff_until, primary["valid_until"])
+                episode = old_episode or _is_episode(eff_mtype, eff_relation)
+                if episode:
+                    if not replaces_id:
+                        return {"status": "rejected", "reason": "non_canonical_slot_requires_replaces_id"}
+                    if primary["applicable_channel"] and primary["applicable_channel"] != eff_ctx.verified_channel:
+                        return {"status": "rejected", "reason": "episode_channel_denied"}
+                    if (
+                        not _expiry_is_current(primary["valid_until"], now_iso)
+                        or _expiry_instant(primary["valid_from"]) > _expiry_instant(now_iso)
+                    ):
+                        return {"status": "rejected", "reason": "episode_not_current"}
+                    if old_type in _EPISODIC_MEMORY_TYPES and eff_mtype != old_type:
+                        return {"status": "rejected", "reason": "episode_type_change_denied"}
+                if reschedule:
+                    if (
+                        old_type not in _EPISODIC_MEMORY_TYPES
+                        or not eff_ctx.user_id
+                        or primary["owner_user_id"] != eff_ctx.user_id
+                        or verification_state != "user_confirmed"
+                    ):
+                        return {"status": "rejected", "reason": "reschedule_requires_confirmed_episode_owner"}
+                    if valid_until is None and old_type == "temporary_state":
+                        # Use date inference without temporary_state's implicit midnight fallback.
+                        _, eff_until = memory_validity(clean, "event", None, now=now, host_local_time=host_local_time)
+                    if eff_until is None or not _expiry_is_current(eff_until, now_iso):
+                        return {"status": "rejected", "reason": "reschedule_requires_future_deadline"}
+                else:
+                    eff_until = _earliest_expiry(eff_until, primary["valid_until"])
             except (ValueError, TypeError, OverflowError):
                 return {"status": "rejected", "reason": "invalid_valid_until"}
-            if primary["content_folded"] == folded and primary["valid_until"] == eff_until and primary["memory_type"] == eff_mtype:
-                self._log(conn, "NOOP_UNCHANGED", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=primary["id"], slot_key=slot_key or primary["slot_key"], reason="identical_content", source=source, ts=now_iso)
-                return {"status": "unchanged", "id": primary["id"], "revision": primary["revision"]}
-
             eff_vis = normalize_visibility(visibility, scope) if (visibility is not None or scope is not None) else normalize_visibility(primary.get("visibility"), primary.get("scope"))
             # Inherit applicable_channel unless explicitly allowed to change
             if applicable_channel is None:
@@ -1218,11 +1381,34 @@ class AstakosStore:
             eff_slot = slot_key.strip() or primary.get("slot_key") or ""
             eff_imp = max(0.0, min(1.0, float(primary["importance"] if importance is None else importance)))
             eff_conf = max(0.0, min(1.0, float(primary.get("confidence", 0.9) if confidence is None else confidence)))
-            eff_owner = str(primary.get("owner_user_id") or eff_ctx.user_id or "")
+            eff_markers = list(primary["state_markers"] if state_markers is None else state_markers)
+            if (primary["content_folded"] == folded and primary["valid_until"] == eff_until
+                and primary["memory_type"] == eff_mtype and _structured_equal(old_struct, eff_struct)
+                and eff_vis == primary["visibility"] and eff_ch == primary["applicable_channel"]
+                and (eff_entity, eff_attr, eff_domain, eff_slot) == tuple(primary[k] for k in ("entity", "attribute", "domain", "slot_key"))
+                and eff_imp == primary["importance"] and eff_conf == primary["confidence"]
+                and vstate == primary["verification_state"] and eff_relation == primary["relation_type"]
+                and eff_markers == primary["state_markers"] and not aliases and relationships is None):
+                self._log(conn, "NOOP_UNCHANGED", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=primary["id"], slot_key=eff_slot, reason="identical_value", source=source, ts=now_iso)
+                return {"status": "unchanged", "id": primary["id"], "revision": primary["revision"]}
+            eff_owner = primary["owner_user_id"]
+            if not eff_owner and eff_vis != primary["visibility"]:
+                return {"status": "rejected", "reason": "ownerless_fact_scope_change_denied"}
             eff_sid = str(primary.get("session_id") or eff_ctx.session_id or "")
             next_rev = max(int(t.get("revision") or 1) for t in targets) + 1
             new_id = uuid4().hex
             superseded_ids = [t["id"] for t in targets]
+
+            eff_rels = rel_list or _normalize_relationships(relationships, fallback_subject=eff_entity)
+            if relationships is None and canonical_entity_id(eff_entity) == primary["entity_id"]:
+                clause, params = sql_retrieval_filter(eff_ctx, alias="")
+                eff_rels = [dict(row) for row in conn.execute(
+                    f"SELECT * FROM entity_relationships WHERE source_fact_id = ? AND status = 'active' "
+                    f"AND interval_is_current(valid_from, valid_until, ?) AND {clause}",
+                    (primary["id"], now_iso, *params),
+                ) if row["visibility"] == primary["visibility"] and row["owner_user_id"] == eff_owner
+                    and row["applicable_channel"] == primary["applicable_channel"]
+                    and (row["visibility"] != "session" or row["session_id"] == eff_sid)]
 
             # Supersede old target(s) FIRST so unique single-slot partial index stays satisfied
             for old_id in superseded_ids:
@@ -1249,15 +1435,14 @@ class AstakosStore:
                     new_id, eff_ctx.profile_id, eff_owner, eff_vis, leg_scope, eff_sid,
                     eff_ch, (origin_channel or primary.get("origin_channel") or eff_ctx.origin_channel or "").strip().lower(),
                     eff_mtype, eff_slot, eff_entity, canonical_entity_id(eff_entity), eff_attr, eff_domain,
-                    json.dumps(struct_val or (primary.get("structured_value") or {}), ensure_ascii=False),
+                    json.dumps(eff_struct, ensure_ascii=False),
                     clean, folded, provenance_source, provenance_ref, vstate, eff_conf, eff_imp,
                     json.dumps(superseded_ids), next_rev,
-                    now_iso, now_iso, eff_until, relation_type.strip(),
-                    json.dumps(list(state_markers), ensure_ascii=False),
+                    now_iso, now_iso, eff_until, eff_relation,
+                    json.dumps(eff_markers, ensure_ascii=False),
                     vec_bytes, emb_model, now_iso, now_iso,
                 ),
             )
-            eff_rels = rel_list or _normalize_relationships(relationships, fallback_subject=eff_entity)
             inherited_aliases: List[str] = list(aliases)
             eff_eid = canonical_entity_id(eff_entity)
             if not inherited_aliases and eff_eid and eff_eid == str(primary.get("entity_id") or ""):
@@ -1309,7 +1494,7 @@ class AstakosStore:
             return {"status": "rejected", "reason": "missing_parent_or_replacements"}
 
         now_iso = _utc_now(now)
-        prepared: List[Tuple[Dict[str, Any], str, str, bytes, str, List[Dict[str, Any]]]] = []
+        prepared: List[Tuple[Dict[str, Any], str, str, bytes, str]] = []
         for item in replacement_facts:
             if not isinstance(item, dict):
                 return {"status": "rejected", "reason": "invalid_replacement_item"}
@@ -1323,21 +1508,27 @@ class AstakosStore:
                 )
                 return {"status": "rejected", "reason": "secret_detected"}
             vec_bytes, emb_model = self._embed_text(clean)
-            rels = _normalize_relationships(item.get("relationships"), fallback_subject=str(item.get("entity") or ""))
-            prepared.append((dict(item), clean, fold_greek(clean), vec_bytes, emb_model, rels))
+            prepared.append((dict(item), clean, fold_greek(clean), vec_bytes, emb_model))
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
             prow = conn.execute("SELECT * FROM facts WHERE id = ?", (replaces_id,)).fetchone()
-            if not prow or prow["status"] != "active":
+            if not prow:
                 return {"status": "rejected", "reason": "parent_not_active"}
             parent = self._row_to_dict(prow)
+            ok, reason = can_read_fact(eff_ctx, parent)
+            if not ok:
+                return {"status": "rejected", "reason": reason}
+            if not _source_channel_allowed(eff_ctx, parent["applicable_channel"]):
+                return {"status": "rejected", "reason": "source_channel_denied"}
+            if parent["status"] != "active" or not _expiry_is_current(parent["valid_until"], now_iso):
+                return {"status": "rejected", "reason": "parent_not_active"}
             p_vis = normalize_visibility(parent.get("visibility"), parent.get("scope"))
             if expected_revision is not None and int(parent.get("revision") or 1) != int(expected_revision):
                 return {"status": "rejected", "reason": "stale_revision"}
 
             # Pre-validate EVERY replacement BEFORE any mutation
             term_limits = []
-            for item, clean, _, _, _, _ in prepared:
+            for item, clean, _, _, _ in prepared:
                 raw_vis = item.get("visibility") or item.get("scope")
                 child_vis = normalize_visibility(raw_vis) if raw_vis is not None else p_vis
                 ok_m, m_reason = can_mutate_target(
@@ -1346,17 +1537,70 @@ class AstakosStore:
                 if not ok_m:
                     return {"status": "rejected", "reason": m_reason}
                 requested_type = str(item.get("memory_type") or parent["memory_type"]).strip().lower()
+                if child_vis == "user_private" and not parent["owner_user_id"]:
+                    return {"status": "rejected", "reason": "user_private_requires_preserved_owner"}
+                if child_vis == "session" and not eff_ctx.session_id:
+                    return {"status": "rejected", "reason": "session_visibility_requires_session_id"}
+                requested_channel = item.get("applicable_channel")
+                child_channel = parent["applicable_channel"]
+                if requested_channel is not None:
+                    if not isinstance(requested_channel, str):
+                        return {"status": "rejected", "reason": "invalid_applicable_channel"}
+                    requested_channel = requested_channel.strip().lower() or None
+                    if child_channel and requested_channel != child_channel:
+                        return {"status": "rejected", "reason": "applicable_channel_change_denied"}
+                    if not _source_channel_allowed(eff_ctx, requested_channel):
+                        return {"status": "rejected", "reason": "target_channel_denied"}
+                    child_channel = requested_channel
                 if requested_type not in MEMORY_TYPES:
                     requested_type = "fact"
                 try:
                     child_type, child_until = memory_validity(
                         clean, requested_type, item.get("valid_until"),
-                        now=now, relation_type=str(item.get("relation_type") or ""),
+                        now=now, relation_type=str(item.get("relation_type", parent["relation_type"]) or ""),
                         host_local_time=host_local_time,
                     )
-                    term_limits.append((child_type, _earliest_expiry(child_until, parent["valid_until"])))
+                    term_limits.append((child_type, _earliest_expiry(child_until, parent["valid_until"]), child_vis, child_channel))
                 except (ValueError, TypeError, OverflowError):
                     return {"status": "rejected", "reason": "invalid_valid_until"}
+
+            parent_fields = parent["structured_value"]
+            patches = [item.get("structured_value", {}) for item, *_ in prepared]
+            if not isinstance(parent_fields, dict) or any(not isinstance(patch, dict) for patch in patches):
+                return {"status": "rejected", "reason": "invalid_structured_value"}
+            if any("migration_batch_id" in patch for patch in patches):
+                return {"status": "rejected", "reason": "reserved_migration_provenance"}
+            batch_id = parent_fields.get("migration_batch_id")
+            parent_fields = {key: value for key, value in parent_fields.items() if key != "migration_batch_id"}
+            if len(patches) == 1:
+                child_fields = [_overlay_split_fields(parent_fields, patches[0])]
+            else:
+                if any(sum(key in patch for patch in patches) != 1 for key in parent_fields):
+                    return {"status": "rejected", "reason": "split_requires_structured_partition"}
+                child_fields = [
+                    _overlay_split_fields({key: parent_fields[key] for key in patch if key in parent_fields}, patch)
+                    for patch in patches
+                ]
+            if payload_contains_secret(child_fields):
+                return {"status": "rejected", "reason": "secret_detected"}
+            if batch_id is not None:
+                for fields in child_fields:
+                    fields["migration_batch_id"] = batch_id
+
+            live_edges = conn.execute(
+                "SELECT subject_entity_id, predicate, object_entity_id, polarity FROM entity_relationships "
+                "WHERE source_fact_id = ? AND profile_id = ? AND status = 'active' AND expiry_is_current(valid_until, ?)",
+                (replaces_id, eff_ctx.profile_id, now_iso),
+            ).fetchall()
+            child_edges = [
+                _normalize_relationships(item.get("relationships"), fallback_subject=str(item.get("entity") or parent["entity"]))
+                for item, *_ in prepared
+            ]
+            if live_edges:
+                edge_fields = ("subject_entity_id", "predicate", "object_entity_id", "polarity")
+                assigned = {tuple(edge[key] for key in edge_fields) for edges in child_edges for edge in edges}
+                if any(tuple(row) not in assigned for row in live_edges):
+                    return {"status": "rejected", "reason": "split_requires_relationship_assignment"}
 
             next_rev = int(parent.get("revision") or 1) + 1
             new_ids = [uuid4().hex for _ in prepared]
@@ -1370,22 +1614,13 @@ class AstakosStore:
             )
             self._retire_relationships_for_sources(conn, [replaces_id], new_status="superseded", now_iso=now_iso)
 
-            for new_id, (item, clean, folded, vec_bytes, emb_model, rels), (eff_mtype, eff_vu) in zip(new_ids, prepared, term_limits):
-                raw_vis = item.get("visibility") or item.get("scope")
-                child_vis = normalize_visibility(raw_vis) if raw_vis is not None else p_vis
-                # Preserve restricted visibility and applicable_channel from parent unless missing on parent
-                if parent.get("applicable_channel"):
-                    app_ch = parent["applicable_channel"]
-                else:
-                    rch = item.get("applicable_channel")
-                    app_ch = str(rch).strip().lower() if isinstance(rch, str) and rch.strip().lower() in APPLICABLE_CHANNELS else None
-
+            for new_id, (item, clean, folded, vec_bytes, emb_model), (eff_mtype, eff_vu, child_vis, app_ch), fields, eff_rels in zip(new_ids, prepared, term_limits, child_fields, child_edges):
                 eff_entity = str(item.get("entity") or parent.get("entity") or "").strip()
                 eff_domain = str(item.get("domain") or parent.get("domain") or "").strip()
-                eff_imp = max(0.0, min(1.0, float(item.get("importance", parent["importance"] or 0.85))))
-                eff_owner = str(parent.get("owner_user_id") or eff_ctx.user_id or "")
-                eff_sid = str(parent.get("session_id") or eff_ctx.session_id or "")
-                markers = item.get("state_markers") if isinstance(item.get("state_markers"), list) else []
+                eff_imp = max(0.0, min(1.0, float(item.get("importance", parent["importance"]))))
+                eff_owner = parent["owner_user_id"]
+                eff_sid = eff_ctx.session_id if child_vis == "session" else parent["session_id"]
+                markers = item.get("state_markers", parent["state_markers"])
                 leg_scope = "global" if child_vis == "global" else "session"
 
                 conn.execute(
@@ -1402,24 +1637,27 @@ class AstakosStore:
                     """,
                     (
                         new_id, eff_ctx.profile_id, eff_owner, child_vis, leg_scope, eff_sid,
-                        app_ch, parent_origin, eff_mtype, str(item.get("slot_key") or "").strip(),
-                        eff_entity, canonical_entity_id(eff_entity), str(item.get("attribute") or "").strip(),
-                        eff_domain, json.dumps(item.get("structured_value") or {}, ensure_ascii=False),
-                        clean, folded, "curator_split", replaces_id,
+                        app_ch, parent_origin, eff_mtype, str(item.get("slot_key", parent["slot_key"] if len(prepared) == 1 else "")).strip(),
+                        eff_entity, canonical_entity_id(eff_entity), str(item.get("attribute", parent["attribute"] if len(prepared) == 1 else "")).strip(),
+                        eff_domain, json.dumps(fields, ensure_ascii=False),
+                        clean, folded, parent["provenance_source"], parent["provenance_ref"],
                         str(item.get("verification_state") or parent.get("verification_state") or "user_confirmed"),
                         float(item.get("confidence", parent.get("confidence", 0.9))), eff_imp,
                         merged_json, next_rev, now_iso, now_iso, eff_vu,
-                        str(item.get("relation_type") or "").strip(),
+                        str(item.get("relation_type", parent["relation_type"]) or "").strip(),
                         json.dumps([str(m) for m in markers], ensure_ascii=False),
                         vec_bytes, emb_model, now_iso, now_iso,
                     ),
                 )
-                eff_rels = rels or _normalize_relationships(None, fallback_subject=eff_entity)
+                alias_rows = conn.execute(
+                    "SELECT alias_raw FROM fact_entity_aliases WHERE profile_id = ? AND fact_id = ? AND entity_id = ? ORDER BY alias_folded",
+                    (eff_ctx.profile_id, replaces_id, canonical_entity_id(eff_entity)),
+                ).fetchall()
                 self._upsert_entity_and_rels(
                     conn,
                     profile_id=eff_ctx.profile_id,
                     entity=eff_entity,
-                    aliases=item.get("aliases") or (),
+                    aliases=[*(row["alias_raw"] for row in alias_rows), *(item.get("aliases") or ())],
                     fact_id=new_id,
                     relationships=eff_rels,
                     visibility=child_vis,
@@ -1456,7 +1694,8 @@ class AstakosStore:
         session_id: str = "",
         applicable_channel: Optional[str] = None,
         origin_channel: str = "",
-        importance: float = 0.85,
+        importance: Optional[float] = None,
+        structured_value: Optional[Dict[str, Any]] = None,
         relationships: Sequence[Dict[str, Any]] = (),
         source: str = "curator",
         now: Optional[datetime] = None,
@@ -1467,12 +1706,17 @@ class AstakosStore:
         clean = " ".join((content or "").split())
         if not clean:
             return {"status": "rejected", "reason": "empty_content"}
-        if contains_secret(clean) or payload_contains_secret({"entity": entity, "attribute": attribute, "slot_key": slot_key}):
+        if contains_secret(clean) or payload_contains_secret({
+            "entity": entity, "attribute": attribute, "slot_key": slot_key, "domain": domain,
+            "aliases": aliases, "relationships": relationships, "structured_value": structured_value,
+        }):
             self._write_tx(
                 "log_secret_merge",
-                lambda c: self._log(c, "REJECT_SECRET", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, slot_key=slot_key, reason="secret_in_merge", source=source),
+                lambda c: self._log(c, "REJECT_SECRET", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, reason="secret_in_merge", source=source),
             )
             return {"status": "rejected", "reason": "secret_detected"}
+        if structured_value is not None and not isinstance(structured_value, dict):
+            return {"status": "rejected", "reason": "invalid_structured_value"}
 
         distinct_ids = list(dict.fromkeys(str(fid).strip() for fid in source_ids if str(fid).strip()))
         if len(distinct_ids) < 2:
@@ -1485,8 +1729,6 @@ class AstakosStore:
         now_iso = _utc_now(now)
         folded = fold_greek(clean)
         vec_bytes, emb_model = self._embed_text(clean)
-        rel_list = _normalize_relationships(relationships, fallback_subject=entity)
-
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
             ph = ",".join("?" for _ in distinct_ids)
             rows = conn.execute(f"SELECT * FROM facts WHERE id IN ({ph})", tuple(distinct_ids)).fetchall()
@@ -1494,13 +1736,16 @@ class AstakosStore:
             if len(rows) != len(distinct_ids):
                 return {"status": "rejected", "reason": "partial_or_missing_source_ids"}
 
-            sources = [self._row_to_dict(r) for r in rows]
+            rows_by_id = {r["id"]: r for r in rows}
+            sources = [self._row_to_dict(rows_by_id[fid]) for fid in distinct_ids]
             for s in sources:
-                if s["status"] != "active":
-                    return {"status": "rejected", "reason": f"inactive_source_in_merge:{s['status']}"}
                 ok_r, r_reason = can_read_fact(eff_ctx, s)
                 if not ok_r:
                     return {"status": "rejected", "reason": r_reason}
+                if not _source_channel_allowed(eff_ctx, s["applicable_channel"]):
+                    return {"status": "rejected", "reason": "source_channel_denied"}
+                if s["status"] != "active":
+                    return {"status": "rejected", "reason": f"inactive_source_in_merge:{s['status']}"}
 
             # Reject distinct dated events or conflicting negation polarity
             dates = {_LITERAL_DATE_RE.search(s["content"]).group(0) for s in sources if _LITERAL_DATE_RE.search(s["content"])}
@@ -1508,23 +1753,25 @@ class AstakosStore:
                 return {"status": "rejected", "reason": "cannot_merge_distinct_events"}
             if any(row["valid_until"] or row["memory_type"] == "temporary_state" for row in sources):
                 return {"status": "rejected", "reason": "cannot_merge_time_limited_facts"}
+            if len({s["memory_type"] for s in sources}) > 1:
+                return {"status": "rejected", "reason": "mixed_memory_types_in_merge"}
+            relation_types = {s["relation_type"] for s in sources if s["relation_type"]}
+            if len(relation_types) > 1 or relation_types & _EPISODIC_RELATION_TYPES:
+                return {"status": "rejected", "reason": "incompatible_relation_types_in_merge"}
 
-            neg_flags = {extract_comparison_signals(s["content"])["negated"] for s in sources}
+            signals = [extract_comparison_signals(s["content"]) for s in sources]
+            neg_flags = {signal["negated"] for signal in signals}
             if len(neg_flags) > 1:
                 return {"status": "rejected", "reason": "conflicting_polarity_in_merge"}
 
             # Compatibility of applicable_channel, entity, visibility, owner_user_id
-            channels = {
-                s["applicable_channel"].strip().lower()
-                for s in sources
-                if isinstance(s.get("applicable_channel"), str) and s["applicable_channel"].strip()
-            }
+            channels = {s["applicable_channel"] or None for s in sources}
             if len(channels) > 1:
                 return {"status": "rejected", "reason": "conflicting_applicable_channels"}
-            inferred_ch = next(iter(channels)) if len(channels) == 1 else None
+            inferred_ch = next(iter(channels))
             if applicable_channel is not None:
                 req_ch = applicable_channel.strip().lower() or None
-                if inferred_ch and req_ch != inferred_ch:
+                if req_ch != inferred_ch:
                     return {"status": "rejected", "reason": "channel_override_mismatch"}
                 app_ch = req_ch
             else:
@@ -1542,14 +1789,33 @@ class AstakosStore:
             if src_vis == "global" and eff_ctx.session_id and scope == "session":
                 return {"status": "rejected", "reason": "session_cannot_retire_global_facts"}
 
-            owners = {str(s.get("owner_user_id") or "") for s in sources if s.get("owner_user_id")}
+            owners = {str(s.get("owner_user_id") or "") for s in sources}
             if len(owners) > 1:
                 return {"status": "rejected", "reason": "mixed_owners_in_merge"}
-            eff_owner = next(iter(owners), "") or eff_ctx.user_id
+            eff_owner = next(iter(owners))
 
-            entities_in_src = {canonical_entity_id(s.get("entity") or "") for s in sources if s.get("entity")}
+            entity_ids = [canonical_entity_id(s["entity"]) for s in sources]
+            entities_in_src = set(filter(None, entity_ids))
             if len(entities_in_src) > 1:
                 return {"status": "rejected", "reason": "mixed_entities_in_merge"}
+            slots = {s["slot_key"] for s in sources}
+            same_entity = len(entities_in_src) == 1 and all(entity_ids)
+            same_slot = len(slots) == 1 and "" not in slots
+            same_id = bool(set.intersection(*(set(extract_strong_ids(s["content"])) for s in sources)))
+            if not (same_entity or same_slot or same_id):
+                return {"status": "rejected", "reason": "unrelated_sources_in_merge"}
+            if entity and entities_in_src and canonical_entity_id(entity) not in entities_in_src:
+                return {"status": "rejected", "reason": "entity_override_mismatch"}
+            for i, a in enumerate(sources):
+                for j, b in enumerate(sources[:i]):
+                    same_facet = (a["slot_key"] and a["slot_key"] == b["slot_key"]) or (
+                        a["attribute"] and fold_greek(a["attribute"]) == fold_greek(b["attribute"])
+                    )
+                    if same_facet and any(
+                        signals[i][field] and signals[j][field] and signals[i][field] != signals[j][field]
+                        for field in ("numbers", "weekdays")
+                    ):
+                        return {"status": "rejected", "reason": "conflicting_comparison_signals_in_merge"}
 
             first = sources[0]
             eff_entity = (entity or first.get("entity") or "").strip()
@@ -1558,8 +1824,49 @@ class AstakosStore:
             eff_domain = (domain or first.get("domain") or "").strip()
             eff_sid = str(first.get("session_id") or eff_ctx.session_id or "")
             new_id = uuid4().hex
-            valid_ids = [s["id"] for s in sources]
+            valid_ids = distinct_ids
             next_rev = max(int(s.get("revision") or 1) for s in sources) + 1
+            fields: Dict[str, Any] = {}
+            if any(not isinstance(s["structured_value"], dict) for s in sources):
+                return {"status": "rejected", "reason": "conflicting_structured_values_in_merge"}
+            batch_id = sources[0]["structured_value"].get("migration_batch_id")
+            if any(s["structured_value"].get("migration_batch_id") != batch_id for s in sources):
+                return {"status": "rejected", "reason": "mixed_migration_batches_in_merge"}
+            if structured_value is not None and "migration_batch_id" in structured_value and (
+                batch_id is None or structured_value["migration_batch_id"] != batch_id
+            ):
+                return {"status": "rejected", "reason": "reserved_migration_provenance"}
+            for s in sources:
+                if not _merge_structured_fields(fields, s["structured_value"]):
+                    return {"status": "rejected", "reason": "conflicting_structured_values_in_merge"}
+            if structured_value is not None and not _merge_structured_fields(fields, structured_value):
+                return {"status": "rejected", "reason": "conflicting_structured_values_in_merge"}
+            markers = list(dict.fromkeys(marker for s in sources for marker in s["state_markers"]))
+            trust = ("uncertain", "assistant_inferred", "user_confirmed", "verified")
+            vstate = min((s["verification_state"] if s["verification_state"] in trust else "uncertain" for s in sources), key=trust.index)
+            confidence = min(s["confidence"] for s in sources)
+            eff_importance = max(s["importance"] for s in sources) if importance is None else max(0.0, min(1.0, float(importance)))
+            rel_clause, rel_params = sql_retrieval_filter(eff_ctx, alias="")
+            inherited_rels = conn.execute(
+                f"SELECT * FROM entity_relationships WHERE source_fact_id IN ({ph}) AND status = 'active' "
+                f"AND expiry_is_current(valid_until, ?) AND {rel_clause} ORDER BY id",
+                (*valid_ids, now_iso, *rel_params),
+            ).fetchall()
+            rels: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+            for rel in [*(dict(row) for row in inherited_rels), *_normalize_relationships(relationships, fallback_subject=eff_entity)]:
+                if "visibility" in rel and (
+                    rel["visibility"] != src_vis or rel["owner_user_id"] != eff_owner
+                    or (src_vis == "session" and rel["session_id"] != eff_sid)
+                    or (rel["applicable_channel"] and rel["applicable_channel"] != app_ch)
+                    or rel["valid_until"] is not None
+                ):
+                    return {"status": "rejected", "reason": "incompatible_relationship_scope_in_merge"}
+                key = (rel["subject_entity_id"], rel["predicate"], rel["object_entity_id"])
+                prior = rels.get(key)
+                if prior and prior["polarity"] != rel["polarity"]:
+                    return {"status": "rejected", "reason": "conflicting_relationships_in_merge"}
+                if prior is None or rel["confidence"] < prior["confidence"]:
+                    rels[key] = rel
 
             for old_id in valid_ids:
                 conn.execute(
@@ -1579,23 +1886,23 @@ class AstakosStore:
                     status, superseded_by, superseded_by_ids_json, merged_from_json, revision,
                     observed_at, valid_from, valid_until, relation_type, state_markers_json,
                     embedding, embed_model, recall_count, last_recalled_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, 'curator_merge', ?, 'user_confirmed', 0.92, ?, 'active', NULL, '[]', ?, ?, ?, ?, NULL, '', '[]', ?, ?, 0, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'curator_merge', ?, ?, ?, ?, 'active', NULL, '[]', ?, ?, ?, ?, NULL, ?, ?, ?, ?, 0, NULL, ?, ?)
                 """,
                 (
                     new_id, eff_ctx.profile_id, eff_owner, src_vis, leg_scope, eff_sid,
                     app_ch, (origin_channel or first.get("origin_channel") or eff_ctx.origin_channel or "").strip().lower(),
                     first.get("memory_type") or "fact", eff_slot, eff_entity, canonical_entity_id(eff_entity),
-                    eff_attr, eff_domain, clean, folded, ",".join(valid_ids),
-                    max(0.0, min(1.0, float(importance))), json.dumps(valid_ids), next_rev,
-                    now_iso, now_iso, vec_bytes, emb_model, now_iso, now_iso,
+                    eff_attr, eff_domain, json.dumps(fields, ensure_ascii=False), clean, folded, ",".join(valid_ids),
+                    vstate, confidence, eff_importance, json.dumps(valid_ids), next_rev,
+                    now_iso, now_iso, next(iter(relation_types), ""), json.dumps(markers, ensure_ascii=False),
+                    vec_bytes, emb_model, now_iso, now_iso,
                 ),
             )
-            inherited_merge_aliases: List[str] = list(aliases)
+            inherited_merge_aliases: List[str] = []
             eff_merge_eid = canonical_entity_id(eff_entity)
-            if not inherited_merge_aliases and eff_merge_eid and valid_ids:
-                ph_m = ",".join("?" for _ in valid_ids)
+            if eff_merge_eid:
                 m_alias_rows = conn.execute(
-                    f"SELECT DISTINCT alias_raw FROM fact_entity_aliases WHERE profile_id = ? AND entity_id = ? AND fact_id IN ({ph_m})",
+                    f"SELECT DISTINCT alias_raw FROM fact_entity_aliases WHERE profile_id = ? AND entity_id = ? AND fact_id IN ({ph}) ORDER BY alias_raw",
                     (eff_ctx.profile_id, eff_merge_eid, *valid_ids),
                 ).fetchall()
                 inherited_merge_aliases = [str(r["alias_raw"]) for r in m_alias_rows if r["alias_raw"]]
@@ -1603,9 +1910,9 @@ class AstakosStore:
                 conn,
                 profile_id=eff_ctx.profile_id,
                 entity=eff_entity,
-                aliases=inherited_merge_aliases,
+                aliases=[*inherited_merge_aliases, *aliases],
                 fact_id=new_id,
-                relationships=rel_list,
+                relationships=list(rels.values()),
                 visibility=src_vis,
                 session_id=eff_sid,
                 owner_user_id=eff_owner,
@@ -1641,7 +1948,7 @@ class AstakosStore:
                 return False
             fact = self._row_to_dict(row)
             ok, _ = can_read_fact(eff_ctx, fact)
-            if not ok:
+            if not ok or not _source_channel_allowed(eff_ctx, fact["applicable_channel"]):
                 return False
             conn.execute(
                 "UPDATE facts SET status = 'forgotten', valid_until = COALESCE(valid_until, ?), updated_at = ? WHERE id = ?",
@@ -1690,7 +1997,7 @@ class AstakosStore:
                     (eff_ctx.profile_id, ceil_imp, cutoff),
                 ).fetchall()
             else:
-                clause, params = sql_read_filter(eff_ctx, alias="")
+                clause, params = sql_retrieval_filter(eff_ctx, alias="")
                 rows = conn.execute(
                     f"""
                     SELECT id, slot_key, importance, recall_count, updated_at
@@ -1741,7 +2048,7 @@ class AstakosStore:
                     (eff_ctx.profile_id, cutoff),
                 ).fetchall()
             else:
-                clause, params = sql_read_filter(eff_ctx, alias="")
+                clause, params = sql_retrieval_filter(eff_ctx, alias="")
                 rows = conn.execute(
                     f"SELECT id FROM facts WHERE {clause} AND status = 'forgotten' AND updated_at < ?",
                     (*params, cutoff),
@@ -1792,10 +2099,10 @@ class AstakosStore:
         def _tx(conn: sqlite3.Connection) -> None:
             for fid in fact_ids:
                 row = conn.execute("SELECT * FROM facts WHERE id = ?", (fid,)).fetchone()
-                if not row:
+                if not row or row["status"] != "active" or not _expiry_is_current(row["valid_until"], now_iso):
                     continue
                 ok, _ = can_read_fact(eff_ctx, self._row_to_dict(row))
-                if ok:
+                if ok and _source_channel_allowed(eff_ctx, row["applicable_channel"]):
                     conn.execute(
                         "UPDATE facts SET recall_count = recall_count + 1, last_recalled_at = ? WHERE id = ?",
                         (now_iso, fid),
@@ -1819,7 +2126,7 @@ class AstakosStore:
                 f"""
                 SELECT * FROM facts
                 WHERE status = 'active'
-                  AND expiry_is_current(valid_until, ?)
+                  AND interval_is_current(valid_from, valid_until, ?)
                   AND {clause}
                 ORDER BY importance DESC, updated_at DESC
                 """,
@@ -1848,7 +2155,7 @@ class AstakosStore:
             self._identity_cache.move_to_end(tok)
             return cached
 
-        vocab = build_phonetic_vocab_from_texts(r["content"] for r in active)
+        vocab_texts = [f["content"] for f in active]
         channels = APPLICABLE_CHANNELS
         ents: Set[str] = set()
         alias_map: Dict[str, Set[str]] = {}
@@ -1862,6 +2169,7 @@ class AstakosStore:
             if len(e) >= 3 and e not in channels:
                 ents.add(e)
                 alias_map.setdefault(e, {e})
+                vocab_texts.append(f["entity"])
 
         # Load aliases ONLY from active, authorized source facts in caller's scope.
         # Unattributed legacy aliases in entities.aliases_json are ignored conservatively.
@@ -1874,7 +2182,7 @@ class AstakosStore:
                     ph = ",".join("?" for _ in chunk)
                     alias_rows.extend(
                         self._conn.execute(
-                            f"SELECT fact_id, entity_id, entity_folded, alias_folded "
+                            f"SELECT fact_id, entity_id, alias_raw, alias_folded "
                             f"FROM fact_entity_aliases WHERE profile_id = ? AND fact_id IN ({ph})",
                             (ctx.profile_id, *chunk),
                         ).fetchall()
@@ -1894,8 +2202,9 @@ class AstakosStore:
             ents.add(fa)
             alias_map.setdefault(fn, {fn}).add(fa)
             alias_map.setdefault(fa, {fa}).add(fn)
+            vocab_texts.append(str(ar["alias_raw"] or ""))
 
-        entry = (vocab, ents, alias_map)
+        entry = (build_phonetic_vocab_from_texts(vocab_texts), ents, alias_map)
         self._identity_cache[tok] = entry
         self._identity_cache.move_to_end(tok)
         while len(self._identity_cache) > self._max_identity_caches:
@@ -1918,6 +2227,7 @@ class AstakosStore:
         now: Optional[datetime] = None,
     ) -> Tuple[List[Dict[str, Any]], str]:
         eff_ctx = ctx or self._ctx(session_id=session_id)
+        now = now or datetime.now(timezone.utc)
         active = self.list_active(ctx=eff_ctx, now=now)
         if not active:
             return [], query
@@ -1958,11 +2268,12 @@ class AstakosStore:
                             SELECT f.id, bm25(facts_fts) AS rank_score
                             FROM facts_fts
                             JOIN facts f ON facts_fts.rowid = f.rowid
-                            WHERE facts_fts MATCH ? AND f.status = 'active' AND {clause}
+                            WHERE facts_fts MATCH ? AND f.status = 'active'
+                              AND interval_is_current(f.valid_from, f.valid_until, ?) AND {clause}
                             ORDER BY rank_score ASC
                             LIMIT 40
                             """,
-                            (fts_expr, *params),
+                            (fts_expr, _utc_now(now), *params),
                         ).fetchall()
                         for pos, fr in enumerate(fts_rows):
                             fts_ranks[fr["id"]] = pos
@@ -1985,7 +2296,9 @@ class AstakosStore:
             rrf = 1.0 / (60.0 + d_rank) + (1.0 / (60.0 + f_rank) if f_rank is not None else 0.0)
             score = dense * 0.72 + min(0.20, rrf * 6.0) + float(fact["importance"]) * 0.05
             if exact_hits:
-                score += 0.35
+                # Preserve the full-match boost without giving a shared path
+                # the same weight as a match on the path and requested ticket.
+                score += 0.35 * exact_hits / len(strong_ids)
             fact["fts_rank"] = f_rank
             fact["exact_id_hits"] = exact_hits
             fact["score"] = score
@@ -2009,11 +2322,13 @@ class AstakosStore:
         if not candidates:
             return candidates
         eff_ctx = ctx or self._ctx(session_id=session_id)
+        now = now or datetime.now(timezone.utc)
         now_iso = _utc_now(now)
         active = self.list_active(ctx=eff_ctx, now=now)
-        if not active:
-            return candidates
         active_by_id = {f["id"]: f for f in active}
+        candidates = [candidate for candidate in candidates if candidate.get("id") in active_by_id]
+        if not candidates:
+            return []
         active_by_ent: Dict[str, List[Dict[str, Any]]] = {}
         for f in active:
             eid = f.get("entity_id") or canonical_entity_id(f.get("entity") or "")
@@ -2029,7 +2344,8 @@ class AstakosStore:
 
         with self._lock:
             for anchor in anchors:
-                subj_id = anchor.get("entity_id") or canonical_entity_id(anchor.get("entity") or "")
+                current_anchor = active_by_id[anchor["id"]]
+                subj_id = current_anchor.get("entity_id") or canonical_entity_id(current_anchor.get("entity") or "")
                 if not subj_id:
                     continue
                 rel_rows = self._conn.execute(
@@ -2039,7 +2355,7 @@ class AstakosStore:
                       AND subject_entity_id = ?
                       AND status = 'active'
                       AND polarity = 'positive'
-                      AND expiry_is_current(valid_until, ?)
+                      AND interval_is_current(valid_from, valid_until, ?)
                     """,
                     (eff_ctx.profile_id, subj_id, now_iso),
                 ).fetchall()
@@ -2048,11 +2364,9 @@ class AstakosStore:
                     ok_rel, _ = can_expand_relationship(eff_ctx, rel)
                     if not ok_rel:
                         continue
-                    src_fact = active_by_id.get(rel["source_fact_id"])
-                    if src_fact is None or src_fact["id"] != anchor["id"]:
-                        # Relationship must be backed by the authorized active anchor fact
-                        if src_fact is None:
-                            continue
+                    # The supporting fact may differ from the anchor, but both must be current and visible.
+                    if rel["source_fact_id"] not in active_by_id:
+                        continue
                     obj_id = rel["object_entity_id"]
                     for target_fact in active_by_ent.get(obj_id, []):
                         bkey = (anchor["id"], target_fact["id"])
@@ -2105,8 +2419,7 @@ class AstakosStore:
         if slot_key:
             sk_low = slot_key.strip().lower()
             exact = [r for r in items if r["slot_key"].lower() == sk_low]
-            if exact:
-                return exact[:limit]
+            return exact[:limit]
         if entity:
             ent_stems = {greek_stem(t) for t in folded_tokens(entity) if t}
             items = [
@@ -2138,10 +2451,10 @@ class AstakosStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_diagnostics(self, *, ctx: Optional[AccessContext] = None) -> Dict[str, Any]:
+    def get_diagnostics(self, *, ctx: Optional[AccessContext] = None, now: Optional[datetime] = None) -> Dict[str, Any]:
         """P2 safe diagnostics scoped strictly to authorized records unless is_profile_admin=True (zero PII)."""
         eff_ctx = ctx or self._ctx()
-        now_iso = _utc_now()
+        now_iso = _utc_now(now)
         with self._lock:
             self._ensure_open()
             where, args = (
@@ -2156,7 +2469,7 @@ class AstakosStore:
             ).fetchall())
             type_counts = dict(self._conn.execute(
                 f"""SELECT memory_type, COUNT(*) FROM facts WHERE {where}
-                    AND status = 'active' AND expiry_is_current(valid_until, ?) GROUP BY memory_type""",
+                    AND status = 'active' AND interval_is_current(valid_from, valid_until, ?) GROUP BY memory_type""",
                 (*args, now_iso),
             ).fetchall())
             if eff_ctx.is_profile_admin:
@@ -2166,27 +2479,19 @@ class AstakosStore:
                         (eff_ctx.profile_id,),
                     ).fetchone()[0]
                 )
-                rel_counts = dict(
-                    self._conn.execute(
-                        "SELECT status, COUNT(*) FROM entity_relationships WHERE profile_id = ? GROUP BY status",
-                        (eff_ctx.profile_id,),
-                    ).fetchall()
-                )
             else:
                 ent_count = int(
                     self._conn.execute(
-                        f"SELECT COUNT(DISTINCT entity_id) FROM facts WHERE {where} AND status = 'active' AND entity_id != '' AND expiry_is_current(valid_until, ?)",
+                        f"SELECT COUNT(DISTINCT entity_id) FROM facts WHERE {where} AND status = 'active' AND entity_id != '' AND interval_is_current(valid_from, valid_until, ?)",
                         (*args, now_iso),
                     ).fetchone()[0]
                 )
-                rel_clause, rel_params = sql_retrieval_filter(eff_ctx, alias="")
-                # Relationships reuse same visibility/session_id/owner_user_id schema columns
-                rel_counts = dict(
-                    self._conn.execute(
-                        f"SELECT status, COUNT(*) FROM entity_relationships WHERE {rel_clause} GROUP BY status",
-                        rel_params,
-                    ).fetchall()
-                )
+            rel_counts = dict(self._conn.execute(
+                f"""SELECT CASE WHEN status = 'active' AND NOT expiry_is_current(valid_until, ?)
+                           THEN 'expired' ELSE status END AS effective_status, COUNT(*)
+                    FROM entity_relationships WHERE {where} GROUP BY effective_status""",
+                (now_iso, *args),
+            ).fetchall())
             metric_counts = dict(
                 self._conn.execute(
                     "SELECT outcome, COUNT(*) FROM curator_metrics WHERE profile_id = ? GROUP BY outcome",

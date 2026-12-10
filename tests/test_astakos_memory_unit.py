@@ -109,6 +109,7 @@ class AstakosMemoryUnitTests(unittest.TestCase):
             entity="Νικόλαος",
             relation_type="temporary_state",
             state_markers=["away"],
+            now=datetime(2026, 6, 13, tzinfo=timezone.utc),
         )
         e2 = self.store.add_fact(
             "Στις 2026-06-17, πήγαμε να πάρουμε τον Νικόλαο από την κατασκήνωση.",
@@ -116,6 +117,7 @@ class AstakosMemoryUnitTests(unittest.TestCase):
             entity="Νικόλαος",
             relation_type="follow_up",
             state_markers=["returned"],
+            now=datetime(2026, 6, 17, tzinfo=timezone.utc),
         )
         self.assertEqual(e1["status"], "added")
         self.assertEqual(e2["status"], "added")
@@ -224,7 +226,8 @@ class AstakosMemoryUnitTests(unittest.TestCase):
         self.assertEqual(len(self.store.history(ctx=ctx)), 1)
 
     def test_legacy_offset_expiry_excluded_from_current_recall_and_diagnostics(self) -> None:
-        fact = self.store.add_fact("Συνθετικό σημείωμα Atlas για έλεγχο λήξης.")
+        fact = self.store.add_fact("Συνθετικό σημείωμα Atlas για έλεγχο λήξης.",
+                                   now=datetime(2020, 12, 10, 12, tzinfo=timezone.utc))
         with self.store._conn:
             self.store._conn.execute(
                 "UPDATE facts SET valid_until = ? WHERE id = ?", ("2020-12-10T18:00:00+02:00", fact["id"]),
@@ -567,7 +570,7 @@ class AstakosMemoryUnitTests(unittest.TestCase):
             entity="Kestrel",
         )
         self.assertEqual(rej["status"], "rejected")
-        self.assertEqual(rej["reason"], "conflicting_applicable_channels")
+        self.assertEqual(rej["reason"], "source_channel_denied")
         from astakos_memory.authz import AccessContext
 
         for channel, fact in (("telegram", c_tg), ("whatsapp", c_wa)):

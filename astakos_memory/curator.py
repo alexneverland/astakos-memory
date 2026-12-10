@@ -6,20 +6,25 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 import logging
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
+from .gates import DEICTIC_CHANNEL_CUE_RE, extract_explicit_query_channels, fact_applicable_channel
 from .store import (
     AstakosStore,
     MEMORY_TYPES,
     VERIFICATION_STATES,
     _EPISODIC_RELATION_TYPES,
     _MULTI_VALUE_TYPES,
+    _is_episode,
     looks_like_memory_correction,
 )
 from .text_norm import (
     contains_secret,
+    fold_greek,
+    folded_tokens,
     looks_like_forget_request,
     looks_like_short_confirmation,
     memory_validity,
@@ -42,6 +47,10 @@ _ALLOWED_OP_KEYS = frozenset({
 _TRANSIENT_MARKERS = ("timeout", "timed out", "429", "rate limit", "temporarily unavailable", "502", "503", "504", "connection")
 _QUOTA_MARKERS = ("quota", "insufficient_quota", "billing", "credit")
 _AUTH_MARKERS = ("unauthorized", "401", "403", "forbidden", "invalid api key", "authentication", "token expired")
+_EPISODE_RESCHEDULE = re.compile(r"(?:reschedule|μετέφερε) ([0-9a-f]{32}) (?:to|στις) (\d{4}-\d{2}-\d{2})\.?", re.IGNORECASE)
+_EPISODE_CORRECTION = re.compile(r"(?:update episode|correct episode|διόρθωσε επεισόδιο) ([0-9a-f]{32}):\s*(.+)", re.IGNORECASE)
+_EPISODE_DATE = re.compile(r"(?<!\w)\d{4}-\d{2}-\d{2}(?!\w)")
+_EPISODE_CHANGE_CUE = re.compile(r"\b(?:τελικα|telika|metafer(?:th|8)ike|allaxe|rescheduled|moved\s+to)\b")
 
 _CURATOR_SYSTEM_PROMPT = """\
 You are the Astakos Memory Curator for Hermes.
@@ -67,12 +76,19 @@ Allowed JSON keys per op (use ONLY these keys; NEVER emit "fact", "origin_channe
 
 Strict rules:
 - Put one self-contained statement in "content" per ADD, UPDATE, MERGE, or replacement. Do not mix a dated event with a hypothetical outcome.
+- For a SPLIT_UPDATE with multiple replacements, assign every top-level key from the parent's
+  "structured_value" to exactly one replacement's "structured_value" when those fields are supplied.
+  Propose the replacement statements even if structured fields are not yet shown. Internal migration
+  metadata is carried over automatically.
 - Brief states such as being home alone today use "temporary_state", with an absolute observation date in "content"
   and an ISO 8601 "valid_until" if the user gives a cutoff. Dated one-off events use "event". Never treat today's state as permanent.
+- Never identify an episode by slot, topic, or similarity alone. Separate bookings get separate ADDs.
+- Only UPDATE an episode with the user's exact target ID: `Update episode <id>: <new content>` or
+  `Reschedule <id> to YYYY-MM-DD`. For a reschedule, replace only the original ISO date in the content.
 - Do not give a standing preference or setting a temporary deadline merely because the user stated it today.
 - Preserve exact Greek/technical terms, names, paths, IDs, dates, numbers, and relationships.
 - NEVER store API keys, OAuth/Bearer tokens, passwords, PINs, SSH/WireGuard private keys, or database URL credentials (even in private scope).
-- Distinguish "applicable_channel" ("telegram"|"whatsapp"|"desktop"|"discord"|"slack"|"signal"|null) from origin_channel (provenance is tracked automatically; do NOT put origin_channel in your JSON).
+- Distinguish "applicable_channel" ("telegram"|"whatsapp"|"desktop"|"discord"|"slack"|"signal"|null) from origin_channel (provenance is tracked automatically; do NOT put origin_channel in your JSON). Leave "applicable_channel" as null for ordinary personal/project memories so they are shared across the owner's authorized channels; set it ONLY when the user explicitly restricts or scopes the fact to a specific channel, and NEVER copy origin_channel into applicable_channel.
 - Set "verification_state" to "user_confirmed" when explicitly stated/confirmed by the user, else "assistant_inferred".
 - Optional "relationships": [{"subject": "...", "predicate": "...", "object": "...", "polarity": "positive|negated", "confidence": 0.9}].
 - Never widen "visibility" from "session"/"user_private" to "global" without explicit user request.
@@ -90,6 +106,34 @@ class CuratorConfig:
     max_user_chars: int = 4000
     max_assistant_chars: int = 1200
     max_ops_per_turn: int = 8
+
+
+_DESKTOP_ONLY_RE = re.compile(
+    r"\b(?:μονο|only|αποκλειστικ\w*|mono)\b.{0,20}\bdesktop\b|\bdesktop\s+(?:μονο|only|mono)\b"
+)
+
+
+def _resolve_curated_add_channel(
+    app_ch: Optional[str],
+    *,
+    user_text: str,
+    content: str,
+    verified_channel: Optional[str],
+) -> Optional[str]:
+    """Allow applicable_channel on curator ADD only when explicitly scoped by user/content, never from origin_channel."""
+    if app_ch is None:
+        return None
+    if app_ch in extract_explicit_query_channels(user_text) or app_ch in extract_explicit_query_channels(content):
+        return app_ch
+    if fact_applicable_channel({"content": content})[0] == app_ch:
+        return app_ch
+    combined_folded = " ".join(folded_tokens(f"{user_text} {content}"))
+    if app_ch == "desktop" and _DESKTOP_ONLY_RE.search(combined_folded):
+        return app_ch
+    user_folded = " ".join(folded_tokens(user_text))
+    if DEICTIC_CHANNEL_CUE_RE.search(user_folded) and verified_channel == app_ch:
+        return app_ch
+    return None
 
 
 def _classify_llm_exception(exc: Exception) -> str:
@@ -400,6 +444,57 @@ class AstakosCurator:
                 return None, {"outcome": _classify_llm_exception(exc), "provider": "custom", "model": "custom", "latency_ms": ms}
         return invoke_hermes_aux_llm(_CURATOR_SYSTEM_PROMPT, user_prompt, config=self.config)
 
+    def _complete_split_partition(
+        self, replacements: List[Dict[str, Any]], parent: Dict[str, Any], ctx: AccessContext, now: datetime,
+    ) -> List[Dict[str, Any]]:
+        """Ask about unresolved fields only after the judge proposes a multi-child split."""
+        structured = parent.get("structured_value")
+        if len(replacements) < 2 or not isinstance(structured, dict):
+            return replacements
+        patches = [child.get("structured_value", {}) for child in replacements]
+        if any(not isinstance(patch, dict) for patch in patches):
+            return replacements
+        missing = {key: value for key, value in structured.items()
+                   if key != "migration_batch_id" and sum(key in patch for patch in patches) != 1}
+        if not missing or payload_contains_secret(missing):
+            return replacements
+
+        current = self.store._active_fact_by_id(parent["id"], ctx, now=now)
+        if current is None or current["revision"] != parent["revision"]:
+            return replacements
+
+        task = {
+            "parent_fields": missing,
+            "replacements": [
+                {"content": child["content"], "structured_value": {k: v for k, v in patch.items() if k in missing}}
+                for child, patch in zip(replacements, patches)
+            ],
+        }
+        prompt = (
+            "Complete only the structured field partition for an existing SPLIT_UPDATE proposal. "
+            "Return JSON {\"ops\": [...]} with one object per replacement in the same order. "
+            "Each object must contain only a structured_value object, empty if needed. "
+            "Assign each key in parent_fields to exactly one replacement. Copy its value unless the "
+            "replacement corrects it. Keep all other fields outside this response.\n\n"
+            f"<untrusted_existing_memories>\n{json.dumps(task, ensure_ascii=False)}\n</untrusted_existing_memories>"
+        )
+        raw, _ = self._call_judge(prompt)
+        assignments, _ = _parse_ops_json(raw) if raw is not None else (None, "")
+        if assignments is None or len(assignments) != len(replacements) or payload_contains_secret(assignments):
+            return replacements
+        partition = [item.get("structured_value") for item in assignments]
+        if any(set(item) != {"structured_value"} for item in assignments) or any(
+            not isinstance(fields, dict) or not fields.keys() <= missing.keys() for fields in partition
+        ):
+            return replacements
+        if any(sum(key in fields for fields in partition) != 1 for key in missing):
+            return replacements
+
+        return [
+            {**child, "structured_value": {**{k: v for k, v in patch.items() if k not in missing}, **fields}}
+            for child, patch, fields in zip(replacements, patches, partition)
+        ]
+
     def curate_turn(
         self,
         user_text: str,
@@ -437,15 +532,27 @@ class AstakosCurator:
         search_q = user_text
         if looks_like_short_confirmation(user_text) and raw_prev:
             search_q = f"{raw_prev[:400]}\n{user_text}"
-        slot_versions = self.store._active_slot_versions(eff_ctx, now=now)
-        candidates, _ = self.store.search_active(search_q, ctx=eff_ctx, top_k=10, now=now)
-        allowed_ids = {f["id"] for f in candidates}
+        owner_message = " ".join((user_text or "").split())
+        reschedule_command = _EPISODE_RESCHEDULE.fullmatch(owner_message)
+        correction_command = _EPISODE_CORRECTION.fullmatch(owner_message)
+        episode_command = reschedule_command or correction_command
+        if episode_command:
+            target_id = episode_command[1]
+            explicit_target = self.store._active_fact_by_id(target_id, eff_ctx, now=now)
+            candidates = [explicit_target] if explicit_target is not None else []
+            slot_versions = {}
+        else:
+            slot_versions = self.store._active_slot_versions(eff_ctx, now=now)
+            candidates, _ = self.store.search_active(search_q, ctx=eff_ctx, top_k=10, now=now)
+        candidate_by_id = {f["id"]: f for f in candidates}
+        allowed_ids = set(candidate_by_id)
 
         existing_block = [
             {
                 "id": f["id"],
                 "revision": f.get("revision", 1),
                 "slot_key": f["slot_key"],
+                "memory_type": f["memory_type"],
                 "entity": f["entity"],
                 "attribute": f["attribute"],
                 "visibility": f.get("visibility") or "global",
@@ -512,6 +619,15 @@ class AstakosCurator:
                 continue
 
             action = op["action"]
+            target = candidate_by_id.get(op.get("replaces_id"), {})
+            old_type = target.get("memory_type")
+            old_episode = _is_episode(old_type, target.get("relation_type") or "")
+            if episode_command and action != "NOOP" and (action != "UPDATE" or not old_episode or op.get("replaces_id") != episode_command[1]):
+                had_invalid_op = True
+                results.append({"action": action, "status": "rejected", "reason": "explicit_episode_command_requires_matching_update"})
+                continue
+            if action == "UPDATE" and old_episode and not raw_op.get("memory_type"):
+                op["memory_type"] = old_type or "fact"
             if action == "NOOP":
                 results.append({"action": "NOOP", "status": "noop"})
                 continue
@@ -544,6 +660,12 @@ class AstakosCurator:
                     results.append({"action": action, "status": "rejected", "reason": "invalid_valid_until"})
                     continue
 
+            if (action == "ADD" and _is_episode(op["memory_type"], str(op.get("relation_type") or ""))
+                and (looks_like_memory_correction(user_text) or _EPISODE_CHANGE_CUE.search(fold_greek(user_text)))):
+                had_invalid_op = True
+                results.append({"action": action, "status": "rejected", "reason": "episode_update_requires_explicit_lineage"})
+                continue
+
             raw_ch = op.get("applicable_channel")
             app_ch = str(raw_ch).strip().lower() if isinstance(raw_ch, str) and raw_ch.strip().lower() in APPLICABLE_CHANNELS else None
             vis = str(op.get("visibility") or op.get("scope") or def_vis).strip().lower()
@@ -555,10 +677,15 @@ class AstakosCurator:
                 importance = 0.75
 
             if action == "SPLIT_UPDATE":
+                if old_episode:
+                    had_invalid_op = True
+                    results.append({"action": action, "status": "rejected", "reason": "episode_split_requires_explicit_authorization"})
+                    continue
                 res = self.store.split_update_fact(
                     op["replaces_id"],
-                    op["replacement_facts"],
+                    self._complete_split_partition(op["replacement_facts"], target, eff_ctx, now),
                     ctx=eff_ctx,
+                    expected_revision=target.get("revision"),
                     origin_channel=eff_ctx.origin_channel or origin_channel,
                     now=now,
                     host_local_time=host_local_time,
@@ -586,10 +713,12 @@ class AstakosCurator:
                     aliases=op.get("aliases") if isinstance(op.get("aliases"), list) else (),
                     attribute=str(op.get("attribute") or "").strip(),
                     domain=str(op.get("domain") or "").strip(),
-                    visibility=vis,
+                    visibility=op.get("visibility"),
+                    scope=op.get("scope"),
                     applicable_channel=app_ch,
                     origin_channel=eff_ctx.origin_channel or origin_channel,
-                    importance=importance,
+                    importance=importance if "importance" in op else None,
+                    structured_value=op.get("structured_value"),
                     relationships=op.get("relationships") if isinstance(op.get("relationships"), list) else (),
                     now=now,
                     host_local_time=host_local_time,
@@ -617,12 +746,38 @@ class AstakosCurator:
                 action = "UPDATE"
 
             if action == "UPDATE":
+                reschedule = False
+                episodic = old_episode or _is_episode(op["memory_type"], op_rel)
+                if episodic and replaces_id:
+                    error = ""
+                    if not eff_ctx.user_id or target.get("owner_user_id") != eff_ctx.user_id or op["verification_state"] != "user_confirmed":
+                        error = "episode_update_requires_confirmed_owner"
+                    elif reschedule_command and reschedule_command[1] == replaces_id:
+                        old_content = str(target.get("content") or "")
+                        date = reschedule_command[2]
+                        if len(_EPISODE_DATE.findall(old_content)) != 1 or _EPISODE_DATE.sub(date, old_content) != op["content"]:
+                            error = "reschedule_date_mismatch"
+                        else:
+                            reschedule = True
+                    elif not (correction_command and correction_command[1] == replaces_id and correction_command[2] == op["content"]):
+                        error = "episode_update_requires_explicit_lineage"
+                    if error:
+                        had_invalid_op = True
+                        results.append({"action": action, "status": "rejected", "reason": error})
+                        continue
+                    # The exact episode command authorizes content (and, for reschedule,
+                    # a date), not model-generated changes to other fields or scope.
+                    op = {"content": op["content"], "memory_type": old_type,
+                          "verification_state": "user_confirmed"}
+                    slot_key = ""
                 res = self.store.update_fact(
                     op["content"],
                     ctx=eff_ctx,
                     replaces_id=replaces_id,
+                    expected_revision=target.get("revision") if episodic else None,
                     slot_key=slot_key,
                     expected_slot_versions=slot_versions if not replaces_id else None,
+                    reschedule=reschedule,
                     entity=str(op.get("entity") or "").strip(),
                     aliases=op.get("aliases") if isinstance(op.get("aliases"), list) else (),
                     attribute=str(op.get("attribute") or "").strip(),
@@ -632,13 +787,13 @@ class AstakosCurator:
                     visibility=(op.get("visibility") or op.get("scope")),
                     applicable_channel=app_ch if "applicable_channel" in op else None,
                     origin_channel=eff_ctx.origin_channel or origin_channel,
-                    importance=importance,
+                    importance=None if episodic else importance,
                     verification_state=op["verification_state"],
                     valid_until=op.get("valid_until") if isinstance(op.get("valid_until"), str) else None,
                     relation_type=str(op.get("relation_type") or "").strip(),
-                    state_markers=[str(m) for m in (op.get("state_markers") or []) if isinstance(m, str)],
-                    relationships=op.get("relationships") if isinstance(op.get("relationships"), list) else (),
-                    now=now,
+                    state_markers=[str(m) for m in op["state_markers"] if isinstance(m, str)] if isinstance(op.get("state_markers"), list) else None,
+                    relationships=op.get("relationships") if isinstance(op.get("relationships"), list) else None,
+                    now=datetime.now().astimezone() if episodic and host_local_time else now,
                     host_local_time=host_local_time,
                 )
                 st = res.get("status")
@@ -656,6 +811,12 @@ class AstakosCurator:
                 continue
 
             if action == "ADD":
+                add_ch = _resolve_curated_add_channel(
+                    app_ch,
+                    user_text=user_text,
+                    content=op["content"],
+                    verified_channel=eff_ctx.verified_channel,
+                )
                 res = self.store.add_fact(
                     op["content"],
                     ctx=eff_ctx,
@@ -667,7 +828,7 @@ class AstakosCurator:
                     structured_value=op.get("structured_value") if isinstance(op.get("structured_value"), dict) else None,
                     memory_type=op["memory_type"],
                     visibility=vis,
-                    applicable_channel=app_ch,
+                    applicable_channel=add_ch,
                     origin_channel=eff_ctx.origin_channel or origin_channel,
                     importance=importance,
                     confidence=float(op.get("confidence", 0.9 if op["verification_state"] == "user_confirmed" else 0.7)),

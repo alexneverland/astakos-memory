@@ -164,13 +164,22 @@ def fold_greek(text: str) -> str:
     return stripped.replace("ς", "σ")
 
 
+def _normalize_secret_field_name(name: str) -> str:
+    return re.sub(r"[\s_-]+", "", fold_greek(name))
+
+
+_SECRET_FIELD_NAMES = frozenset(map(_normalize_secret_field_name, (
+    "password", "passwd", "pwd", "passphrase", "pin", "pin code", "access PIN", "device PIN", "unlock PIN",
+    "κωδικός", "κωδικός πρόσβασης", "API key", "secret key", "client secret", "private key", "auth token",
+    "access token", "refresh token", "session token", "OAuth token",
+)))
 
 _DAY_WORDS = (
     (re.compile(r"\b(?:χτεσ|χθεσ|xtes|xthes|yesterday)\b"), -1),
     (re.compile(r"\b(?:σημερα|simera|shmera|today)\b"), 0),
     (re.compile(r"\b(?:αυριο|avrio|aurio|tomorrow)\b"), 1),
 )
-_DATE_ANCHOR = re.compile(r"(?<![\w/.-])(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})(?![\w/.-])")
+_DATE_ANCHOR = re.compile(r"(?<![\w/.-])(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})(?![\w/-]|\.[\w.])")
 _TRANSIENT_STATE = re.compile(
     r"\b(?:στο σπιτι|sto spiti|at home|εκτοσ γραφειου|out of office|offline|"
     r"ακυρωθ\w*|cancelled|canceled|ειναι κλειστ\w*|einai kleist\w*|is closed|are closed|"
@@ -286,11 +295,17 @@ def redact_secrets(text: str) -> str:
 
 
 def payload_contains_secret(obj: Any) -> bool:
-    """Recursively check strings, dicts, and lists for embedded secrets."""
+    """Check nested values and recognize credentials supplied under a sensitive field name."""
     if isinstance(obj, str):
         return contains_secret(obj)
     if isinstance(obj, dict):
-        return any(payload_contains_secret(k) or payload_contains_secret(v) for k, v in obj.items())
+        for key, value in obj.items():
+            if isinstance(key, str) and value is not None and not isinstance(value, bool) and value != "":
+                if _normalize_secret_field_name(key) in _SECRET_FIELD_NAMES:
+                    return True
+            if payload_contains_secret(key) or payload_contains_secret(value):
+                return True
+        return False
     if isinstance(obj, (list, tuple, set)):
         return any(payload_contains_secret(x) for x in obj)
     return False
@@ -345,10 +360,9 @@ def greek_phonetic_key(word: str) -> str:
     if not w:
         return ""
     for src, dst in (
-        ("αι", "e"), ("ε", "e"),
-        ("ει", "i"), ("οι", "i"), ("υι", "i"), ("η", "i"), ("ι", "i"), ("υ", "i"),
-        ("ω", "o"), ("ο", "o"),
+        ("αι", "e"), ("ει", "i"), ("οι", "i"), ("υι", "i"),
         ("ου", "u"), ("αυ", "av"), ("ευ", "ev"),
+        ("ε", "e"), ("η", "i"), ("ι", "i"), ("υ", "i"), ("ω", "o"), ("ο", "o"),
         ("μπ", "b"), ("ντ", "d"), ("γκ", "g"), ("γγ", "ng"),
     ):
         w = w.replace(src, dst)
@@ -419,13 +433,13 @@ def is_greeklish_query(text: str) -> bool:
 
 def build_phonetic_vocab_from_texts(texts: Iterable[str]) -> Dict[str, str]:
     """Build unambiguous Greek phonetic-key -> canonical word map from allowed texts only."""
-    forms_by_key: Dict[str, Set[str]] = {}
+    forms_by_key: Dict[str, Dict[str, str]] = {}
     for txt in texts:
-        for tok in _GREEK_TOKEN_RE.findall(txt or ""):
+        for tok in _GREEK_TOKEN_RE.findall(unicodedata.normalize("NFC", txt or "")):
             key = greek_phonetic_key(tok)
             if key:
-                forms_by_key.setdefault(key, set()).add(tok.lower())
-    return {k: next(iter(v)) for k, v in forms_by_key.items() if len(v) == 1}
+                forms_by_key.setdefault(key, {}).setdefault(fold_greek(tok), tok.lower())
+    return {k: next(iter(forms.values())) for k, forms in forms_by_key.items() if len(forms) == 1}
 
 
 def normalize_greeklish_query(query: str, vocab: Optional[Dict[str, str]] = None) -> str:
@@ -437,19 +451,16 @@ def normalize_greeklish_query(query: str, vocab: Optional[Dict[str, str]] = None
     latin_words = [w.lower() for w in _LATIN_WORD_RE.findall(query)]
     if not latin_words:
         return query
-    # Only activate when at least one Latin token genuinely signals Greeklish (not pure English technical queries!)
+    # Vocabulary evidence licenses only the matched token, not neighboring English words.
+    vocab_matches = {
+        w: vmap[key]
+        for w in latin_words
+        if len(w) >= 4 and w not in _GREEKLISH_KEEP_EN
+        and (key := greek_phonetic_key(transliterate_greeklish_word(w))) in vmap
+    }
     has_greek = bool(_GREEK_RANGE_RE.search(query))
     mixed_gl_articles = {"o", "i", "to", "ta", "oi", "tis", "tou", "ton", "tin", "me"}
-    has_signal = (
-        is_greeklish_query(query)
-        or (has_greek and any(w in mixed_gl_articles for w in latin_words))
-        or any(
-            greek_phonetic_key(transliterate_greeklish_word(w)) in vmap
-            for w in latin_words
-            if w not in _GREEKLISH_KEEP_EN and len(w) >= 4
-        )
-    )
-    if not has_signal:
+    if not (vocab_matches or is_greeklish_query(query) or (has_greek and any(w in mixed_gl_articles for w in latin_words))):
         return query
 
     # Protect spans in two passes: case-insensitive tech patterns + case-sensitive Proper Nouns
@@ -458,7 +469,7 @@ def normalize_greeklish_query(query: str, vocab: Optional[Dict[str, str]] = None
         for m in pat.finditer(query):
             s, e = m.span()
             span_txt = query[s:e]
-            if span_txt.lower() in _GREEKLISH_MARKERS:
+            if pat is _PROTECTED_PROPER_RE and (span_txt.lower() in _GREEKLISH_MARKERS or span_txt.lower() in vocab_matches):
                 continue
             spans.append((s, e))
 
@@ -490,6 +501,8 @@ def normalize_greeklish_query(query: str, vocab: Optional[Dict[str, str]] = None
         if tok.startswith("PROTECTEDSPAN") and tok.endswith("Z"):
             return tok
         low = tok.lower()
+        if low in vocab_matches:
+            return vocab_matches[low]
         if not greek_context and low not in _GREEKLISH_MARKERS:
             return tok
         if low in {"o", "i", "to", "ta", "oi"}:

@@ -2,6 +2,20 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-beta.3] — 2026-12-10
+
+- Version structured-only corrections and preserve omitted nested JSON fields. Reject invalid JSON shapes and make whole-object replacement explicit.
+- Add optional structured payloads and an expected revision guard to `astakos_remember`; keep structured values in scoped history and preserve omitted visibility/type on explicit correction.
+- Reject explicit updates outside the target's verified channel and stop exact deduplication from hiding a differing structured value.
+- Preserve independent episodes, require explicit lineage for episode corrections, and permit a confirmed, bounded reschedule without reusing the old expiry. Recall checks both ends of the validity window.
+- Validate split field coverage and merge compatibility before retiring sources; preserve authorized structure, provenance and lineage. Scope lifecycle maintenance and relationship recall more tightly.
+- Improve Greeklish matching for authorized entities, aliases and attribute cues; preserve technical IDs and do not resolve ambiguous homophones by fiat.
+- Prevent `AstakosCurator` from copying `origin_channel` into `applicable_channel` on `ADD` (`_resolve_curated_add_channel`), keeping ordinary personal/project memories shared (`applicable_channel=None`) across attested linked-owner channels (`owner-links.json`, e.g., Desktop ↔ Telegram) while preserving explicit channel restrictions.
+- Filter generic Greek and English stopwords out of FTS stem-overlap fallback in `gates.select_prefetch_facts` so prepositions/articles cannot satisfy `overlap >= 2` below `min_dense`.
+- Remove overly broad `διακοπ\w*` from the `photo_media` domain query regex (`gates.py`) so words like «διακόπτης», «διακοπή ρεύματος», and bare «διακοπές» do not trigger false domain rejections while vacation-photo searches still match via `φωτογραφ\w*`/`βιντεο`/`photo`/`video`.
+- Expand Greeklish deictic and desktop channel cues (`edo`, `se ayto to kanali`, `ayto to kanali`, `sto desktop`) in `gates.py` so `_resolve_curated_add_channel` and `check_channel_compat` preserve Greek, unaccented, and Greeklish channel restrictions.
+- Align `scripts/benchmark_multilingual.py` to PR #4's verified-channel security boundary (34 cases: `16/16` positive hits, `0` forbidden leaks, `0` irrelevant hits on negatives, adding linked Desktop ↔ Telegram cases + `--json-out`/`--csv-out`) and expand the test suite to 108 tests including real Hermes `MemoryManager` cross-channel roundtrip and regression E2E coverage.
+
 ## [0.2.0-beta.2] — 2026-12-10
 
 - Expire day-bound temporary states and events at local midnight or an earlier cutoff. Resolve the host UTC offset on the expiry date.
