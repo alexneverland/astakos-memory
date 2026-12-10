@@ -22,8 +22,8 @@ from .authz import (
 from .curator import AstakosCurator, CuratorConfig, LLMCallable
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
 from .gates import select_prefetch_facts
-from .store import AstakosStore
-from .text_norm import contains_secret, redact_secrets, should_skip_prefetch
+from .store import AstakosStore, _expiry_is_current, _utc_now
+from .text_norm import contains_secret, memory_validity, redact_secrets, should_skip_prefetch
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +99,7 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "attribute": _prop("Attribute name (e.g. 'port', 'version', 'schedule')."),
             "domain": _prop("Optional functional domain tag."),
             "memory_type": _prop("fact|preference|decision|event|procedure|relationship|temporary_state"),
+            "valid_until": _prop("Optional expiry as an ISO 8601 timestamp with UTC offset."),
             "visibility": _prop("'global' (default), 'session', or 'user_private'.", enum=["global", "session", "user_private"]),
             "applicable_channel": _prop("Optional channel where this fact applies (telegram|whatsapp|desktop|discord|slack|signal)."),
             "importance": _prop("Importance 0.0-1.0 (default 0.8).", "number"),
@@ -126,7 +127,7 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
     ),
     _schema(
         "astakos_history",
-        "Inspect historical (superseded & archived) and active authorized versions of a fact or slot.",
+        "Inspect expired, superseded, archived and active authorized versions of a fact or slot.",
         {
             "query": _prop("Topic, keywords, or question."),
             "slot_key": _prop("Optional canonical slot_key."),
@@ -441,7 +442,7 @@ class AstakosMemoryProvider(MemoryProvider):
             "Structured long-term memory storing curated atomic facts (never raw chat transcripts or secrets). "
             "Use `astakos_recall` for active facts, `astakos_remember` for durable facts/updates, "
             "`astakos_merge` to combine fragments safely, `astakos_forget` to retire wrong memories, "
-            "and `astakos_history` for superseded or archived history."
+            "and `astakos_history` for expired, superseded or archived memories."
         )
 
     def recall_status(self) -> Optional[RecallStatus]:
@@ -534,6 +535,8 @@ class AstakosMemoryProvider(MemoryProvider):
             ts = (f.get("updated_at") or "")[:16]
             imp = float(f.get("importance") or 0.7)
             tags = [f"imp {imp:.2f}"]
+            if f.get("valid_until"):
+                tags.append(f"valid_until={f['valid_until']}")
             if f.get("applicable_channel"):
                 tags.append(f"channel={f['applicable_channel']}")
             vis = f.get("visibility") or "global"
@@ -673,13 +676,19 @@ class AstakosMemoryProvider(MemoryProvider):
             slot_key = str(args.get("slot_key") or "").strip()
             replaces_id = args.get("replaces_id")
             req_vis = normalize_visibility(args.get("visibility"), args.get("scope") or self._default_visibility)
+            mtype = str(args.get("memory_type") or "fact").strip().lower()
+            try:
+                mtype, until = memory_validity(content, mtype, args.get("valid_until"))
+            except (ValueError, TypeError, OverflowError):
+                return json.dumps({"status": "rejected", "reason": "invalid_valid_until"})
             common = dict(
                 ctx=tctx,
                 slot_key=slot_key,
                 entity=str(args.get("entity") or ""),
                 attribute=str(args.get("attribute") or ""),
                 domain=str(args.get("domain") or ""),
-                memory_type=str(args.get("memory_type") or "fact"),
+                memory_type=mtype,
+                valid_until=until,
                 visibility=req_vis,
                 applicable_channel=args.get("applicable_channel"),
                 origin_channel=tctx.origin_channel,
@@ -690,7 +699,6 @@ class AstakosMemoryProvider(MemoryProvider):
                 if replaces_id or (slot_key and args.get("replaces_id") is not None):
                     res = self._store.update_fact(content, replaces_id=replaces_id, **common)
                 elif slot_key and self._store.history(ctx=tctx, slot_key=slot_key, limit=1):
-                    req_mtype = str(args.get("memory_type") or "fact").strip().lower()
                     req_ch = args.get("applicable_channel")
                     ch_clean = str(req_ch).strip().lower() if isinstance(req_ch, str) and req_ch.strip() else None
                     active_slot = [
@@ -702,9 +710,9 @@ class AstakosMemoryProvider(MemoryProvider):
                         and normalize_visibility(f.get("visibility"), f.get("scope")) == req_vis
                         and (ch_clean is None or (f.get("applicable_channel") or None) == ch_clean)
                     ]
-                    if len(active_slot) == 1 and req_mtype not in {"event", "preference", "temporary_state", "relationship"}:
+                    if len(active_slot) == 1 and mtype not in {"event", "preference", "temporary_state", "relationship"}:
                         res = self._store.update_fact(content, replaces_id=active_slot[0]["id"], **common)
-                    elif active_slot and req_mtype not in {"event", "preference", "temporary_state", "relationship"}:
+                    elif active_slot and mtype not in {"event", "preference", "temporary_state", "relationship"}:
                         res = self._store.update_fact(content, **common)
                     else:
                         res = self._store.add_fact(content, **common)
@@ -729,6 +737,7 @@ class AstakosMemoryProvider(MemoryProvider):
                     "visibility": r.get("visibility") or "global",
                     "applicable_channel": r["applicable_channel"],
                     "importance": r["importance"],
+                    "valid_until": r["valid_until"],
                     "score": round(float(r.get("score") or 0.0), 4),
                     "dense_score": round(float(r.get("dense_score") or 0.0), 4),
                 }
@@ -751,12 +760,17 @@ class AstakosMemoryProvider(MemoryProvider):
                 entity=str(args.get("entity") or ""),
                 limit=max(1, min(20, int(args.get("limit", 8)))),
             )
-            out = [
-                {
+            now_iso = _utc_now()
+            out = []
+            for r in items:
+                status = r["status"]
+                if status == "active" and not _expiry_is_current(r["valid_until"], now_iso):
+                    status = "expired"
+                out.append({
                     "id": r["id"],
                     "revision": r.get("revision", 1),
-                    "status": r["status"],
-                    "label": "[ΙΣΤΟΡΙΚΟ]" if r["status"] in {"superseded", "archived"} else "[ΕΝΕΡΓΟ]",
+                    "status": status,
+                    "label": "[ΕΝΕΡΓΟ]" if status == "active" else "[ΙΣΤΟΡΙΚΟ]",
                     "visibility": r.get("visibility") or "global",
                     "slot_key": r["slot_key"],
                     "content": r["content"],
@@ -765,9 +779,7 @@ class AstakosMemoryProvider(MemoryProvider):
                     "merged_from": r.get("merged_from", []),
                     "valid_from": r["valid_from"],
                     "valid_until": r["valid_until"],
-                }
-                for r in items
-            ]
+                })
             return json.dumps({"history": out, "count": len(out)}, ensure_ascii=False)
 
         if tool_name == "astakos_merge":

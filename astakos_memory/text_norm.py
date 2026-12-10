@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime, time, timedelta, timezone
 import re
 import unicodedata
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -161,6 +162,68 @@ def fold_greek(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", (text or "").casefold())
     stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     return stripped.replace("ς", "σ")
+
+
+
+_DAY_WORDS = (
+    (re.compile(r"\b(?:χτεσ|χθεσ|xtes|xthes|yesterday)\b"), -1),
+    (re.compile(r"\b(?:σημερα|simera|shmera|today)\b"), 0),
+    (re.compile(r"\b(?:αυριο|avrio|aurio|tomorrow)\b"), 1),
+)
+_DATE_ANCHOR = re.compile(r"(?<![\w/.-])(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})(?![\w/.-])")
+_TRANSIENT_STATE = re.compile(
+    r"\b(?:στο σπιτι|sto spiti|at home|εκτοσ γραφειου|out of office|offline|"
+    r"ακυρωθ\w*|cancelled|canceled|ειναι κλειστ\w*|einai kleist\w*|is closed|are closed|"
+    r"λειπει|leipei|εφημερευ\w*|on call)\b"
+)
+
+
+def _memory_day(text: str, today: date) -> Optional[date]:
+    dates = set()
+    for value in _DATE_ANCHOR.findall(text):
+        try:
+            dates.add(date.fromisoformat(value) if "-" in value else datetime.strptime(value, "%d/%m/%Y").date())
+        except ValueError:
+            continue
+    if dates:
+        return next(iter(dates)) if len(dates) == 1 else None
+    days = {today + timedelta(days=offset) for pattern, offset in _DAY_WORDS if pattern.search(text)}
+    return next(iter(days)) if len(days) == 1 else None
+
+
+def memory_validity(
+    content: str, memory_type: str, valid_until: Optional[str], *,
+    now: Optional[datetime] = None, source_text: str = "", relation_type: str = "",
+    host_local_time: bool = False,
+) -> Tuple[str, Optional[str]]:
+    """Return a write type and UTC expiry for a day-bound observation or temporary state."""
+    local = now if now is not None else datetime.now()
+    if now is not None and now.tzinfo is None:
+        local = now.replace(tzinfo=timezone.utc)
+    # A naive boundary lets astimezone resolve the host offset on that date.
+    tz = None if host_local_time else local.tzinfo
+    body = fold_greek(content)
+    state = bool(_TRANSIENT_STATE.search(body))
+    day = _memory_day(body, local.date())
+    if day is None and source_text and state:
+        day = _memory_day(fold_greek(source_text), local.date())
+    is_temporary = memory_type == "temporary_state" or relation_type.strip().lower() == "temporary_state"
+    if state and day is not None and memory_type in {"fact", "temporary_state"}:
+        is_temporary = True
+    if is_temporary:
+        memory_type = "temporary_state"
+    inferred_until = None
+    if (day is not None and (is_temporary or memory_type == "event")) or (is_temporary and valid_until is None):
+        boundary = datetime.combine((day or local.date()) + timedelta(days=1), time.min, tzinfo=tz)
+        inferred_until = boundary.astimezone(timezone.utc)
+    explicit = None
+    if valid_until is not None:
+        explicit = datetime.fromisoformat(valid_until)
+        if explicit.tzinfo is None:
+            explicit = explicit.replace(tzinfo=tz)
+        explicit = explicit.astimezone(timezone.utc)
+    limits = [dt for dt in (explicit, inferred_until) if dt is not None]
+    return memory_type, min(limits).isoformat() if limits else None
 
 
 def folded_tokens(text: str) -> Tuple[str, ...]:
