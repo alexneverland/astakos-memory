@@ -278,10 +278,10 @@ class AstakosMemoryUnitTests(unittest.TestCase):
             valid_until=(datetime.now(timezone.utc) - timedelta(days=2)).isoformat(),
         )
 
-        # 1. Neutral query from Telegram gets BOTH active Kestrel channel-labeled facts
+        # 1. A neutral query cannot widen the verified Telegram channel scope
         ctx_neutral = p_tg.prefetch("Ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader;")
         self.assertIn("20MB", ctx_neutral)
-        self.assertIn("5MB", ctx_neutral)
+        self.assertNotIn("5MB", ctx_neutral)
 
         # 2. Deictic query on TG gets ONLY 20MB; on local (absent) abstains; on WA gets ONLY 5MB
         ctx_deictic_tg = p_tg.prefetch("Ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader εδώ;")
@@ -420,9 +420,11 @@ class AstakosMemoryUnitTests(unittest.TestCase):
         )
         self.assertEqual(rej["status"], "rejected")
         self.assertEqual(rej["reason"], "conflicting_applicable_channels")
-        active_ids = {f["id"] for f in self.store.list_active()}
-        self.assertIn(c_tg["id"], active_ids)
-        self.assertIn(c_wa["id"], active_ids)
+        from astakos_memory.authz import AccessContext
+
+        for channel, fact in (("telegram", c_tg), ("whatsapp", c_wa)):
+            ctx = AccessContext(profile_id=self.store.profile_id, verified_channel=channel)
+            self.assertIn(fact["id"], {f["id"] for f in self.store.list_active(ctx=ctx)})
 
     def test_read_side_one_hop_entity_bridge_synthesis_and_negative_safety(self) -> None:
         pv = AstakosMemoryProvider()

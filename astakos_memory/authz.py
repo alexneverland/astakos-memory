@@ -35,7 +35,20 @@ def resolve_verified_channel(
         return None
     gsk = (caller_gsk or gateway_session_key or "").strip().lower()
     if gsk:
-        return plat if f":{plat}:" in gsk else None
+        if f":{plat}:" in gsk:
+            return plat
+        if plat == "desktop":
+            parts = gsk.split(":", 4)
+            if (
+                len(parts) == 5
+                and parts[0] == "agent"
+                and parts[1]
+                and parts[2] == "local"
+                and parts[3] == "dm"
+                and parts[4]
+            ):
+                return "desktop"
+        return None
     # Non-gateway direct channel surface with explicit platform (e.g. 'desktop')
     if plat == "desktop":
         return "desktop"
@@ -152,6 +165,17 @@ def can_read_fact(ctx: AccessContext, fact: Dict[str, Any]) -> Tuple[bool, str]:
         return True, ""
 
     return False, "unknown_visibility"
+
+
+def sql_retrieval_filter(ctx: AccessContext, *, alias: str = "f") -> Tuple[str, Tuple[Any, ...]]:
+    """Apply identity scope plus the trusted channel boundary before returning records."""
+    identity_clause, params = sql_read_filter(ctx, alias=alias)
+    column = f"{alias}.applicable_channel" if alias else "applicable_channel"
+    channel = ctx.verified_channel if ctx.verified_channel in APPLICABLE_CHANNELS else ""
+    return (
+        f"({identity_clause}) AND (COALESCE({column}, '') = '' OR (? != '' AND {column} = ?))",
+        (*params, channel, channel),
+    )
 
 
 def can_write_fact(

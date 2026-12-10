@@ -25,4 +25,4 @@
 ## 5. Missing Memories in Ambiguous *"Here"* Questions
 
 **Symptom**: Asking *"What limit applies here?"* returns nothing even though a WhatsApp rule exists.
-**Fix**: Under `deictic_only`, *"here"* queries require verified routing context (`platform` / `gateway_session_key`) matching `applicable_channel="whatsapp"`. Mention the channel explicitly (e.g., *"in WhatsApp"*) or ensure Hermes supplies verified channel metadata.
+**Fix**: Use the matching channel and ensure Hermes supplies verified routing context. Naming WhatsApp in a query from another transport does not grant access to WhatsApp-bound records.

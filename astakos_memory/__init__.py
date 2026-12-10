@@ -369,11 +369,14 @@ class AstakosMemoryProvider(MemoryProvider):
                 )
                 bound_actor = turn_author is _UNSET and author_id is _UNSET and slot is not None and slot.has_author
                 parts = gsk.split(":", 4)
+                desktop_over_local = plat == "desktop" and len(parts) == 5 and parts[2] == "local"
                 if ((explicit_actor or bound_actor) and len(parts) == 5
-                        and parts[0] == "agent" and parts[1] and parts[2] == plat
+                        and parts[0] == "agent" and parts[1] and (parts[2] == plat or desktop_over_local)
                         and parts[3] == "dm" and parts[4]):
                     mapped = self._owner_links.get(plat, {}).get(uid)
-                    linked_local = mapped is not None and plat == "local"
+                    if mapped is None and desktop_over_local:
+                        mapped = self._owner_links.get("local", {}).get(uid)
+                    linked_local = mapped is not None and (plat == "local" or desktop_over_local)
                     uid = mapped or ("" if uid in self._linked_owners else uid)
                 elif uid in self._linked_owners:
                     uid = ""

@@ -26,6 +26,7 @@ from .authz import (
     canonical_profile_id,
     normalize_visibility,
     sql_read_filter,
+    sql_retrieval_filter,
 )
 from .embedder import Embedder
 from .text_norm import (
@@ -1737,7 +1738,7 @@ class AstakosStore:
     ) -> List[Dict[str, Any]]:
         eff_ctx = ctx or self._ctx(session_id=session_id)
         now_iso = _utc_now(now)
-        clause, params = sql_read_filter(eff_ctx, alias="")
+        clause, params = sql_retrieval_filter(eff_ctx, alias="")
         with self._lock:
             self._ensure_open()
             rows = self._conn.execute(
@@ -1875,7 +1876,7 @@ class AstakosStore:
         if fts_tokens:
             fts_expr = " OR ".join(f'"{t}"*' if len(t) >= 4 and not t.isascii() else f'"{t}"' for t in sorted(fts_tokens) if len(t) >= 2)
             if fts_expr:
-                clause, params = sql_read_filter(eff_ctx, alias="f")
+                clause, params = sql_retrieval_filter(eff_ctx, alias="f")
                 with self._lock:
                     try:
                         fts_rows = self._conn.execute(
@@ -2009,10 +2010,12 @@ class AstakosStore:
         entity: str = "",
         session_id: str = "",
         limit: int = 10,
+        restrict_channel: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Explicit history lookup returning authorized active, superseded, and archived records."""
+        """Return scoped history. Only trusted offline migration may omit channel filtering."""
         eff_ctx = ctx or self._ctx(session_id=session_id)
-        clause, params = sql_read_filter(eff_ctx, alias="")
+        read_filter = sql_retrieval_filter if restrict_channel else sql_read_filter
+        clause, params = read_filter(eff_ctx, alias="")
         with self._lock:
             self._ensure_open()
             rows = self._conn.execute(
@@ -2092,7 +2095,7 @@ class AstakosStore:
                     ).fetchall()
                 )
             else:
-                clause, params = sql_read_filter(eff_ctx, alias="")
+                clause, params = sql_retrieval_filter(eff_ctx, alias="")
                 status_counts = dict(
                     self._conn.execute(
                         f"SELECT status, COUNT(*) FROM facts WHERE {clause} GROUP BY status",
@@ -2111,7 +2114,7 @@ class AstakosStore:
                         params,
                     ).fetchone()[0]
                 )
-                rel_clause, rel_params = sql_read_filter(eff_ctx, alias="")
+                rel_clause, rel_params = sql_retrieval_filter(eff_ctx, alias="")
                 # Relationships reuse same visibility/session_id/owner_user_id schema columns
                 rel_counts = dict(
                     self._conn.execute(
