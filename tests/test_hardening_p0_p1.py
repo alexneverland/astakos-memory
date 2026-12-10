@@ -563,6 +563,7 @@ class AstakosHardeningTests(unittest.TestCase):
             aux_mod = types.ModuleType("agent.auxiliary_client")
             aux_mod.resolve_provider_client = lambda *a, **k: (None, "")
             aux_mod.call_llm = lambda *a, **k: None
+            aux_mod.extract_content_or_reasoning = MagicMock()
             sys.modules["agent"] = pkg_mod
             sys.modules["agent.auxiliary_client"] = aux_mod
             added_stub = True
