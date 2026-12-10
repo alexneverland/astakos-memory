@@ -11,6 +11,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
+from .gates import DEICTIC_CHANNEL_CUE_RE, extract_explicit_query_channels, fact_applicable_channel
 from .store import (
     AstakosStore,
     MEMORY_TYPES,
@@ -21,8 +22,9 @@ from .store import (
     looks_like_memory_correction,
 )
 from .text_norm import (
-    fold_greek,
     contains_secret,
+    fold_greek,
+    folded_tokens,
     looks_like_forget_request,
     looks_like_short_confirmation,
     memory_validity,
@@ -82,7 +84,7 @@ Strict rules:
 - Do not give a standing preference or setting a temporary deadline merely because the user stated it today.
 - Preserve exact Greek/technical terms, names, paths, IDs, dates, numbers, and relationships.
 - NEVER store API keys, OAuth/Bearer tokens, passwords, PINs, SSH/WireGuard private keys, or database URL credentials (even in private scope).
-- Distinguish "applicable_channel" ("telegram"|"whatsapp"|"desktop"|"discord"|"slack"|"signal"|null) from origin_channel (provenance is tracked automatically; do NOT put origin_channel in your JSON).
+- Distinguish "applicable_channel" ("telegram"|"whatsapp"|"desktop"|"discord"|"slack"|"signal"|null) from origin_channel (provenance is tracked automatically; do NOT put origin_channel in your JSON). Leave "applicable_channel" as null for ordinary personal/project memories so they are shared across the owner's authorized channels; set it ONLY when the user explicitly restricts or scopes the fact to a specific channel, and NEVER copy origin_channel into applicable_channel.
 - Set "verification_state" to "user_confirmed" when explicitly stated/confirmed by the user, else "assistant_inferred".
 - Optional "relationships": [{"subject": "...", "predicate": "...", "object": "...", "polarity": "positive|negated", "confidence": 0.9}].
 - Never widen "visibility" from "session"/"user_private" to "global" without explicit user request.
@@ -100,6 +102,34 @@ class CuratorConfig:
     max_user_chars: int = 4000
     max_assistant_chars: int = 1200
     max_ops_per_turn: int = 8
+
+
+_DESKTOP_ONLY_RE = re.compile(
+    r"\b(?:μονο|only|αποκλειστικ\w*|mono)\b.{0,20}\bdesktop\b|\bdesktop\s+(?:μονο|only|mono)\b"
+)
+
+
+def _resolve_curated_add_channel(
+    app_ch: Optional[str],
+    *,
+    user_text: str,
+    content: str,
+    verified_channel: Optional[str],
+) -> Optional[str]:
+    """Allow applicable_channel on curator ADD only when explicitly scoped by user/content, never from origin_channel."""
+    if app_ch is None:
+        return None
+    if app_ch in extract_explicit_query_channels(user_text) or app_ch in extract_explicit_query_channels(content):
+        return app_ch
+    if fact_applicable_channel({"content": content})[0] == app_ch:
+        return app_ch
+    combined_folded = " ".join(folded_tokens(f"{user_text} {content}"))
+    if app_ch == "desktop" and _DESKTOP_ONLY_RE.search(combined_folded):
+        return app_ch
+    user_folded = " ".join(folded_tokens(user_text))
+    if DEICTIC_CHANNEL_CUE_RE.search(user_folded) and verified_channel == app_ch:
+        return app_ch
+    return None
 
 
 def _classify_llm_exception(exc: Exception) -> str:
@@ -726,6 +756,12 @@ class AstakosCurator:
                 continue
 
             if action == "ADD":
+                add_ch = _resolve_curated_add_channel(
+                    app_ch,
+                    user_text=user_text,
+                    content=op["content"],
+                    verified_channel=eff_ctx.verified_channel,
+                )
                 res = self.store.add_fact(
                     op["content"],
                     ctx=eff_ctx,
@@ -737,7 +773,7 @@ class AstakosCurator:
                     structured_value=op.get("structured_value") if isinstance(op.get("structured_value"), dict) else None,
                     memory_type=op["memory_type"],
                     visibility=vis,
-                    applicable_channel=app_ch,
+                    applicable_channel=add_ch,
                     origin_channel=eff_ctx.origin_channel or origin_channel,
                     importance=importance,
                     confidence=float(op.get("confidence", 0.9 if op["verification_state"] == "user_confirmed" else 0.7)),

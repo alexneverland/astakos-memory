@@ -18,7 +18,7 @@ If your threat model requires **zero cloud egress**, set `curator_provider` in `
 - **Fail-closed missing identity**: When `ctx.user_id` is empty, caller queries are blocked from accessing any fact or relationship carrying a non-empty `owner_user_id`.
 - **SQL and Python parity**: Pre-filtering (`sql_read_filter`) and row validation (`can_read_fact`) apply identical visibility, session, owner, and expiry rules.
 - **No scope widening on mutation**: `UPDATE` and `SPLIT_UPDATE` preserve `visibility="session"` / `"user_private"` and `applicable_channel` unless explicitly authorized in trusted code.
-- **Channel vs. provenance**: `origin_channel` records where a fact was discussed. `applicable_channel` limits retrieval, including explicit recall and history, to the matching verified transport. Text in a query never grants channel access.
+- **Channel vs. provenance**: `origin_channel` records where a fact was discussed (provenance only). Ordinary shared memories leave `applicable_channel=None` so attested direct channels mapped in `owner-links.json` (e.g., Desktop ↔ Telegram for the same owner) share personal recall, whereas `AstakosCurator` never copies `origin_channel` into `applicable_channel`. When `applicable_channel` is explicitly set, `sql_retrieval_filter` (primary) and `gates.check_channel_compat` (secondary) enforce it before ranking/output across prefetch, explicit recall, and history. Text in a query never grants channel access, and missing/foreign/unlinked identities or unauthorized cron contexts fail closed.
 
 ## Pinned Provider Routing (`allow_fallback: false`)
 

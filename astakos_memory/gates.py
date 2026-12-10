@@ -1,4 +1,4 @@
-"""Read-side channel compatibility (deictic_only), dynamic Greek entity/stem & precision gates, and structured bridge selection."""
+"""Secondary read-side channel compatibility (defense-in-depth alongside authz.sql_retrieval_filter), dynamic Greek entity/stem & precision gates, and structured bridge selection."""
 
 from __future__ import annotations
 
@@ -17,6 +17,15 @@ from .text_norm import (
 
 KNOWN_CHANNELS = APPLICABLE_CHANNELS
 MESSAGING_CHANNELS = frozenset({"telegram", "whatsapp", "discord", "slack", "signal"})
+_OVERLAP_STOPWORDS = frozenset({
+    "στο", "στη", "στην", "στον", "στου", "στησ", "στα", "στις", "στους",
+    "του", "τησ", "των", "τον", "την", "τοις", "το", "τα", "τις", "τους",
+    "ενα", "ενας", "μια", "για", "απο", "και", "που", "πωσ", "οτι", "εδω",
+    "εκει", "αυτο", "αυτη", "αυτοσ", "οταν", "ειναι", "εχει", "ηταν", "δεν",
+    "μην", "ποι", "ποια", "ποιο", "ποιοσ",
+    "the", "and", "for", "with", "from", "this", "that", "what", "which",
+    "when", "where", "how", "does", "are", "was",
+})
 
 DEICTIC_CHANNEL_CUE_RE = re.compile(
     r"\b(?:"
@@ -228,7 +237,13 @@ def check_channel_compat(
     *,
     verified_session_channel: Optional[str],
 ) -> Tuple[bool, str]:
-    """deictic_only channel gate using applicable_channel (never origin_channel)."""
+    """Secondary read-side channel gate complementing authz.sql_retrieval_filter.
+
+    Primary transport authorization is enforced in SQL by ``authz.sql_retrieval_filter``
+    using ``applicable_channel`` (while ``origin_channel`` remains provenance-only and
+    ``owner-links.json`` binds authorized cross-channel owner identity). This gate adds
+    defense-in-depth for ``text_attested`` facts, explicit channel mentions, and deictic cues.
+    """
     fact_ch, src = fact_applicable_channel(fact)
     if not fact_ch:
         return True, ""
@@ -431,8 +446,8 @@ def select_prefetch_facts(
         dense = float(fact.get("dense_score") or 0.0)
         exact = int(fact.get("exact_id_hits") or 0)
         fts_rk = fact.get("fts_rank")
-        c_stems = {t for t in greek_stems(fact.get("content") or "") if len(t) >= 3}
-        overlap = len({t for t in q_stems if len(t) >= 3} & c_stems)
+        c_stems = {t for t in greek_stems(fact.get("content") or "") if len(t) >= 3 and t not in _OVERLAP_STOPWORDS}
+        overlap = len({t for t in q_stems if len(t) >= 3 and t not in _OVERLAP_STOPWORDS} & c_stems)
 
         if exact == 0 and dense < min_dense and not (fts_rk is not None and overlap >= 2):
             rejected.append((fact["id"], f"below_confidence_floor(dense={dense:.3f})"))
@@ -507,8 +522,8 @@ def select_prefetch_facts(
                 continue
 
             b_dense = float(bf.get("dense_score") or 0.0)
-            b_stems = {t for t in greek_stems(bf.get("content") or "") if len(t) >= 3}
-            b_overlap = len({t for t in q_stems if len(t) >= 3} & b_stems)
+            b_stems = {t for t in greek_stems(bf.get("content") or "") if len(t) >= 3 and t not in _OVERLAP_STOPWORDS}
+            b_overlap = len({t for t in q_stems if len(t) >= 3 and t not in _OVERLAP_STOPWORDS} & b_stems)
             if not (has_attr_or_dom or b_dense >= min_dense or (bf.get("fts_rank") is not None and b_overlap >= 2)):
                 rejected.append((bf["id"], "bridge_no_attribute_or_confidence"))
                 continue

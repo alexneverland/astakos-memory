@@ -2,7 +2,7 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
-## [Unreleased] — Phase 1 memory reliability
+## [0.2.0-beta.3] — 2026-12-10
 
 - Version structured-only corrections and preserve omitted nested JSON fields. Reject invalid JSON shapes and make whole-object replacement explicit.
 - Add optional structured payloads and an expected revision guard to `astakos_remember`; keep structured values in scoped history and preserve omitted visibility/type on explicit correction.
@@ -10,6 +10,9 @@ All notable changes to Astakos Memory are documented in this file.
 - Preserve independent episodes, require explicit lineage for episode corrections, and permit a confirmed, bounded reschedule without reusing the old expiry. Recall checks both ends of the validity window.
 - Validate split field coverage and merge compatibility before retiring sources; preserve authorized structure, provenance and lineage. Scope lifecycle maintenance and relationship recall more tightly.
 - Improve Greeklish matching for authorized entities, aliases and attribute cues; preserve technical IDs and do not resolve ambiguous homophones by fiat.
+- Prevent `AstakosCurator` from copying `origin_channel` into `applicable_channel` on `ADD` (`_resolve_curated_add_channel`), keeping ordinary personal/project memories shared (`applicable_channel=None`) across attested linked-owner channels (`owner-links.json`, e.g., Desktop ↔ Telegram) while preserving explicit channel restrictions.
+- Filter generic Greek and English stopwords out of FTS stem-overlap fallback in `gates.select_prefetch_facts` so prepositions/articles cannot satisfy `overlap >= 2` below `min_dense`.
+- Align `scripts/benchmark_multilingual.py` to PR #4's verified-channel security boundary (34 cases: `16/16` positive hits, `0` forbidden leaks, `0` irrelevant hits on negatives, adding linked Desktop ↔ Telegram cases + `--json-out`/`--csv-out`) and expand the test suite to 106 tests including real Hermes `MemoryManager` cross-channel roundtrip E2E coverage.
 
 ## [0.2.0-beta.2] — 2026-12-10
 

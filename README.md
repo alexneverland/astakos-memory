@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB.svg)](pyproject.toml)
-[![Status: Beta](https://img.shields.io/badge/status-0.2.0--beta.1-orange.svg)](CHANGELOG.md)
+[![Status: Beta](https://img.shields.io/badge/status-0.2.0--beta.3-orange.svg)](CHANGELOG.md)
 [![Hermes Plugin](https://img.shields.io/badge/Hermes_Agent-Community_Plugin-6f42c1.svg)](docs/INSTALLATION.md)
 
 A multilingual, privacy-aware long-term `MemoryProvider` plugin for **Hermes Agent**. Astakos Memory replaces raw conversation dumps with **curated atomic knowledge**, **temporal version chains**, **structured one-hop entity relationships**, and **local hybrid lexical + semantic retrieval** tuned for Greek, Greeklish, English, and mixed-language workflows.
@@ -213,15 +213,19 @@ See [docs/MEMORY-TOOLS.md](docs/MEMORY-TOOLS.md) for parameters and examples.
 
 ## Reproducible Benchmarks & Vector Backend Comparison
 
-All measurements below were collected **after the final security hardening changes** on synthetic test corpora using cached `sentence-transformers/paraphrase-multilingual-mpnet-base-v2` (768-dim) embeddings. They demonstrate behavior on controlled synthetic cases and **do not guarantee 100% recall or security on arbitrary real-world workloads**.
+All measurements below were collected **after the final security and Phase 1 reliability hardening changes** on synthetic test corpora using cached `sentence-transformers/paraphrase-multilingual-mpnet-base-v2` (768-dim) embeddings. They demonstrate behavior on controlled synthetic cases and **do not guarantee 100% recall or security on arbitrary real-world workloads**.
 
 ### Multilingual Retrieval & Everyday Evaluation (`scripts/benchmark_multilingual.py`, `scripts/benchmark_vectors.py`)
 
 | Suite | Scope | Positive Recall | Negative / Leak Rate | Median (`p50`) | `p95` |
 | --- | --- | --- | --- | --- | --- |
-| **Multilingual MPNet (29 cases)** | 17 positive (Greek, Greeklish, EN, 1-hop, channel) + 12 negative/private/expired | **17 / 17** | **0** forbidden leaks, **0** irrelevant in negatives | **32.2 ms** | **67.11 ms** |
+| **Multilingual MPNet (34 cases, policy-aligned)** | 16 positive (Greek, Greeklish, EN, 1-hop, linked Desktop ↔ Telegram) + 18 negative/channel-denied/private/expired | **16 / 16** | **0** forbidden leaks, **0** irrelevant in negatives | **31.46 ms** | **61.67 ms** |
+| **Historical baseline (pre-PR #4, 29 cases)** | Legacy expectations prior to strict SQL channel boundary (`b4fd9f5`) | **17 / 17** | **0** forbidden leaks, **0** irrelevant in negatives | **32.2 ms** | **67.11 ms** |
+| **Phase 1 pre-alignment run (29 cases)** | Same legacy 29 cases under strict SQL channel boundary (4 blocked cross-channel positives) | **13 / 17** | **0** forbidden leaks, **0** irrelevant in negatives | **34.38 ms** | **72.17 ms** |
 | **Everyday Retrieval Eval** | 8 positive (inflections, aliases, mixed Greeklish) + negative abstentions | **8 / 8 (1.0)** | **0** false positives, **0** leaks | **28.13 ms** | **60.09 ms** |
 | **Post-Hardening Live Curator Smoke** | Pinned `openai-codex` / `gpt-6.2-sol`, `allow_fallback=false` (4 live LLM calls) | **7 / 7 checks** | Secret/noise prefilter: **0 LLM calls** | — | — |
+
+> **Policy Alignment Note**: Updating the 4 legacy benchmark expectations from `13/17` (on the 29-case set) to `16/16` (on the 34-case set) reflects aligning the benchmark with PR #4's verified-channel security boundary (`sql_retrieval_filter`) and adding linked-owner Desktop ↔ Telegram cases — not a change in the MPNet embedding model itself.
 
 ### NumPy Exact Cosine vs. Optional `sqlite-vec` (`scripts/benchmark_vectors.py`)
 

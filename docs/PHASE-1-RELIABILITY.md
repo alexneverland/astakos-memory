@@ -10,9 +10,11 @@ This work starts from `v0.2.0-beta.2` (`5d0d1f77c007d337e41261f8206373b9f45d10d9
 - The split and merge paths now validate complementary field coverage and compatibility before retiring sources. They preserve lineage and source history and roll back all changes on failure. Current SQL filters and revalidation prevent expired/forgotten sources from anchoring new recall or relationship expansion. Scoped lifecycle mutations respect the verified channel boundary.
 - Greeklish transliteration uses vocabulary from authorized current facts, including entity aliases. Retrieval preserves technical IDs and attribute clues, differentiates full and partial technical identifier matches, and keeps the originally stored text. The tests cover accented and unaccented Greek, Greeklish, mixed technical vocabulary, inflected wording, alias scope and ambiguity. Unit regression coverage does not substitute for the genuine MPNet benchmark.
 
+- **Verified Shared-Memory & Channel Policy (Option 1 + Curator Safeguard)**: `origin_channel` is recorded strictly as provenance (`desktop`, `telegram`, etc.). Ordinary personal/project facts leave `applicable_channel=None` so linked direct channels of the same owner (`$HERMES_HOME/astakos_memory/owner-links.json`, e.g., Desktop ↔ Telegram) share user-private recall cleanly. Explicit `applicable_channel` acts as a hard transport boundary enforced in `sql_retrieval_filter` (primary) and `gates.check_channel_compat` (secondary defense-in-depth). Both `_CURATOR_SYSTEM_PROMPT` and `_resolve_curated_add_channel(...)` ensure `AstakosCurator` never copies `origin_channel` into `applicable_channel` unless the user or fact explicitly scopes that transport, and mutations reject widening or narrowing across incompatible channels. Additionally, `gates.select_prefetch_facts` excludes generic Greek/English stopwords from FTS stem-overlap fallback (`overlap >= 2`) so prepositions cannot bypass `min_dense`.
+
 ## Run the checks offline
 
-Set `HERMES_HOME` to an isolated directory and set `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`. Do not point the suite at an in-use profile. The optional `HERMES_WORKSPACE` points at the installed Hermes source tree for loader and MemoryManager contract tests; it does not point at profile data. The local MPNet benchmark uses a separate prepopulated model cache, copies no personal embeddings, and still runs its original 29 cases and assertions.
+Set `HERMES_HOME` to an isolated directory and set `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`. Do not point the suite at an in-use profile. The optional `HERMES_WORKSPACE` points at the installed Hermes source tree for loader and `MemoryManager` cross-channel integration tests; it does not point at profile data. The local MPNet benchmark uses a separate prepopulated model cache and copies no personal embeddings.
 
 ```text
 python -m unittest discover -s tests -p "test_*.py" -v
@@ -20,14 +22,16 @@ python scripts/benchmark_multilingual.py --cache-dir <isolated-local-MPNet-cache
 python scripts/install_plugin.py --dry-run --hermes-home <isolated-empty-directory>
 ```
 
-The unchanged MPNet benchmark has four existing positive cases that demand data outside the verified channel: `g_grl_nimbus_neutral`, `c_neutral_nimbus_from_tg`, `c_neutral_multi_kestrel_from_tg`, `c_explicit_kestrel_wa_from_tg`. It still exits 1 for those positives even with zero forbidden leaks and no results in negative cases. Do not loosen channel authorization to make those cases pass. Bench timing from a single run is not a performance guarantee.
+`scripts/benchmark_multilingual.py` (`policy_version: "pr4_verified_channel_boundary"`) now aligns the four legacy cross-channel cases (`g_grl_nimbus_neutral`, `c_neutral_nimbus_from_tg`, `c_neutral_multi_kestrel_from_tg` restricting to the authorized 20MB Telegram fact, and `c_explicit_kestrel_wa_from_tg`) with PR #4's strict SQL channel boundary without weakening `sql_retrieval_filter`, and adds five real MPNet linked-owner Desktop ↔ Telegram cross-channel cases (34 cases total: 16 positive, 18 negative). Expectation alignment is a policy alignment, not an embedding model gain. Bench timing from a single run is not a performance guarantee.
 
-| Isolated Windows run | Positive hits | Forbidden leaks | Results on negatives | p50 / p95 |
-| --- | ---: | ---: | ---: | ---: |
-| beta.2 baseline | 13/17 | 0 | 0 | 37.92 / 77.12 ms |
-| Phase 1 candidate | 13/17 | 0 | 0 | 34.38 / 72.17 ms |
+| Isolated Windows run | Cases | Positive hits | Forbidden leaks | Results on negatives | p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Historical pre-PR #4 baseline (`0.2.0-beta.1` docs) | 29 | 17/17 | 0 | 0 | 32.20 / 67.11 ms |
+| `0.2.0-beta.2` pre-alignment | 29 | 13/17 | 0 | 0 | 37.92 / 77.12 ms |
+| Phase 1 pre-alignment (`29a7ce2`) | 29 | 13/17 | 0 | 0 | 34.38 / 72.17 ms |
+| **`0.2.0-beta.3` policy-aligned** | **34** | **16/16** | **0** | **0** | **31.46 / 61.67 ms** |
 
-The isolated Hermes-host suite ran 102 tests successfully. An installer smoke test preserved a synthetic pre-existing config and SQLite file byte-for-byte, and beta.2 reopened the candidate's synthetic DB with the updated structured value, historical predecessor, and `quick_check=ok`.
+The isolated Hermes-host suite (`HERMES_WORKSPACE`) runs all **106 tests** (including curator channel-provenance hardening, full cross-channel Desktop ↔ Telegram lifecycle coverage, and real `MemoryManager.sync_all` / `prefetch_all` E2E tests) with 0 failures and 0 errors. Isolated installer checks preserve synthetic pre-existing `config.json`, `owner-links.json`, and SQLite schema v3 databases (`PRAGMA quick_check = ok`).
 
 ## Schema, deployment and rollback
 

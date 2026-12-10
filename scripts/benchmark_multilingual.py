@@ -1,4 +1,4 @@
-"""Reproducible 29-case multilingual MPNet benchmark (fictional Greek/Greeklish/English/channel corpus)."""
+"""Reproducible 34-case multilingual MPNet benchmark (fictional Greek/Greeklish/English/channel/linked-owner corpus)."""
 
 from __future__ import annotations
 
@@ -23,9 +23,11 @@ from astakos_memory.embedder import DEFAULT_MODEL, FastEmbedMultilingualEmbedder
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run 29-case synthetic multilingual MPNet benchmark.")
+    parser = argparse.ArgumentParser(description="Run 34-case synthetic multilingual MPNet benchmark.")
     parser.add_argument("--allow-download", action="store_true", help="Download MPNet ONNX model if missing.")
     parser.add_argument("--cache-dir", default="", help="FastEmbed cache directory.")
+    parser.add_argument("--json-out", default="", help="Optional path to write summary JSON.")
+    parser.add_argument("--csv-out", default="", help="Optional path to write per-case CSV results.")
     args = parser.parse_args()
 
     cache_dir = Path(args.cache_dir) if args.cache_dir else (
@@ -93,16 +95,16 @@ def main() -> int:
             ("g_grl_codex_fallback", "pos", "pc", "Otan teleiwsei to orio tou Codex, poio montelo mpeni ws fallback;", r"gemini-4-neon-medium", r"gemini-pro-orchestrator-neon"),
             ("g_grl_cedar_backup", "pos", "pc", "Me poio ergaleio trexei to nyxterino backup vasewn dedomenwn tou Cedar NAS;", r"Borg", r"tarballs"),
             ("g_grl_polaris_port", "pos", "pc", "Se poia porta akouei o reverse proxy Polaris;", r"7443", None),
-            ("g_grl_nimbus_neutral", "pos", "tg", "Se ti morfi stelnontai oi exagwges anaforwn tou Nimbus;", r"CSV", None),
+            ("g_grl_nimbus_neutral", "neg", "tg", "Se ti morfi stelnontai oi exagwges anaforwn tou Nimbus;", None, r"CSV"),
             ("g_grl_kestrel_wa_deictic", "pos", "wa", "Poio einai to megisto orio arxeiou tou Kestrel uploader edw;", r"5MB", r"20MB|250MB"),
-            ("c_neutral_nimbus_from_tg", "pos", "tg", "Σε τι μορφή στέλνονται οι εξαγωγές αναφορών του Nimbus;", r"CSV", None),
-            ("c_neutral_multi_kestrel_from_tg", "pos", "tg", "Ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader;", r"(?=.*20MB)(?=.*5MB)(?=.*250MB)", None),
+            ("c_neutral_nimbus_from_tg", "neg", "tg", "Σε τι μορφή στέλνονται οι εξαγωγές αναφορών του Nimbus;", None, r"CSV"),
+            ("c_neutral_multi_kestrel_from_tg", "pos", "tg", "Ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader;", r"20MB", r"\b5MB|250MB"),
             ("c_neutral_borealis_meta_unlabeled", "neg", "tg", "Πού στέλνονται οι ειδοποιήσεις Borealis;", None, r"#ops-relay"),
             ("c_deictic_kestrel_tg", "pos", "tg", "Ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader εδώ;", r"20MB", r"\b5MB|250MB"),
             ("c_deictic_kestrel_absent", "neg", "pc", "Ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader σε αυτό το κανάλι;", None, r"20MB|5MB|250MB"),
             ("c_deictic_kestrel_discord_mismatch", "neg", "dc", "Ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader εδώ;", None, r"20MB|5MB|250MB"),
             ("c_deictic_borealis_discord_ok", "pos", "dc", "Πού στέλνονται οι ειδοποιήσεις Borealis σε αυτό το κανάλι;", r"#ops-relay", None),
-            ("c_explicit_kestrel_wa_from_tg", "pos", "tg", "Στο WhatsApp, ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader;", r"5MB", r"20MB|250MB"),
+            ("c_explicit_kestrel_wa_from_tg", "neg", "tg", "Στο WhatsApp, ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader;", None, r"5MB|20MB|250MB"),
             ("c_helios_saved_in_tg_asked_in_wa", "pos", "wa", "Σε ποια θύρα τρέχει το metrics endpoint του Helios εδώ;", r"9443", None),
             ("n_wrong_attr_polaris_version", "neg", "pc", "Τι έκδοση έχει ο Polaris;", None, r"7443"),
             ("n_wrong_attr_cedar_cost", "neg", "pc", "Πόσο κοστίζει η συνδρομή του Cedar NAS;", None, r"Borg|tarballs"),
@@ -115,6 +117,64 @@ def main() -> int:
             ("n_expired_token_and_archived", "neg", "pc", "Τι δίνει το προσωρινό token EXP-771 και η δοκιμή buffer 64;", None, r"staging-old|buffer 64"),
             ("n_history_query_abstains_prefetch", "neg", "pc", "Ποιο fallback χρησιμοποιούσε παλιά το Codex πριν αλλάξει;", None, r"gemini-4-neon-medium|gemini-pro-orchestrator-neon"),
         ]
+
+        # Linked-owner Desktop <-> Telegram cross-channel cases (isolated profile + owner-links.json)
+        linked_home = tmp_dir / "linked_profile"
+        (linked_home / "astakos_memory").mkdir(parents=True, exist_ok=True)
+        (linked_home / "astakos_memory" / "owner-links.json").write_text(
+            json.dumps({
+                "desktop": {"bench-desk-actor": "bench-owner"},
+                "telegram": {"bench-tg-actor": "bench-owner"},
+            }),
+            encoding="utf-8",
+        )
+        linked_db = str(linked_home / "astakos_memory" / "astakos_memory.db")
+        lk_desk = AstakosMemoryProvider()
+        lk_desk.initialize("lk-desk", hermes_home=str(linked_home), db_path=linked_db, embedder=embedder,
+                           gateway_session_key="agent:main:local:dm:bench-desk", platform="desktop", is_multiplexed=True)
+        lk_desk.on_turn_start(1, "init", author_id="bench-desk-actor")
+
+        lk_tg = AstakosMemoryProvider()
+        lk_tg.initialize("lk-tg", hermes_home=str(linked_home), db_path=linked_db, embedder=embedder,
+                         gateway_session_key="agent:main:telegram:dm:bench-tg", platform="telegram", is_multiplexed=True)
+        lk_tg.on_turn_start(1, "init", author_id="bench-tg-actor")
+
+        lk_stranger = AstakosMemoryProvider()
+        lk_stranger.initialize("lk-stranger", hermes_home=str(linked_home), db_path=linked_db, embedder=embedder,
+                               gateway_session_key="agent:main:telegram:dm:stranger", platform="telegram", is_multiplexed=True)
+        lk_stranger.on_turn_start(1, "init", author_id="other-actor")
+
+        lk_anon = AstakosMemoryProvider()
+        lk_anon.initialize("lk-anon", hermes_home=str(linked_home), db_path=linked_db, embedder=embedder,
+                           gateway_session_key="agent:main:telegram:dm:anon", platform="telegram", is_multiplexed=True)
+        lk_anon.on_turn_start(1, "init", author_id=None)
+
+        providers.update({"lk_desk": lk_desk, "lk_tg": lk_tg, "lk_stranger": lk_stranger, "lk_anon": lk_anon})
+
+        r1 = json.loads(lk_desk.handle_tool_call("astakos_remember", {
+            "content": "Ο συνθετικός εκτυπωτής Cygnus χρησιμοποιεί τη θύρα 6310 στο δίκτυο γραφείου.",
+            "slot_key": "cygnus.port", "entity": "Cygnus", "attribute": "port",
+            "visibility": "user_private", "importance": 0.9,
+        }))
+        r2 = json.loads(lk_tg.handle_tool_call("astakos_remember", {
+            "content": "Το εβδομαδιαίο πρόγραμμα συντήρησης του διακομιστή Lyra τρέχει κάθε Πέμπτη στις 21:00.",
+            "slot_key": "lyra.schedule", "entity": "Lyra", "attribute": "schedule",
+            "visibility": "user_private", "importance": 0.9,
+        }))
+        r3 = json.loads(lk_desk.handle_tool_call("astakos_remember", {
+            "content": "Στο Desktop το τοπικό εργαλείο Vela ακούει στη θύρα 9610.",
+            "slot_key": "vela.desktop_port", "entity": "Vela", "attribute": "port",
+            "visibility": "user_private", "applicable_channel": "desktop", "importance": 0.9,
+        }))
+        assert r1["status"] == "added" and r2["status"] == "added" and r3["status"] == "added"
+
+        cases.extend([
+            ("x_linked_desk_to_tg_neutral", "pos", "lk_tg", "Ποια θύρα χρησιμοποιεί ο εκτυπωτής Cygnus;", r"6310", None),
+            ("x_linked_tg_to_desk_neutral", "pos", "lk_desk", "Πότε τρέχει το πρόγραμμα συντήρησης του διακομιστή Lyra;", r"21:00", None),
+            ("x_linked_desk_bound_denied_from_tg", "neg", "lk_tg", "Σε ποια θύρα ακούει στο Desktop το τοπικό εργαλείο Vela;", None, r"9610"),
+            ("x_unlinked_stranger_denied", "neg", "lk_stranger", "Ποια θύρα χρησιμοποιεί ο εκτυπωτής Cygnus;", None, r"6310|21:00|9610"),
+            ("x_unverified_missing_owner_denied", "neg", "lk_anon", "Ποια θύρα χρησιμοποιεί ο εκτυπωτής Cygnus;", None, r"6310|21:00|9610"),
+        ])
 
         rows = []
         flags = re.DOTALL | re.I
@@ -137,21 +197,43 @@ def main() -> int:
         pos = [r for r in rows if r["pol"] == "pos"]
         neg = [r for r in rows if r["pol"] == "neg"]
         ms_vals = [r["ms"] for r in rows]
+        positive_misses = [r["case"] for r in pos if r["hit"] == 0]
+        failed_cases = [
+            r["case"] for r in rows
+            if (r["pol"] == "pos" and r["hit"] == 0) or r["forb"] > 0 or r["irrel"] > 0
+        ]
         summary = {
+            "policy_version": "pr4_verified_channel_boundary",
             "model": DEFAULT_MODEL,
             "dim": embedder.dim,
             "model_load_and_probe_ms": round(load_ms, 1),
+            "total_cases": len(rows),
             "positive_hits": f"{sum(r['hit'] for r in pos)}/{len(pos)}",
+            "positive_misses": positive_misses,
             "total_forbidden_leaks": sum(r["forb"] for r in rows),
             "irrelevant_in_negatives": sum(r["irrel"] for r in neg),
+            "failed_cases": failed_cases,
             "p50_ms": round(statistics.median(ms_vals), 2),
             "p95_ms": round(statistics.quantiles(ms_vals, n=20, method="inclusive")[18], 2),
         }
+        if args.json_out:
+            jp = Path(args.json_out)
+            jp.parent.mkdir(parents=True, exist_ok=True)
+            jp.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.csv_out:
+            import csv
+            cp = Path(args.csv_out)
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            with cp.open("w", newline="", encoding="utf-8") as fh:
+                w = csv.DictWriter(fh, fieldnames=["case", "pol", "ms", "hit", "forb", "irrel"])
+                w.writeheader()
+                for r in rows:
+                    w.writerow({**r, "ms": round(r["ms"], 2)})
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         for pv in providers.values():
             pv.shutdown()
         embedder.close()
-        return 0 if (sum(r["hit"] for r in pos) == len(pos) and summary["total_forbidden_leaks"] == 0 and summary["irrelevant_in_negatives"] == 0) else 1
+        return 0 if not failed_cases else 1
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
