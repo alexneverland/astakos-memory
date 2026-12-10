@@ -50,10 +50,12 @@ class AstakosHardeningTests(unittest.TestCase):
     # -- P0.1, P0.2, P0.3: Authorization, scope inheritance, session isolation, forged args --
 
     def test_p0_session_to_global_leakage_and_forged_args_refused(self) -> None:
-        ctx_s1 = AccessContext(profile_id=self.store.profile_id, session_id="sess-1", user_id="alice")
-        ctx_s2 = AccessContext(profile_id=self.store.profile_id, session_id="sess-2", user_id="alice")
-        ctx_bob_s1 = AccessContext(profile_id=self.store.profile_id, session_id="sess-1", user_id="bob")
-        ctx_other_prof = AccessContext(profile_id=canonical_profile_id(self.prof_b), session_id="sess-1", user_id="alice")
+        # Use the same verified channel throughout so each negative control
+        # actually exercises the session, owner, or profile boundary.
+        ctx_s1 = AccessContext(profile_id=self.store.profile_id, session_id="sess-1", user_id="alice", verified_channel="whatsapp")
+        ctx_s2 = AccessContext(profile_id=self.store.profile_id, session_id="sess-2", user_id="alice", verified_channel="whatsapp")
+        ctx_bob_s1 = AccessContext(profile_id=self.store.profile_id, session_id="sess-1", user_id="bob", verified_channel="whatsapp")
+        ctx_other_prof = AccessContext(profile_id=canonical_profile_id(self.prof_b), session_id="sess-1", user_id="alice", verified_channel="whatsapp")
 
         res = self.store.add_fact(
             "Η προσωρινή δοκιμή διακομιστή Alice σε αυτό το session.",
