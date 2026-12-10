@@ -410,9 +410,9 @@ class CodexP1RegressionTests(unittest.TestCase):
             )
             self.assertEqual(amb_res["status"], "rejected")
             self.assertEqual(amb_res["reason"], "ambiguous_slot_target")
-            active_now = {r["id"]: r for r in store.list_active(ctx=ctx)}
-            self.assertIn(r_tg["id"], active_now)
-            self.assertIn(r_wa["id"], active_now)
+            for channel, fact in (("telegram", r_tg), ("whatsapp", r_wa)):
+                channel_ctx = ctx.with_turn(origin_channel=channel, caller_gsk=f"agent:main:{channel}:dm:fixture")
+                self.assertIn(fact["id"], {r["id"] for r in store.list_active(ctx=channel_ctx)})
 
             # Multi-value slot (e.g. preference): slot-only update MUST reject even for 1 or 2 facts
             r_pref1 = store.add_fact(
@@ -442,11 +442,13 @@ class CodexP1RegressionTests(unittest.TestCase):
             )
             self.assertEqual(exp_upd["status"], "updated")
             self.assertEqual(exp_upd["superseded_ids"], [r_tg["id"]])
-            active_after = {r["id"]: r for r in store.list_active(ctx=ctx)}
+            ctx_tg = ctx.with_turn(origin_channel="telegram", caller_gsk="agent:main:telegram:dm:fixture")
+            ctx_wa = ctx.with_turn(origin_channel="whatsapp", caller_gsk="agent:main:whatsapp:dm:fixture")
+            active_after = {r["id"] for channel_ctx in (ctx_tg, ctx_wa) for r in store.list_active(ctx=channel_ctx)}
             self.assertNotIn(r_tg["id"], active_after)
             self.assertIn(r_wa["id"], active_after)
             self.assertIn(exp_upd["id"], active_after)
-            hist_tg = [h for h in store.history(ctx=ctx, slot_key="bot.model") if h["id"] == r_tg["id"]]
+            hist_tg = [h for h in store.history(ctx=ctx_tg, slot_key="bot.model") if h["id"] == r_tg["id"]]
             self.assertEqual(hist_tg[0]["status"], "superseded")
             self.assertEqual(hist_tg[0]["superseded_by"], exp_upd["id"])
 
@@ -503,10 +505,11 @@ class CodexP1RegressionTests(unittest.TestCase):
                 }),
                 config=CuratorConfig(provider="mock", model="mock"),
             )
-            cur_upd_res = curator_slot_upd.curate_turn("Actually Bot changed to model omega.", "Ok.", ctx=ctx)
+            cur_upd_res = curator_slot_upd.curate_turn("Actually Bot changed to model omega.", "Ok.", ctx=ctx_tg)
             self.assertEqual(cur_upd_res["ops_applied"], 0)
             self.assertEqual(cur_upd_res["results"][0]["reason"], "ambiguous_slot_target")
-            bot_active_before = [f for f in store.list_active(ctx=ctx) if f.get("slot_key") == "bot.model"]
+            bot_active_before = [f for channel_ctx in (ctx_tg, ctx_wa) for f in store.list_active(ctx=channel_ctx)
+                                 if f.get("slot_key") == "bot.model"]
             self.assertEqual(len(bot_active_before), 2)
 
             # Curator ADD correction with >1 matching canonical facts promotes to slot-only UPDATE
@@ -524,12 +527,13 @@ class CodexP1RegressionTests(unittest.TestCase):
                 }),
                 config=CuratorConfig(provider="mock", model="mock"),
             )
-            cur_res = curator_multi.curate_turn("Actually Bot changed to model omega.", "Ok.", ctx=ctx)
+            cur_res = curator_multi.curate_turn("Actually Bot changed to model omega.", "Ok.", ctx=ctx_tg)
             self.assertEqual(cur_res["status"], "rejected")
             self.assertEqual(cur_res["ops_applied"], 0)
             self.assertEqual(cur_res["results"][0]["action"], "UPDATE")
             self.assertEqual(cur_res["results"][0]["reason"], "ambiguous_slot_target")
-            bot_active_ids = {f["id"] for f in store.list_active(ctx=ctx) if f.get("slot_key") == "bot.model"}
+            bot_active_ids = {f["id"] for channel_ctx in (ctx_tg, ctx_wa) for f in store.list_active(ctx=channel_ctx)
+                              if f.get("slot_key") == "bot.model"}
             self.assertEqual(bot_active_ids, {exp_upd["id"], r_wa["id"]})
         finally:
             store.close()
@@ -952,7 +956,8 @@ class CodexP1RegressionTests(unittest.TestCase):
     def test_pr2_2_implicit_slot_correction_resolves_in_store_beyond_shortlist(self) -> None:
         store = AstakosStore(self.db_path, self.embedder, profile_id=self.prof_id)
         try:
-            ctx_alice = AccessContext(profile_id=self.prof_id, session_id="s-slot-store", user_id="alice")
+            ctx_alice = AccessContext(profile_id=self.prof_id, session_id="s-slot-store", user_id="alice",
+                                      verified_channel="telegram")
             ctx_bob = AccessContext(profile_id=self.prof_id, session_id="s-slot-store", user_id="bob")
 
             # Seed two compatible active canonical facts sharing the same slot_key (telegram + whatsapp)
@@ -977,7 +982,7 @@ class CodexP1RegressionTests(unittest.TestCase):
             self.assertEqual(r_ep_tg["status"], "added")
             self.assertEqual(r_ep_wa["status"], "added")
 
-            # Push r_ep_wa completely out of curator's top-10 shortlist while keeping r_ep_tg inside top-10
+            # Keep r_ep_tg in the top-10; r_ep_wa remains scoped to WhatsApp.
             query_text = "Actually Gateway switched to port 8999 on zeta."
             for idx in range(10):
                 fill_res = store.add_fact(
@@ -1020,7 +1025,8 @@ class CodexP1RegressionTests(unittest.TestCase):
             active_after_amb = {f["id"]: f for f in store.list_active(ctx=ctx_alice)}
             self.assertEqual(len(active_after_amb), count_before)
             self.assertIn(r_ep_tg["id"], active_after_amb)
-            self.assertIn(r_ep_wa["id"], active_after_amb)
+            ctx_wa = ctx_alice.with_turn(origin_channel="whatsapp", caller_gsk="agent:main:whatsapp:dm:fixture")
+            self.assertIn(r_ep_wa["id"], {r["id"] for r in store.list_active(ctx=ctx_wa)})
 
             # Zero compatible targets -> implicit correction rejects without silently adding a new fact
             cur_zero = AstakosCurator(
@@ -1099,7 +1105,7 @@ class CodexP1RegressionTests(unittest.TestCase):
             self.assertEqual(exp_tg["status"], "updated")
             active_final = {f["id"] for f in store.list_active(ctx=ctx_alice)}
             self.assertIn(exp_tg["id"], active_final)
-            self.assertIn(r_ep_wa["id"], active_final)
+            self.assertIn(r_ep_wa["id"], {r["id"] for r in store.list_active(ctx=ctx_wa)})
             self.assertNotIn(r_ep_tg["id"], active_final)
         finally:
             store.close()
@@ -1689,6 +1695,24 @@ class CodexP1RegressionTests(unittest.TestCase):
         }))
         self.assertEqual(bound["status"], "added")
         self.assertIn("9321", desktop.prefetch("Ποια θύρα χρησιμοποιεί εδώ ο server Polaris;"))
+        bound_query = "Ποια θύρα χρησιμοποιεί ο server Polaris στο Desktop;"
+        telegram = start("telegram", "tg-actor")
+        self.assertEqual(telegram._turn_ctx().user_id, "owner-a")
+        for tool, field, args in (
+            ("recall", "results", {"query": bound_query}),
+            ("history", "history", {"entity": "Polaris"}),
+        ):
+            with self.subTest(tool=tool):
+                allowed = json.loads(desktop.handle_tool_call(f"astakos_{tool}", args))[field]
+                denied = json.loads(telegram.handle_tool_call(f"astakos_{tool}", args))[field]
+                self.assertIn(bound["id"], {row["id"] for row in allowed})
+                self.assertNotIn(bound["id"], {row["id"] for row in denied})
+        with self.subTest(tool="prefetch"):
+            self.assertNotIn("9321", telegram.prefetch(bound_query))
+        with self.subTest(tool="compression"):
+            turns = [{"role": "user", "content": bound_query}]
+            self.assertIn("9321", desktop.on_pre_compress(turns))
+            self.assertNotIn("9321", telegram.on_pre_compress(turns))
         written = json.loads(desktop.handle_tool_call("astakos_remember", {
             "content": fact, "visibility": "user_private", "entity": "Orion",
         }))
@@ -1734,6 +1758,91 @@ class CodexP1RegressionTests(unittest.TestCase):
         self.assertEqual(json.loads(config.read_text(encoding="utf-8")), {"local_files_only": True})
         self.assertEqual(json.loads(links_file.read_text(encoding="utf-8")), revoked)
         self.assertNotIn("7443", start("telegram", "tg-actor").prefetch("Ποια θύρα χρησιμοποιεί ο server Orion;"))
+
+    def test_desktop_surface_over_local_dm_route_owner_links_and_channel_boundary(self) -> None:
+        mem_dir = self.hermes_home / "astakos_memory"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        links_file = mem_dir / "owner-links.json"
+        links_file.write_text(
+            json.dumps({
+                "desktop": {"desk-actor": "owner-a"},
+                "telegram": {"tg-actor": "owner-a"},
+            }),
+            encoding="utf-8",
+        )
+
+        def start(platform: str, gsk: str, actor: str | None) -> AstakosMemoryProvider:
+            pv = AstakosMemoryProvider()
+            self.addCleanup(pv.shutdown)
+            pv.initialize(
+                f"{platform}-sess",
+                hermes_home=str(self.hermes_home),
+                platform=platform,
+                gateway_session_key=gsk,
+                embedder=self.embedder,
+                is_multiplexed=True,
+            )
+            pv.on_turn_start(1, "synthetic runtime check", author_id=actor)
+            return pv
+
+        desktop = start("desktop", "agent:main:local:dm:local-chat-1", "desk-actor")
+        self.assertEqual(desktop._turn_ctx().user_id, "owner-a")
+        self.assertEqual(desktop._turn_ctx().verified_channel, "desktop")
+
+        bound = json.loads(desktop.handle_tool_call("astakos_remember", {
+            "content": "Στο Desktop ο server Rigel ακούει στη θύρα 9411.",
+            "visibility": "user_private",
+            "entity": "Rigel",
+            "applicable_channel": "desktop",
+        }))
+        neutral = json.loads(desktop.handle_tool_call("astakos_remember", {
+            "content": "Ο συνθετικός server Vega ακούει στη θύρα 7411.",
+            "visibility": "user_private",
+            "entity": "Vega",
+        }))
+        self.assertEqual(bound["status"], "added")
+        self.assertEqual(neutral["status"], "added")
+
+        bound_query = "Ποια θύρα χρησιμοποιεί ο server Rigel στο Desktop;"
+        neutral_query = "Ποια θύρα χρησιμοποιεί ο server Vega;"
+
+        # Desktop sees both Desktop-bound and channel-neutral private facts across all retrieval paths
+        self.assertIn("9411", desktop.prefetch(bound_query))
+        self.assertIn("7411", desktop.prefetch(neutral_query))
+        self.assertIn(bound["id"], {r["id"] for r in json.loads(desktop.handle_tool_call("astakos_recall", {"query": bound_query}))["results"]})
+        self.assertIn(bound["id"], {r["id"] for r in json.loads(desktop.handle_tool_call("astakos_history", {"entity": "Rigel"}))["history"]})
+        self.assertIn("9411", desktop.on_pre_compress([{"role": "user", "content": bound_query}]))
+
+        # Linked Telegram shares channel-neutral fact, but is denied Desktop-bound fact on every path
+        telegram = start("telegram", "agent:main:telegram:dm:tg-actor", "tg-actor")
+        self.assertEqual(telegram._turn_ctx().user_id, "owner-a")
+        self.assertEqual(telegram._turn_ctx().verified_channel, "telegram")
+        self.assertIn("7411", telegram.prefetch(neutral_query))
+        self.assertNotIn("9411", telegram.prefetch(bound_query))
+        self.assertNotIn(bound["id"], {r["id"] for r in json.loads(telegram.handle_tool_call("astakos_recall", {"query": bound_query}))["results"]})
+        self.assertNotIn(bound["id"], {r["id"] for r in json.loads(telegram.handle_tool_call("astakos_history", {"entity": "Rigel"}))["history"]})
+        self.assertNotIn("9411", telegram.on_pre_compress([{"role": "user", "content": bound_query}]))
+
+        # CLI over a local DM route must NOT inherit Desktop owner-link or desktop verified_channel
+        cli_pv = start("cli", "agent:main:local:dm:local-chat-2", "desk-actor")
+        self.assertEqual(cli_pv._turn_ctx().user_id, "desk-actor")
+        self.assertIsNone(cli_pv._turn_ctx().verified_channel)
+        self.assertNotIn("9411", cli_pv.prefetch(bound_query))
+        self.assertNotIn("7411", cli_pv.prefetch(neutral_query))
+        self.assertEqual(start("cli", "agent:main:local:dm:local-chat-2b", "owner-a")._turn_ctx().user_id, "")
+
+        # Fallback: owner-links stored under "local" also resolves when runtime passes platform="desktop"
+        links_file.write_text(
+            json.dumps({
+                "local": {"desk-actor": "owner-a"},
+                "telegram": {"tg-actor": "owner-a"},
+            }),
+            encoding="utf-8",
+        )
+        desktop_legacy_key = start("desktop", "agent:main:local:dm:local-chat-3", "desk-actor")
+        self.assertEqual(desktop_legacy_key._turn_ctx().user_id, "owner-a")
+        self.assertEqual(desktop_legacy_key._turn_ctx().verified_channel, "desktop")
+        self.assertIn("9411", desktop_legacy_key.prefetch(bound_query))
 
 
 if __name__ == "__main__":
