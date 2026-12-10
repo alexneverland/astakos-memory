@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import contextvars
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 import os
@@ -72,6 +72,8 @@ class _TurnSlot:
     """Immutable per-turn AccessContext paired with isolated recall status."""
     ctx: AccessContext
     recall_status: Optional[RecallStatus] = None
+    has_author: bool = False
+    is_bot: bool = False
 
 
 def _schema(name: str, description: str, properties: Dict[str, Any], required: tuple = ()) -> Dict[str, Any]:
@@ -179,6 +181,8 @@ class AstakosMemoryProvider(MemoryProvider):
         self._owns_embedder = False
         self._ctx: Optional[AccessContext] = None
         self._init_user_id: str = ""
+        self._owner_links: Dict[str, Dict[str, str]] = {}
+        self._linked_owners: set[str] = set()
         self._default_visibility: str = "global"
         self._last_recall_status: Optional[RecallStatus] = None
         self._turn_slot_var: contextvars.ContextVar[Optional[_TurnSlot]] = contextvars.ContextVar(
@@ -243,6 +247,24 @@ class AstakosMemoryProvider(MemoryProvider):
                 file_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
             except Exception:
                 file_cfg = {}
+
+        links_file = home_path / "astakos_memory" / "owner-links.json"
+        try:
+            owner_links = json.loads(links_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            owner_links = {}
+        if not isinstance(owner_links, dict):
+            raise ValueError("owner_links must be a mapping")
+        self._owner_links = {}
+        for channel, links in owner_links.items():
+            if channel not in {"local", "desktop", "telegram", "whatsapp"} or not isinstance(links, dict):
+                raise ValueError("Invalid owner_links transport")
+            for actor, owner in links.items():
+                if (not actor or actor != actor.strip() or actor.startswith("bot:")
+                    or not isinstance(owner, str) or not owner or owner != owner.strip()):
+                    raise ValueError("Invalid owner_links identity")
+            self._owner_links[channel] = dict(links)
+        self._linked_owners = {owner for links in self._owner_links.values() for owner in links.values()}
 
         db_path = Path(kwargs["db_path"]) if kwargs.get("db_path") else (home_path / "astakos_memory" / "astakos_memory.db")
         cache_dir = Path(kwargs["cache_dir"]) if kwargs.get("cache_dir") else (home_path / "cache" / "fastembed")
@@ -330,7 +352,36 @@ class AstakosMemoryProvider(MemoryProvider):
         else:
             uid = "" if base.is_multiplexed else init_uid
 
-        return origin.with_turn(session_id=sid, user_id=uid, caller_gsk=gsk, origin_channel=plat)
+        linked_local = False
+        if self._linked_owners:
+            # Map only trusted per-turn authors in an attested direct transport session.
+            # Preserve the session ID and channel so that links cannot broaden session scope.
+            if (gsk != origin.gateway_session_key or plat != origin.origin_channel
+                    or (slot_ctx is not None and sid != slot_ctx.session_id)):
+                uid = ""
+            elif ((slot_ctx is not None and slot.is_bot)
+                  or (isinstance(turn_author, dict) and turn_author.get("is_bot"))
+                  or uid.startswith("bot:")):
+                uid = ""
+            else:
+                explicit_actor = (isinstance(turn_author, dict) and bool(str(turn_author.get("id") or "").strip())) or (
+                    turn_author is _UNSET and author_id is not _UNSET and bool(str(author_id or "").strip())
+                )
+                bound_actor = turn_author is _UNSET and author_id is _UNSET and slot is not None and slot.has_author
+                parts = gsk.split(":", 4)
+                if ((explicit_actor or bound_actor) and len(parts) == 5
+                        and parts[0] == "agent" and parts[1] and parts[2] == plat
+                        and parts[3] == "dm" and parts[4]):
+                    mapped = self._owner_links.get(plat, {}).get(uid)
+                    linked_local = mapped is not None and plat == "local"
+                    uid = mapped or ("" if uid in self._linked_owners else uid)
+                elif uid in self._linked_owners:
+                    uid = ""
+
+        context = origin.with_turn(session_id=sid, user_id=uid, caller_gsk=gsk, origin_channel=plat)
+        if linked_local:
+            context = replace(context, origin_channel="desktop", verified_channel="desktop")
+        return context
 
     def _clear_session_prev_assistant(self, profile_id: str, session_id: str) -> None:
         keys = [k for k in self._previous_assistant_by_identity if k[0] == profile_id and k[1] == session_id]
@@ -373,6 +424,9 @@ class AstakosMemoryProvider(MemoryProvider):
                 vals = json.loads(target.read_text(encoding="utf-8"))
             except Exception:
                 vals = {}
+        if not isinstance(vals, dict):
+            vals = {}
+        vals.pop("owner_links", None)
         placeholders = {f["key"]: str(f["default"]) for f in self.get_config_schema()}
         return {"values": vals, "placeholders": placeholders}
 
@@ -407,7 +461,10 @@ class AstakosMemoryProvider(MemoryProvider):
         plat = str(kwargs.get("platform") or base.origin_channel or "").strip().lower()
         aid = kwargs.get("author_id")
         clean_aid = str(aid).strip() if aid is not None else ""
-        if clean_aid:
+        is_bot = bool(kwargs.get("author_is_bot"))
+        if self._linked_owners and is_bot:
+            uid = ""
+        elif clean_aid:
             uid = clean_aid
         elif base.is_multiplexed or not init_uid:
             uid = ""
@@ -418,7 +475,7 @@ class AstakosMemoryProvider(MemoryProvider):
 
         turn_ctx = base.with_turn(session_id=sid, user_id=uid, caller_gsk=gsk, origin_channel=plat)
         prev_slot = self._turn_slot_var.get()
-        self._turn_slot_var.set(_TurnSlot(ctx=turn_ctx))
+        self._turn_slot_var.set(_TurnSlot(ctx=turn_ctx, has_author=bool(clean_aid) and not is_bot, is_bot=is_bot))
 
         if not uid or (
             prev_slot is not None
@@ -489,7 +546,7 @@ class AstakosMemoryProvider(MemoryProvider):
         *,
         session_id: str = "",
         messages: Optional[list[dict[str, Any]]] = None,
-        turn_author: Optional[dict[str, Any]] = None,
+        turn_author: Any = _UNSET,
     ) -> None:
         """Runs serialized inside Hermes's MemoryManager worker (no unbounded ad-hoc threads)."""
         del messages
@@ -500,9 +557,14 @@ class AstakosMemoryProvider(MemoryProvider):
             with self._lock:
                 if self._closed or not self._curator or not self._ctx or not self._ctx.is_primary_context:
                     return
-                tctx = self._turn_ctx(session_id=session_id, turn_author=turn_author)
+                # The host may omit this argument. Explicit None is its no-author signal.
+                author = None if turn_author is _UNSET and not self._linked_owners else turn_author
+                tctx = self._turn_ctx(session_id=session_id, turn_author=author)
                 sess_key = (tctx.profile_id, tctx.session_id)
                 ident_key = (*sess_key, tctx.user_id)
+                if self._linked_owners and not tctx.user_id:
+                    self._clear_session_prev_assistant(*sess_key)
+                    return
                 if not tctx.user_id or self._last_session_user.get(sess_key) != tctx.user_id:
                     self._clear_session_prev_assistant(*sess_key)
                 prev_asst = self._previous_assistant_by_identity.pop(ident_key, "")
@@ -597,6 +659,11 @@ class AstakosMemoryProvider(MemoryProvider):
                 turn_author=kwargs["turn_author"] if "turn_author" in kwargs else _UNSET,
                 platform=kwargs["platform"] if "platform" in kwargs else _UNSET,
             )
+
+        if self._linked_owners and not tctx.user_id and tool_name in {
+            "astakos_remember", "astakos_forget", "astakos_merge", "astakos_archive_stale"
+        }:
+            return json.dumps({"status": "rejected", "reason": "missing_trusted_author"})
 
         if tool_name == "astakos_remember":
             content = str(args.get("content") or "").strip()

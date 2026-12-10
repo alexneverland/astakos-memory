@@ -129,7 +129,7 @@ def extract_profile_facts_ro(db_path: Path) -> List[SourceRecord]:
             status = str(meta.get("status") or "").lower()
             hist = status in {"superseded", "archived", "past", "old"} or rel == "historical"
             conf = float(meta.get("confidence", 0.85))
-            vstate = str(meta.get("verification_state") or ("verified" if conf >= 0.85 else "uncertain")).lower()
+            vstate = str(meta.get("verification_state") or "uncertain").lower()
             vis = str(meta.get("visibility") or "global").lower()
             if vis not in {"global", "session", "user_private"}:
                 vis = "global"
@@ -215,7 +215,7 @@ def extract_chroma_long_term_ro(
             imp = float(raw_imp) if isinstance(raw_imp, (int, float)) else 0.75
             raw_conf = meta.get("confidence")
             conf = float(raw_conf) if isinstance(raw_conf, (int, float)) else 0.75
-            vstate = "verified" if conf >= 0.85 else "uncertain"
+            vstate = "uncertain"
             entities = str(meta.get("entities") or "").strip()
             out.append(
                 SourceRecord(
@@ -258,7 +258,7 @@ def extract_markdown_memory_ro(md_path: Path, *, source_label: str) -> List[Sour
                 category="hermes_curated_md",
                 importance=0.9,
                 confidence=0.9,
-                verification_state="user_confirmed",
+                verification_state="uncertain",
                 visibility="global",
             )
         )
@@ -312,7 +312,8 @@ def run_migration(
             if ex.get("provenance_ref"):
                 seen_provenance.add(str(ex["provenance_ref"]))
 
-    accepted_items: List[Tuple[SourceRecord, str, str, bool]] = []
+    accepted_items: List[Tuple[SourceRecord, str, str, Tuple[str, str], frozenset[str]]] = []
+    deferred_signatures: Dict[Tuple[str, str], Set[frozenset[str]]] = {}
 
     for rec in sources:
         report.source_records += 1
@@ -360,30 +361,49 @@ def run_migration(
         sigs = extract_comparison_signals(clean)
         sig_key = (fold_greek(rec.entity), rec.category)
         sig_val = frozenset(sigs["numbers"] | sigs["weekdays"] | ({f"neg:{sigs['negated']}"}))
+        seen_folded[folded] = rec
+        seen_provenance.add(rec.provenance_ref)
+        if looks_compound_record(clean):
+            report.compound_candidates += 1
+            report.requires_manual_review += 1
+            bucket["compound"] += 1
+            bucket["manual_review"] += 1
+            if rec.entity:
+                deferred_signatures.setdefault(sig_key, set()).add(sig_val)
+            continue
         if rec.entity and sig_key in slot_signatures and sig_val not in slot_signatures[sig_key]:
             report.conflicting += 1
             report.requires_manual_review += 1
             bucket["conflicting"] += 1
             bucket["manual_review"] += 1
             continue
-
-        is_compound = looks_compound_record(clean)
-        if is_compound:
-            report.compound_candidates += 1
-            bucket["compound"] += 1
-
         slot_signatures.setdefault(sig_key, set()).add(sig_val)
-        seen_folded[folded] = rec
-        seen_provenance.add(rec.provenance_ref)
         mtype = classify_memory_type(clean, relation_type=rec.relation_type, category=rec.category)
-        accepted_items.append((rec, clean, mtype, is_compound))
+        accepted_items.append((rec, clean, mtype, sig_key, sig_val))
+
+    # Deferred compound rows can still hold conflicting evidence. Resolve this after
+    # collecting both sources so the result does not depend on their input order.
+    insertable = []
+    for rec, clean, mtype, sig_key, sig_val in accepted_items:
+        bucket = report.by_source[rec.source_kind]
+        if deferred_signatures.get(sig_key, set()) - {sig_val}:
+            report.conflicting += 1
+            report.requires_manual_review += 1
+            bucket["conflicting"] += 1
+            bucket["manual_review"] += 1
+            continue
+        insertable.append((rec, clean, mtype))
         report.accepted_candidates += 1
         bucket["accepted_candidates"] += 1
 
     if not dry_run and target_store is not None and ctx is not None:
         now_past = datetime.now(timezone.utc) - timedelta(seconds=5)
-        for rec, clean, mtype, is_compound in accepted_items:
-            vstate = rec.verification_state or ("verified" if rec.confidence >= 0.85 else "uncertain")
+        for rec, clean, mtype in insertable:
+            vstate = (
+                rec.verification_state
+                if rec.verification_state in {"user_confirmed", "assistant_inferred"}
+                else "uncertain"
+            )
             res = target_store.add_fact(
                 clean,
                 ctx=ctx,
@@ -392,7 +412,6 @@ def run_migration(
                 structured_value={
                     "migration_batch_id": batch_id,
                     "source_date": rec.date,
-                    "compound_candidate": is_compound,
                 },
                 memory_type=mtype,
                 visibility="global" if rec.visibility == "global" else "session",
