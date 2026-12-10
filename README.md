@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB.svg)](pyproject.toml)
-[![Status: Beta](https://img.shields.io/badge/status-0.2.0--beta.3-orange.svg)](CHANGELOG.md)
+[![Status: Beta](https://img.shields.io/badge/status-0.2.0--beta.4-orange.svg)](CHANGELOG.md)
 [![Hermes Plugin](https://img.shields.io/badge/Hermes_Agent-Community_Plugin-6f42c1.svg)](docs/INSTALLATION.md)
 
 A multilingual, privacy-aware long-term `MemoryProvider` plugin for **Hermes Agent**. Astakos Memory replaces raw conversation dumps with **curated atomic knowledge**, **temporal version chains**, **structured one-hop entity relationships**, and **local hybrid lexical + semantic retrieval** tuned for Greek, Greeklish, English, and mixed-language workflows.
