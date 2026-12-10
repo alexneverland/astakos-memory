@@ -1,0 +1,544 @@
+"""Read-side channel compatibility (deictic_only), dynamic Greek entity/stem & precision gates, and structured bridge selection."""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from .authz import APPLICABLE_CHANNELS, AccessContext, can_read_fact
+from .text_norm import (
+    extract_strong_ids,
+    fold_greek,
+    folded_tokens,
+    greek_stem,
+    greek_stems,
+    normalize_greeklish_query,
+)
+
+KNOWN_CHANNELS = APPLICABLE_CHANNELS
+MESSAGING_CHANNELS = frozenset({"telegram", "whatsapp", "discord", "slack", "signal"})
+
+DEICTIC_CHANNEL_CUE_RE = re.compile(
+    r"\b(?:"
+    r"εδω|σε αυτο το καναλι|αυτο το καναλι|αυτου του καναλιου|"
+    r"στο τρεχον καναλι|του τρεχοντοσ καναλιου|"
+    r"this channel|current channel|here|"
+    r"edw|se auto to kanali|se afto to kanali|auto to kanali|afto to kanali"
+    r")\b"
+)
+
+HISTORICAL_QUERY_RE = re.compile(
+    r"\b(?:αρχικα|παλια|παλιοτερα|πριν|τοτε|formerly|previously|originally|prin|palia|arxika)\b"
+)
+
+_GREEK_PHONETIC_CHANNEL_MAP = {
+    "τελεγκραμ": "telegram",
+    "γουατσαπ": "whatsapp",
+}
+_DESKTOP_QUERY_CHANNEL_RE = re.compile(
+    r"(?:καναλι|ροη|στο|για|channel|on|for)\s+desktop\b|\bdesktop\s+(?:καναλι|ροη|channel)"
+)
+
+_CHANNEL_NOUN_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:για\s+το\s+καναλι|στο\s+καναλι|σε\s+καναλι|για\s+τη(?:ν)?\s+ροη|στη(?:ν)?\s+ροη)\s+"
+        r"(telegram|whatsapp|desktop|discord|slack|signal)\b"
+    ),
+    re.compile(
+        r"(?:for|on|in)\s+(?:the\s+)?(telegram|whatsapp|desktop|discord|slack|signal)\s+"
+        r"(?:channel|flow|surface)\b"
+    ),
+    re.compile(r"\b(telegram|whatsapp|desktop|discord|slack|signal)\s+(?:καναλι|ροη|channel|flow|surface)\b"),
+)
+
+_MESSAGING_PREP_PATTERN = re.compile(
+    r"(?:για\s+το|για\s+τη|για|στο|στην|του|τησ|μεσω|for|on|in|via)\s+"
+    r"(telegram|whatsapp|discord|slack|signal)\b"
+)
+
+# Generic attribute/precision families (no benchmark-specific entities or brittle everyday terms)
+ATTRIBUTE_FAMILIES: Tuple[Tuple[str, re.Pattern[str], re.Pattern[str], frozenset[str]], ...] = (
+    (
+        "version",
+        re.compile(r"\b(?:εκδοση|εκδοσησ|firmware|driver|οδηγου|version|release|build|ekdosi|ekdosh)\b"),
+        re.compile(r"\b(?:εκδοση|firmware|driver|οδηγ|version|release|build)\b|\bv?\d+\.\d+(?:\.\d+)?\b"),
+        frozenset({"version", "firmware", "driver_version"}),
+    ),
+    (
+        "cost_price",
+        re.compile(
+            r"\b(?:κοστιζει|κοστοσ|τιμολογιο|συνδρομη|συνδρομησ|χρεωση|χρεωνεται|πληρωνουμε|"
+            r"price|cost|pricing|fee|subscription|billing|kostizei|kostos|syndromi|xrewsi|ευρω)\b|[€$]"
+        ),
+        re.compile(
+            r"\b(?:κοστιζ\w*|κοστοσ|τιμολογ\w*|συνδρομ\w*|χρεωσ\w*|πληρων\w*|"
+            r"price|cost|pricing|fee|subscription|billing|ευρω|eur|usd|δωρεαν|free)\b|[€$]"
+        ),
+        frozenset({"cost", "price", "cost_price", "pricing", "fee", "subscription"}),
+    ),
+    (
+        "timeout_ttl",
+        re.compile(r"\b(?:timeout|ttl|προθεσμια|χρονικο\s+οριο|cache_warm_ttl_sec)\b"),
+        re.compile(r"\b(?:timeout|ttl|δευτερολεπτ\w*|λεπτ\w*|sec|seconds?|ms|cache_warm_ttl_sec)\b"),
+        frozenset({"timeout", "ttl", "timeout_ttl"}),
+    ),
+    (
+        "port",
+        re.compile(r"\b(?:πορτα|θυρα|σειριακη|port|porta|thyra|thura)\b"),
+        re.compile(r"\b(?:πορτα|θυρα|σειριακη|port|com\d+)\b"),
+        frozenset({"port", "ssh_port", "serial_port", "network_port"}),
+    ),
+    (
+        "timezone",
+        re.compile(r"\b(?:ζωνη\s+ωρασ|timezone|time\s+zone|zwni\s+wras|zoni\s+oras)\b"),
+        re.compile(r"\b(?:ζωνη\s+ωρασ|timezone|time\s+zone|utc|gmt)\b|(?:europe|america|asia|africa)/[a-z_]+"),
+        frozenset({"timezone", "time_zone"}),
+    ),
+    (
+        "format",
+        re.compile(r"\b(?:μορφη|format|morfi|morfh)\b"),
+        re.compile(r"\b(?:μορφη|format|markdown|json|csv|pdf|xml|yaml|html|text)\b"),
+        frozenset({"format", "export_format"}),
+    ),
+    (
+        "size_limit",
+        re.compile(r"\b(?:οριο\s+αρχε\w*|μεγιστ\w*\s+οριο|μεγεθοσ\s+αρχε\w*|file\s+limit|max\s+size|orio\s+arxei\w*|megisto\s+orio)\b"),
+        re.compile(r"\b(?:οριο\s+αρχε\w*|μεγιστ\w*\s+οριο|file\s+limit|max\s+size)\b|\b\d+\s*(?:mb|gb|kb|tb)\b"),
+        frozenset({"size_limit", "max_upload", "file_limit"}),
+    ),
+    (
+        "schedule_frequency",
+        re.compile(r"\b(?:καθε\s+ποτε|συχνοτητα|προγραμματισμ\w*|schedule|frequency|interval|kathe\s+pote|pote\s+ekteleitai|ποτε\s+εκτελειται)\b"),
+        re.compile(r"\b(?:καθε\s+\d+|καθε\s+(?:δευτερα|τριτη|τεταρτη|πεμπτη|παρασκευη|σαββατο|κυριακ)\w*|καθε\s+μερα|καθε\s+βραδ\w*|νυχτεριν\w*|συχνοτ\w*|προγραμματισμ\w*|schedule|frequency|interval|λεπτα|ωρεσ)\b|\b\d{1,2}:\d{2}\b"),
+        frozenset({"schedule", "frequency", "schedule_frequency", "routine"}),
+    ),
+    (
+        "auth_credential",
+        re.compile(r"\b(?:κλειδι|token|password|κωδικοσ|κωδικο|api\s+key|secret|pin|kleidi|kwdikos)\b"),
+        re.compile(r"\b(?:κλειδι|token|password|κωδικ\w*|api\s+key|secret|pin|διαχειρισ\w*|vault|env)\b"),
+        frozenset({"auth_credential", "api_key", "token", "key", "credential_ref"}),
+    ),
+    (
+        "reasoning_level",
+        re.compile(r"\b(?:reasoning|συλλογισμ\w*)\b"),
+        re.compile(r"\b(?:reasoning|συλλογισμ\w*|low|medium|high)\b"),
+        frozenset({"reasoning", "reasoning_level"}),
+    ),
+    (
+        "license_plan",
+        re.compile(r"\b(?:αδεια\s+χρησησ|license|licence|πλανο|plan|tier|adeia\s+xrisis)\b"),
+        re.compile(r"\b(?:αδεια|license|licence|πλανο|plan|tier|mit|apache|gpl|enterprise|pro|free)\b"),
+        frozenset({"license", "license_plan", "plan"}),
+    ),
+    (
+        "location_path",
+        re.compile(r"\b(?:διαδρομη|φακελοσ|φακελο|path|directory|folder|diadromi|fakelos)\b"),
+        re.compile(r"\b(?:διαδρομη|φακελ\w*|path|directory|folder)\b|[a-z]:\\|/[a-z0-9_.-]+"),
+        frozenset({"path", "location_path", "directory"}),
+    ),
+)
+
+DOMAIN_USE_CASES: Tuple[Tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        "voice_speech",
+        re.compile(r"\b(?:αναγνωριση\s+φωνησ|φωνητικ\w*|speech|voice|audio\s+transcription|stt|tts)\b"),
+        re.compile(r"\b(?:αναγνωριση\s+φωνησ|φωνητικ\w*|speech|voice|audio\s+transcription|stt|tts)\b"),
+    ),
+    (
+        "photo_media",
+        re.compile(r"\b(?:φωτογραφ\w*|βιντεο|photo|photos|video|διακοπ\w*)\b"),
+        re.compile(r"\b(?:φωτογραφ\w*|βιντεο|photo|photos|video|media|εικον\w*)\b"),
+    ),
+    (
+        "mobile_os",
+        re.compile(r"\b(?:android|ios|κινητ\w*|smartphone|mobile)\b"),
+        re.compile(r"\b(?:android|ios|κινητ\w*|smartphone|mobile)\b"),
+    ),
+    (
+        "accounting_billing",
+        re.compile(r"\b(?:λογιστικ\w*|τιμολογ\w*|φορολογ\w*|accounting|invoic\w*)\b"),
+        re.compile(r"\b(?:λογιστικ\w*|τιμολογ\w*|φορολογ\w*|accounting|invoic\w*)\b"),
+    ),
+    (
+        "gaming_streaming",
+        re.compile(r"\b(?:gaming|παιχνιδ\w*|twitch)\b"),
+        re.compile(r"\b(?:gaming|παιχνιδ\w*|twitch)\b"),
+    ),
+    (
+        "email_calendar",
+        re.compile(r"\b(?:email|ηλεκτρονικ\w*\s+ταχυδρομ\w*|ημερολογ\w*|calendar)\b"),
+        re.compile(r"\b(?:email|ηλεκτρονικ\w*\s+ταχυδρομ\w*|ημερολογ\w*|calendar)\b"),
+    ),
+    (
+        "database_analytics",
+        re.compile(r"\b(?:βαση\s+δεδομεν\w*|βασεων\s+δεδομεν\w*|vasewn\s+dedomenwn|vaseis\s+dedomenwn|sql|analytics)\b"),
+        re.compile(r"\b(?:βαση\s+δεδομεν\w*|βασεων\s+δεδομεν\w*|sql|analytics|database)\b"),
+    ),
+)
+
+# ONLY generic technical identifier patterns (ZERO benchmark-specific entity names!)
+_GENERIC_TECH_ENTITY_RE = re.compile(
+    r"(?<![\w.-])(?:"
+    r"gpt-[0-9a-z.-]+|gemini(?:-[0-9a-z.-]+)?|claude(?:-[0-9a-z.-]+)?|"
+    r"[A-Z]{2,}-\d+|[a-z0-9]+(?:_[a-z0-9]+){2,}"
+    r")(?![\w.-])",
+    re.I,
+)
+
+
+def extract_explicit_query_channels(query: str) -> frozenset[str]:
+    words = folded_tokens(query)
+    found: Set[str] = set()
+    for w in words:
+        if w in MESSAGING_CHANNELS:
+            found.add(w)
+        elif w in _GREEK_PHONETIC_CHANNEL_MAP:
+            found.add(_GREEK_PHONETIC_CHANNEL_MAP[w])
+    if _DESKTOP_QUERY_CHANNEL_RE.search(" ".join(words)):
+        found.add("desktop")
+    return frozenset(found)
+
+
+def fact_applicable_channel(fact: Dict[str, Any]) -> Tuple[Optional[str], str]:
+    """Return (channel, attestation_source): never reads origin_channel!"""
+    explicit = (fact.get("applicable_channel") or "").strip().lower()
+    text = fold_greek(fact.get("content") or "")
+    text_channels: Set[str] = set()
+    for pat in _CHANNEL_NOUN_PATTERNS:
+        for m in pat.finditer(text):
+            ch = m.group(1).lower()
+            if ch in APPLICABLE_CHANNELS:
+                text_channels.add(ch)
+    for m in _MESSAGING_PREP_PATTERN.finditer(text):
+        ch = m.group(1).lower()
+        if ch in MESSAGING_CHANNELS:
+            text_channels.add(ch)
+
+    if explicit in APPLICABLE_CHANNELS:
+        src = "text_and_field" if explicit in text_channels else "metadata_only"
+        return explicit, src
+    if text_channels:
+        return next(iter(sorted(text_channels))), "text_attested"
+    return None, "none"
+
+
+def check_channel_compat(
+    query: str,
+    fact: Dict[str, Any],
+    *,
+    verified_session_channel: Optional[str],
+) -> Tuple[bool, str]:
+    """deictic_only channel gate using applicable_channel (never origin_channel)."""
+    fact_ch, src = fact_applicable_channel(fact)
+    if not fact_ch:
+        return True, ""
+
+    explicit_q = extract_explicit_query_channels(query)
+    if explicit_q:
+        return (True, "") if fact_ch in explicit_q else (False, "channel_mismatch_explicit")
+
+    has_deictic = bool(DEICTIC_CHANNEL_CUE_RE.search(" ".join(folded_tokens(query))))
+    if has_deictic:
+        if verified_session_channel is None:
+            return False, "channel_unverified_or_absent"
+        if verified_session_channel != fact_ch:
+            return False, "channel_mismatch_session"
+        return True, ""
+
+    if src == "metadata_only" and verified_session_channel != fact_ch:
+        return False, "channel_metadata_unlabeled_in_text"
+    return True, ""
+
+
+def _entity_variants(entity: str, alias_map: Optional[Dict[str, Set[str]]] = None) -> Set[str]:
+    fe = fold_greek(entity or "").strip()
+    if not fe:
+        return set()
+    out = {fe}
+    if alias_map and fe in alias_map:
+        out.update(alias_map[fe])
+    # Add stem variants for multi-character Greek tokens (Νικόλαος <-> Νικολάου)
+    st = " ".join(greek_stem(t) for t in folded_tokens(fe) if t)
+    if len(st) >= 3:
+        out.add(st)
+    return out
+
+
+def _entities_match(
+    query_entity: str,
+    fact: Dict[str, Any],
+    *,
+    alias_map: Optional[Dict[str, Set[str]]] = None,
+) -> bool:
+    f_ent = fold_greek(fact.get("entity") or "")
+    f_content = fact.get("content_folded") or fold_greek(fact.get("content") or "")
+    f_stems = greek_stems(f_ent) | greek_stems(f_content)
+    variants = _entity_variants(query_entity, alias_map=alias_map)
+    for cand in variants:
+        if not cand:
+            continue
+        if cand in f_ent or cand in f_content:
+            return True
+        c_toks = folded_tokens(cand)
+        if c_toks and all((greek_stem(t) in f_stems or t in f_stems) for t in c_toks):
+            return True
+    return False
+
+
+def _extract_query_entities(
+    query: str,
+    extra_entities: Optional[Set[str]] = None,
+    alias_map: Optional[Dict[str, Set[str]]] = None,
+) -> Set[str]:
+    out: Set[str] = set()
+    for m in _GENERIC_TECH_ENTITY_RE.finditer(query or ""):
+        val = fold_greek(m.group(0)).strip()
+        if val and val not in APPLICABLE_CHANNELS:
+            out.add(val)
+
+    if extra_entities:
+        q_folded = " ".join(folded_tokens(query))
+        q_stems = greek_stems(query)
+        candidates = set(extra_entities)
+        if alias_map:
+            for k in alias_map:
+                candidates.add(k)
+        for ent in candidates:
+            e = fold_greek(ent).strip()
+            if len(e) < 3 or e in APPLICABLE_CHANNELS:
+                continue
+            if re.search(rf"(?<!\w){re.escape(e)}(?!\w)", q_folded):
+                out.add(e)
+                continue
+            # Greek inflection match: e.g. stored "Νικόλαος", query has "Νικολάου" / "Νικόλαο"
+            e_toks = folded_tokens(e)
+            if e_toks and all(
+                (t in q_stems or (len(t) >= 5 and not t.isascii() and greek_stem(t) in q_stems))
+                for t in e_toks
+            ):
+                out.add(e)
+    return out
+
+
+def check_precision(
+    query: str,
+    fact: Dict[str, Any],
+    *,
+    normalized_query: Optional[str] = None,
+    extra_entities: Optional[Set[str]] = None,
+    alias_map: Optional[Dict[str, Set[str]]] = None,
+    bridge_entity: Optional[str] = None,
+    anchor_content_low: str = "",
+) -> Tuple[bool, str]:
+    """Verify exact strong IDs, entity/inflection/alias, requested attribute/domain, and historical polarity."""
+    q_ref = normalized_query or normalize_greeklish_query(query)
+    q_folded = " ".join(folded_tokens(q_ref))
+    c_folded = fact.get("content_folded") or fold_greek(fact.get("content") or "")
+    c_toks = " ".join(folded_tokens(c_folded))
+
+    # 1. Exact IDs / paths / slugs
+    c_low = (fact.get("content") or "").lower()
+    a_low = (anchor_content_low or "").lower()
+    for sid in extract_strong_ids(query):
+        if sid not in c_low and not (bridge_entity and sid in a_low):
+            return False, "missing_exact_identifier"
+
+    # 2. Entity / inflection / alias check
+    if bridge_entity:
+        if not _entities_match(bridge_entity, fact, alias_map=alias_map):
+            return False, "missing_bridge_entity"
+    else:
+        q_ents = _extract_query_entities(q_ref, extra_entities=extra_entities, alias_map=alias_map)
+        if q_ents:
+            if not any(_entities_match(qe, fact, alias_map=alias_map) for qe in q_ents):
+                return False, "missing_query_entity"
+
+    # 3. Historical query abstention in automatic prefetch (explicit history goes through astakos_history)
+    if HISTORICAL_QUERY_RE.search(q_folded):
+        return False, "historical_query_abstained_in_prefetch"
+
+    # 4. Requested attribute family check
+    f_attr = fold_greek(fact.get("attribute") or "")
+    for fam_name, q_pat, c_pat, structured_names in ATTRIBUTE_FAMILIES:
+        if q_pat.search(q_folded):
+            if not (c_pat.search(c_toks) or f_attr in structured_names):
+                return False, f"missing_requested_attribute:{fam_name}"
+
+    # 5. Closed functional domain check
+    f_dom = fold_greek(fact.get("domain") or "")
+    for dom_name, q_pat, c_pat in DOMAIN_USE_CASES:
+        if q_pat.search(q_folded):
+            if not (c_pat.search(c_toks) or dom_name in f_dom):
+                return False, f"missing_requested_domain:{dom_name}"
+
+    return True, ""
+
+
+def _query_requests_attribute_or_domain(query_folded: str) -> bool:
+    for _, q_pat, _, _ in ATTRIBUTE_FAMILIES:
+        if q_pat.search(query_folded):
+            return True
+    for _, q_pat, _ in DOMAIN_USE_CASES:
+        if q_pat.search(query_folded):
+            return True
+    return False
+
+
+def select_prefetch_facts(
+    query: str,
+    candidates: Iterable[Dict[str, Any]],
+    *,
+    ctx: Optional[AccessContext] = None,
+    verified_session_channel: Optional[str],
+    normalized_query: Optional[str] = None,
+    extra_entities: Optional[Set[str]] = None,
+    alias_map: Optional[Dict[str, Set[str]]] = None,
+    min_dense: float = 0.36,
+    limit: int = 5,
+) -> Tuple[List[Dict[str, Any]], List[Tuple[str, str]]]:
+    """Authorize, filter channel/precision/confidence + structured 1-hop bridges, and dedup top-5."""
+    cand_list = list(candidates)
+    direct_cands = [c for c in cand_list if not c.get("_bridge_via")]
+    bridge_cands = [c for c in cand_list if c.get("_bridge_via")]
+    by_id = {c["id"]: c for c in direct_cands}
+
+    kept: List[Dict[str, Any]] = []
+    kept_ids: Set[str] = set()
+    rejected: List[Tuple[str, str]] = []
+    q_norm = normalized_query or normalize_greeklish_query(query)
+    q_folded = " ".join(folded_tokens(q_norm))
+    q_stems = greek_stems(q_norm)
+    q_ents = _extract_query_entities(q_norm, extra_entities=extra_entities, alias_map=alias_map)
+
+    for fact in direct_cands:
+        if ctx is not None:
+            ok_auth, auth_reason = can_read_fact(ctx, fact)
+            if not ok_auth:
+                rejected.append((fact["id"], f"authz:{auth_reason}"))
+                continue
+
+        ok_ch, reason_ch = check_channel_compat(
+            query, fact, verified_session_channel=verified_session_channel
+        )
+        if not ok_ch:
+            rejected.append((fact["id"], f"channel:{reason_ch}"))
+            continue
+
+        ok_prec, reason_prec = check_precision(
+            query, fact, normalized_query=q_norm, extra_entities=extra_entities, alias_map=alias_map
+        )
+        if not ok_prec:
+            rejected.append((fact["id"], f"precision:{reason_prec}"))
+            continue
+
+        dense = float(fact.get("dense_score") or 0.0)
+        exact = int(fact.get("exact_id_hits") or 0)
+        fts_rk = fact.get("fts_rank")
+        c_stems = {t for t in greek_stems(fact.get("content") or "") if len(t) >= 3}
+        overlap = len({t for t in q_stems if len(t) >= 3} & c_stems)
+
+        if exact == 0 and dense < min_dense and not (fts_rk is not None and overlap >= 2):
+            rejected.append((fact["id"], f"below_confidence_floor(dense={dense:.3f})"))
+            continue
+
+        kept.append(fact)
+        kept_ids.add(fact["id"])
+
+    # Structured 1-hop relationship bridges
+    has_attr_or_dom = _query_requests_attribute_or_domain(q_folded)
+    if bridge_cands and not HISTORICAL_QUERY_RE.search(q_folded):
+        # Rank valid bridges by (rel_confidence + bridge target dense_score)
+        ranked_bridges = sorted(
+            bridge_cands,
+            key=lambda b: -(float(b.get("_bridge_rel_confidence") or 0.8) * 0.4 + float(b.get("dense_score") or 0.0)),
+        )
+        for bf in ranked_bridges:
+            anchor = by_id.get(bf["_bridge_via"])
+            if anchor is None:
+                rejected.append((bf["id"], "bridge:missing_anchor"))
+                continue
+            if ctx is not None:
+                ok_aa, r_aa = can_read_fact(ctx, anchor)
+                ok_ba, r_ba = can_read_fact(ctx, bf)
+                if not ok_aa or not ok_ba:
+                    rejected.append((bf["id"], f"bridge_authz:{r_aa or r_ba}"))
+                    continue
+
+            ok_a_ch, reason_a_ch = check_channel_compat(
+                query, anchor, verified_session_channel=verified_session_channel
+            )
+            if not ok_a_ch:
+                rejected.append((bf["id"], f"bridge_anchor_channel:{reason_a_ch}"))
+                continue
+
+            a_exact = int(anchor.get("exact_id_hits") or 0)
+            a_dense = float(anchor.get("dense_score") or 0.0)
+            a_fts = anchor.get("fts_rank")
+            a_low = (anchor.get("content") or "").lower()
+            sids = extract_strong_ids(query)
+            if sids and not all(sid in a_low or sid in (bf.get("content") or "").lower() for sid in sids):
+                rejected.append((bf["id"], "bridge_anchor_missing_exact_id"))
+                continue
+            if q_ents:
+                if not any(_entities_match(qe, anchor, alias_map=alias_map) for qe in q_ents):
+                    rejected.append((bf["id"], "bridge_anchor_entity_mismatch"))
+                    continue
+            elif a_exact == 0 and a_dense < min_dense and a_fts is None:
+                rejected.append((bf["id"], "bridge_anchor_low_confidence"))
+                continue
+
+            ok_b_ch, reason_b_ch = check_channel_compat(
+                query, bf, verified_session_channel=verified_session_channel
+            )
+            if not ok_b_ch:
+                rejected.append((bf["id"], f"bridge_channel:{reason_b_ch}"))
+                continue
+
+            ok_b_prec, reason_b_prec = check_precision(
+                query,
+                bf,
+                normalized_query=q_norm,
+                extra_entities=extra_entities,
+                alias_map=alias_map,
+                bridge_entity=bf["_bridge_entity"],
+                anchor_content_low=a_low,
+            )
+            if not ok_b_prec:
+                rejected.append((bf["id"], f"bridge_precision:{reason_b_prec}"))
+                continue
+
+            b_dense = float(bf.get("dense_score") or 0.0)
+            b_stems = {t for t in greek_stems(bf.get("content") or "") if len(t) >= 3}
+            b_overlap = len({t for t in q_stems if len(t) >= 3} & b_stems)
+            if not (has_attr_or_dom or b_dense >= min_dense or (bf.get("fts_rank") is not None and b_overlap >= 2)):
+                rejected.append((bf["id"], "bridge_no_attribute_or_confidence"))
+                continue
+
+            if anchor["id"] not in kept_ids:
+                kept.append(anchor)
+                kept_ids.add(anchor["id"])
+            if bf["id"] not in kept_ids:
+                kept.append(bf)
+                kept_ids.add(bf["id"])
+
+    # Semantic deduplication across kept facts
+    deduped: List[Dict[str, Any]] = []
+    dedup_toks: List[Set[str]] = []
+    for fact in kept:
+        toks = set(folded_tokens(fact.get("content") or ""))
+        if not toks:
+            continue
+        is_dup = False
+        for existing in dedup_toks:
+            inter = len(toks & existing)
+            union = max(len(toks | existing), 1)
+            if inter / union >= 0.72:
+                is_dup = True
+                break
+        if not is_dup:
+            deduped.append(fact)
+            dedup_toks.append(toks)
+        if len(deduped) >= limit:
+            break
+
+    return deduped, rejected

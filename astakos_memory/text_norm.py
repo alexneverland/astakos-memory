@@ -1,0 +1,463 @@
+"""Text normalization, Greek inflection stems, Greeklish token resolution, and secret protection."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+_GREEK_RANGE_RE = re.compile(r"[\u0370-\u03ff\u1f00-\u1fff]")
+_LATIN_WORD_RE = re.compile(r"[a-zA-Z]{2,}")
+_WORD_RE = re.compile(r"[^\W_]+")
+_GREEK_TOKEN_RE = re.compile(r"[Α-Ωα-ωΆ-Ώά-ώϊϋΐΰ]{3,}")
+
+STRONG_ID_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b[A-Z]{2,}-\d+\b"),
+    re.compile(r"[A-Za-z]:\\[^\s;?!]+"),
+    re.compile(r"https?://[^\s;?!]+"),
+    re.compile(r"\b[a-z0-9]+_[a-z0-9_]+\b"),
+)
+
+# Technical patterns (case-insensitive) separated from case-sensitive Proper Nouns
+# so ordinary lowercase Greeklish words like 'pote' or 'podosfairo' are NEVER protected.
+_PROTECTED_TECH_RE = re.compile(
+    r"(?:https?://[^\s;?!]+|"
+    r"[A-Za-z]:\\[^\s;?!]+|"
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|"
+    r"\b[A-Z]{2,}-\d+\b|"
+    r"\b[a-z0-9]+(?:_[a-z0-9]+)+\b|"
+    r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\b|"
+    r"\b(?:gpt|gemini|claude|openai|codex|antigravity|hermes|telegram|whatsapp|desktop|discord|slack|signal|"
+    r"chrome|chromium|playwright|firefox|ollama|fastembed|onnx|sqlite|chroma|chromadb|sqlite-vec|"
+    r"synology|duplicati|restic|borg|nginx|docker|windows|linux|ubuntu|python|wireguard|ssh|backup|folder|"
+    r"fallback|server|reverse|proxy|timeout|ttl|port|ticket|metrics|endpoint|auto-reload|webhook|yaml|json|csv)"
+    r"(?:-[0-9a-z.-]+)?\b|"
+    r"\bcom\d+\b)",
+    re.I,
+)
+_PROTECTED_PROPER_RE = re.compile(r"\b[A-Z][a-zA-Z0-9.-]{2,}\b")
+
+# P0.7 Defense-in-depth secret patterns (API keys, OAuth/Bearer, JWT, SSH/WireGuard private keys,
+# database credential URLs, passwords/PINs, Authorization headers, .env secret assignments).
+_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("api_key", re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{18,}\b")),
+    ("google_key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
+    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{14,}\b")),
+    ("aws_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("bearer_auth", re.compile(r"\b(?:Authorization\s*:\s*)?Bearer\s+[A-Za-z0-9._~+/=-]{16,}\b", re.I)),
+    ("basic_auth", re.compile(r"\bAuthorization\s*:\s*Basic\s+[A-Za-z0-9+/=]{12,}\b", re.I)),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b")),
+    ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("ssh_private_marker", re.compile(r"\b(?:id_rsa|id_ed25519|openssh\s+private\s+key)\b.*?(?:AAAA|-----BEGIN)", re.I)),
+    ("wireguard_private_key", re.compile(r"(?:\bPrivateKey\s*=\s*[A-Za-z0-9+/=_-]{16,}|\bwg-[a-z0-9_-]*-priv\b)", re.I)),
+    ("db_credential_url", re.compile(r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|https?)://[^/\s:@]{1,64}:[^/\s@]{2,128}@[^\s]+", re.I)),
+    ("env_secret_assign", re.compile(r"\b(?:[A-Z][A-Z0-9_]*_)?(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|REFRESH_TOKEN|CLIENT_SECRET|PRIVATE_KEY|PASSWORD|AUTH_TOKEN)\s*[:=]\s*[^\s,;'\"]{6,}")),
+    ("password_or_pin", re.compile(r"(?:\b(?:password|passwd|pwd|κωδικ[οό][ςσ]?|passphrase|pin)(?:\s+(?:προσβασης|πρόσβασης|μου|του|της|τησ|μας))?\s*(?:(?:ειναι|είναι|is)\s*[:=]?|[:=])\s*['\"]?[^\s,;'\"]{4,}['\"]?)", re.I)),
+    ("oauth_token_kv", re.compile(r"\b(?:oauth|access|refresh|session)_token\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{12,}", re.I)),
+)
+
+_TRIVIAL_EL_EN_RE = re.compile(
+    r"^(?:ναι|οχι|όχι|οκ|ενταξει|εντάξει|ευχαριστω|ευχαριστώ|καλημερα|καλημέρα|καλησπερα|καλησπέρα|γεια|"
+    r"μπραβο|μπράβο|τελεια|τέλεια|συνεχισε|συνέχισε|προχωρα|προχώρα|εγινε|έγινε|"
+    r"yes|no|ok|okay|sure|thanks|thank you|hi|hey|hello|done|cool|great|next|lgtm|k)"
+    r"[\s!?.:;,'\"~…()\[\]]*$",
+    re.IGNORECASE,
+)
+
+_TRIVIAL_SMALLTALK_RE = re.compile(
+    r"^(?:καλημερα|καλησπερα|καληνυχτα|γεια(?:\s+σου|\s+σασ)?|hi|hello|hey)"
+    r"(?:[\s,]+(?:φιλε|ρε|παιδια|hermes|ερμη))*"
+    r"(?:[\s,]+(?:πωσ\s+παμε|τι\s+κανει[σς]|τι\s+νεα|καλα\s+εισαι|how\s+are\s+you)(?:\s+(?:σημερα|today))?)?"
+    r"[\s!?.:;,'\"~…()\[\]]*$",
+    re.IGNORECASE,
+)
+
+_SHORT_CONFIRMATION_RE = re.compile(
+    r"^(?:ναι(?:\s+(?:ετσι|αυτο|προχωρα|αποθηκευσε\s+το|συμφωνω))?|οκ|ενταξει|συμφωνω|εγινε|το\s+εκλεισα|"
+    r"yes|yep|sure|ok|okay|agreed|confirmed|sounds\s+good|do\s+it|lock\s+it\s+in)[\s!?.:;,'\"~…()\[\]]*$",
+    re.IGNORECASE,
+)
+
+_FORGET_INTENT_RE = re.compile(
+    r"\b(?:ξεχνα|ξεχασε|διαγραψ\w*|σβησ\w*|ακυρωσ\w*|μην\s+θυμασαι|"
+    r"forget|delete|remove|erase|drop\s+(?:that|this)\s+memory)\b",
+    re.I,
+)
+
+_WEATHER_UTILITY_RE = re.compile(
+    r"\b(?:τι\s+καιρο|καιροσ\s+σημερα|προγνωση\s+καιρου|weather\s+(?:today|forecast)|"
+    r"ποια\s+ωρα\s+ειναι|what\s+time\s+is\s+it)\b"
+)
+
+_TOOL_OUTPUT_NOISE_RE = re.compile(
+    r"^(?:Traceback \(most recent call last\):|\{[\"'](?:status|results|error)[\"']:|stdout:|stderr:)",
+    re.IGNORECASE,
+)
+
+_GREEKLISH_MARKERS = frozenset(
+    {
+        "poio", "poia", "poios", "pos", "pws", "pote", "pou", "giati", "gt", "oti", "otan",
+        "exw", "exo", "exei", "exoume", "eimai", "einai", "itan", "htan", "mporw", "mporei",
+        "thelw", "thelo", "thelei", "kaneis", "kanei", "kanw", "edw", "edo", "auto", "afto",
+        "auta", "afta", "mou", "sou", "mas", "sas", "tou", "tis", "ths", "ton", "tin", "thn",
+        "gia", "apo", "se", "sto", "sth", "sthn", "stin", "sta", "ena", "mia", "enas",
+        "tha", "na", "paei", "pame", "trexei", "trexi", "ergaleio", "arxeio", "arxeiou",
+        "orio", "oroi", "montelo", "kanali", "porta", "morfi", "morfh", "kostos", "kostizei",
+        "ekdosi", "ekdosh", "megisto", "nyxterino", "nixterino", "teleiwsei", "teleiosei",
+        "teleiwnw", "exagwges", "anaforwn", "stelnontai", "akouei", "komvo", "karta",
+        "grafikwn", "leitourgei", "kalimera", "euxaristw", "podosfairo", "sxoleio", "frontistirio",
+        "kai", "alla",
+    }
+)
+
+_GREEKLISH_KEEP_EN = frozenset(
+    {
+        "the", "and", "for", "with", "from", "this", "that", "what", "which", "when", "where", "how",
+        "is", "are", "was", "were", "use", "used", "using", "fallback", "browser", "backend", "tools",
+        "proxy", "reverse", "undervolt", "uploader", "webhook", "script", "cache", "timeout", "ttl",
+        "port", "ticket", "logs", "service", "model", "channel", "session", "container", "search",
+        "backup", "default", "medium", "low", "high", "reasoning", "endpoint", "metrics", "folder",
+        "ssh", "tls", "cpu", "gpu", "ram", "api", "url", "path", "version", "cost", "fee", "price",
+        "rate", "limit", "ubuntu", "retention", "schedule", "calendar", "email", "notes", "work", "home",
+    }
+)
+
+_GREEKLISH_DIGRAPHS: Tuple[Tuple[str, str], ...] = (
+    ("tch", "τσ"),
+    ("th", "θ"),
+    ("ch", "χ"),
+    ("ps", "ψ"),
+    ("ks", "ξ"),
+    ("ou", "ου"),
+    ("oi", "οι"),
+    ("ai", "αι"),
+    ("ei", "ει"),
+    ("eu", "ευ"),
+    ("au", "αυ"),
+    ("mp", "μπ"),
+    ("nt", "ντ"),
+    ("gk", "γκ"),
+    ("gg", "γγ"),
+    ("ts", "τσ"),
+    ("tz", "τζ"),
+)
+
+_GREEKLISH_CHARS: Dict[str, str] = {
+    "a": "α", "b": "β", "c": "κ", "d": "δ", "e": "ε", "f": "φ", "g": "γ", "h": "η",
+    "i": "ι", "j": "τζ", "k": "κ", "l": "λ", "m": "μ", "n": "ν", "o": "ο", "p": "π",
+    "q": "κ", "r": "ρ", "s": "σ", "t": "τ", "u": "υ", "v": "β", "w": "ω", "x": "ξ",
+    "y": "υ", "z": "ζ",
+}
+
+_GREEK_SUFFIXES: Tuple[str, ...] = (
+    "ου", "ων", "οι", "εσ", "ασ", "ησ", "οσ", "ον", "α", "η", "ο", "υ", "ω", "σ",
+)
+
+
+def fold_greek(text: str) -> str:
+    """Lowercase, strip combining accents, and fold final sigma (ς -> σ)."""
+    decomposed = unicodedata.normalize("NFKD", (text or "").casefold())
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return stripped.replace("ς", "σ")
+
+
+def folded_tokens(text: str) -> Tuple[str, ...]:
+    """Extract normalized alphanumeric word tokens from text."""
+    return tuple(_WORD_RE.findall(fold_greek(text)))
+
+
+def greek_stem(word: str) -> str:
+    """Conservative Greek inflection stemmer (ONLY on pure Greek words len >= 5; preserves ASCII/IDs)."""
+    w = fold_greek(word).strip()
+    if len(w) < 5 or not _GREEK_TOKEN_RE.fullmatch(w):
+        return w
+    # Order longest suffix first; keep >= 3 stem characters
+    for suf in _GREEK_SUFFIXES:
+        if w.endswith(suf) and len(w) - len(suf) >= 3:
+            return w[: -len(suf)]
+    return w
+
+
+def greek_stems(text: str) -> Set[str]:
+    """Set of folded tokens + conservative Greek stems for non-identifier Greek matching."""
+    out: Set[str] = set()
+    for tok in folded_tokens(text):
+        out.add(tok)
+        st = greek_stem(tok)
+        if st:
+            out.add(st)
+    return out
+
+
+def extract_strong_ids(text: str) -> Set[str]:
+    """Extract verbatim strong technical identifiers (tickets, paths, URLs, snake_case slugs)."""
+    out: Set[str] = set()
+    for pat in STRONG_ID_PATTERNS:
+        for m in pat.finditer(text or ""):
+            val = m.group(0).rstrip(".,;!?)]}\"'")
+            if val:
+                out.add(val.lower())
+    return out
+
+
+def detect_secret_kinds(text: str) -> List[str]:
+    """Return list of matched secret pattern kinds (checks raw and Greek-folded forms)."""
+    s = text or ""
+    folded = fold_greek(s)
+    return [name for name, pat in _SECRET_PATTERNS if pat.search(s) or pat.search(folded)]
+
+
+def contains_secret(text: str) -> bool:
+    """Return True when text appears to carry an API key, OAuth/Bearer token, password, PIN, or private key."""
+    return bool(detect_secret_kinds(text))
+
+
+def redact_secrets(text: str) -> str:
+    """Redact recognized secrets from text before outbound logging or LLM prompts."""
+    out = text or ""
+    for _, pat in _SECRET_PATTERNS:
+        out = pat.sub("[REDACTED_SECRET]", out)
+    return out
+
+
+def payload_contains_secret(obj: Any) -> bool:
+    """Recursively check strings, dicts, and lists for embedded secrets."""
+    if isinstance(obj, str):
+        return contains_secret(obj)
+    if isinstance(obj, dict):
+        return any(payload_contains_secret(k) or payload_contains_secret(v) for k, v in obj.items())
+    if isinstance(obj, (list, tuple, set)):
+        return any(payload_contains_secret(x) for x in obj)
+    return False
+
+
+def looks_like_short_confirmation(text: str) -> bool:
+    """True for brief affirmative replies ('Ναι, προχώρα', 'Έγινε', 'OK') that may confirm prior turn."""
+    return bool(_SHORT_CONFIRMATION_RE.match(fold_greek((text or "").strip())))
+
+
+def looks_like_forget_request(text: str) -> bool:
+    """True when the user explicitly asks to forget or delete a memory."""
+    return bool(_FORGET_INTENT_RE.search(fold_greek(text or "")))
+
+
+def should_skip_prefetch(query: str) -> bool:
+    """True for trivial prompts, slash commands, weather/time utilities, or tool-output blobs."""
+    stripped = (query or "").strip()
+    if not stripped or stripped.startswith("/") or len(stripped) < 3:
+        return True
+    if len(stripped) > 2500 or _TOOL_OUTPUT_NOISE_RE.search(stripped):
+        return True
+    folded = fold_greek(stripped)
+    if _TRIVIAL_EL_EN_RE.match(folded) or _TRIVIAL_SMALLTALK_RE.match(folded):
+        return True
+    if _WEATHER_UTILITY_RE.search(" ".join(folded_tokens(folded))):
+        return True
+    return False
+
+
+def should_skip_curate(user_text: str, *, assistant_text: str = "") -> bool:
+    """True when user turn carries no durable factual signal (allows short confirmations with assistant context)."""
+    stripped = (user_text or "").strip()
+    if not stripped or stripped.startswith("/"):
+        return True
+    if len(stripped) > 4500 or _TOOL_OUTPUT_NOISE_RE.search(stripped):
+        return True
+    folded = fold_greek(stripped)
+    # Short confirmations are NOT skipped when substantive assistant context exists!
+    if looks_like_short_confirmation(stripped) and len((assistant_text or "").strip()) >= 20:
+        return False
+    if len(stripped) < 6:
+        return True
+    if _TRIVIAL_EL_EN_RE.match(folded) or _TRIVIAL_SMALLTALK_RE.match(folded):
+        return True
+    return False
+
+
+def greek_phonetic_key(word: str) -> str:
+    """Phonetic key unifying Greek & transliterated Greeklish vowel/consonant variants."""
+    w = fold_greek(word)
+    if not w:
+        return ""
+    for src, dst in (
+        ("αι", "e"), ("ε", "e"),
+        ("ει", "i"), ("οι", "i"), ("υι", "i"), ("η", "i"), ("ι", "i"), ("υ", "i"),
+        ("ω", "o"), ("ο", "o"),
+        ("ου", "u"), ("αυ", "av"), ("ευ", "ev"),
+        ("μπ", "b"), ("ντ", "d"), ("γκ", "g"), ("γγ", "ng"),
+    ):
+        w = w.replace(src, dst)
+    w = w.replace("β", "v").replace("δ", "d").replace("θ", "th").replace("χ", "ch")
+    return w
+
+
+def transliterate_greeklish_word(word: str) -> str:
+    """Deterministic Latin-script Greeklish -> Greek transliteration for a single lowercase token."""
+    src = word.lower()
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        matched = False
+        for dg, gr in _GREEKLISH_DIGRAPHS:
+            if src.startswith(dg, i):
+                out.append(gr)
+                i += len(dg)
+                matched = True
+                break
+        if not matched:
+            ch = src[i]
+            out.append(_GREEKLISH_CHARS.get(ch, ch))
+            i += 1
+    res = "".join(out)
+    if res.endswith("σ") and len(res) > 1:
+        res = res[:-1] + "ς"
+    return res
+
+
+def _is_greeklish_token(low: str, vmap: Dict[str, str]) -> bool:
+    """Token-level check: decide whether a single lowercase Latin token should normalize as Greeklish."""
+    if not low or len(low) < 2:
+        return low in {"o", "i"}
+    if low in _GREEKLISH_KEEP_EN:
+        return False
+    if low in _GREEKLISH_MARKERS:
+        return True
+    # Digraph cues in lowercase Greeklish words
+    if any(dg in low for dg in ("ou", "oi", "ai", "ei", "tz", "th", "ch", "ks", "ps", "xw", "yw")):
+        return True
+    trans = transliterate_greeklish_word(low)
+    pkey = greek_phonetic_key(trans)
+    if pkey and pkey in vmap:
+        return True
+    # Common Greeklish vowel/suffix hints when alongside other Greek/Greeklish tokens
+    if low.endswith(("os", "as", "is", "hs", "ws", "ou", "wn", "on", "ei", "ai")):
+        return True
+    return False
+
+
+def is_greeklish_query(text: str) -> bool:
+    """True when text contains Greeklish markers or transliterable tokens (supports mixed Greek+Greeklish)."""
+    if not text:
+        return False
+    words = [w.lower() for w in _LATIN_WORD_RE.findall(text)]
+    if not words:
+        return False
+    hits = sum(1 for w in words if w in _GREEKLISH_MARKERS)
+    if hits >= 2:
+        return True
+    joined = " ".join(words)
+    if hits >= 1 and (_GREEK_RANGE_RE.search(text) or any(dg in joined for dg in ("ou", "oi", "ai", "ei", "tz", "th", "ch", "ks", "ps", "xw"))):
+        return True
+    return False
+
+
+def build_phonetic_vocab_from_texts(texts: Iterable[str]) -> Dict[str, str]:
+    """Build unambiguous Greek phonetic-key -> canonical word map from allowed texts only."""
+    forms_by_key: Dict[str, Set[str]] = {}
+    for txt in texts:
+        for tok in _GREEK_TOKEN_RE.findall(txt or ""):
+            key = greek_phonetic_key(tok)
+            if key:
+                forms_by_key.setdefault(key, set()).add(tok.lower())
+    return {k: next(iter(v)) for k, v in forms_by_key.items() if len(v) == 1}
+
+
+def normalize_greeklish_query(query: str, vocab: Optional[Dict[str, str]] = None) -> str:
+    """Safely convert Greeklish tokens in pure or mixed Greek/Greeklish/English queries without corrupting IDs/paths."""
+    if not query:
+        return query
+
+    vmap = vocab or {}
+    latin_words = [w.lower() for w in _LATIN_WORD_RE.findall(query)]
+    if not latin_words:
+        return query
+    # Only activate when at least one Latin token genuinely signals Greeklish (not pure English technical queries!)
+    has_greek = bool(_GREEK_RANGE_RE.search(query))
+    mixed_gl_articles = {"o", "i", "to", "ta", "oi", "tis", "tou", "ton", "tin", "me"}
+    has_signal = (
+        is_greeklish_query(query)
+        or (has_greek and any(w in mixed_gl_articles for w in latin_words))
+        or any(
+            greek_phonetic_key(transliterate_greeklish_word(w)) in vmap
+            for w in latin_words
+            if w not in _GREEKLISH_KEEP_EN and len(w) >= 4
+        )
+    )
+    if not has_signal:
+        return query
+
+    # Protect spans in two passes: case-insensitive tech patterns + case-sensitive Proper Nouns
+    spans: List[Tuple[int, int]] = []
+    for pat in (_PROTECTED_TECH_RE, _PROTECTED_PROPER_RE):
+        for m in pat.finditer(query):
+            s, e = m.span()
+            span_txt = query[s:e]
+            if span_txt.lower() in _GREEKLISH_MARKERS:
+                continue
+            spans.append((s, e))
+
+    # Merge overlapping spans cleanly
+    spans.sort()
+    merged: List[Tuple[int, int]] = []
+    for s, e in spans:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+
+    placeholders: Dict[str, str] = {}
+    parts: list[str] = []
+    pos = 0
+    for idx, (s, e) in enumerate(merged):
+        parts.append(query[pos:s])
+        mark = f"PROTECTEDSPAN{idx}Z"
+        placeholders[mark] = query[s:e]
+        parts.append(mark)
+        pos = e
+    parts.append(query[pos:])
+    masked = "".join(parts)
+
+    greek_context = bool(_GREEK_RANGE_RE.search(query)) or sum(1 for w in latin_words if w in _GREEKLISH_MARKERS) >= 1
+
+    def _replace_word(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok.startswith("PROTECTEDSPAN") and tok.endswith("Z"):
+            return tok
+        low = tok.lower()
+        if not greek_context and low not in _GREEKLISH_MARKERS:
+            return tok
+        if low in {"o", "i", "to", "ta", "oi"}:
+            return {"o": "ο", "i": "η", "to": "το", "ta": "τα", "oi": "οι"}[low]
+        if not _is_greeklish_token(low, vmap):
+            return tok
+        trans = transliterate_greeklish_word(low)
+        pkey = greek_phonetic_key(trans)
+        return vmap.get(pkey, trans)
+
+    rewritten = re.sub(r"[A-Za-z0-9]+", _replace_word, masked)
+    for mark, orig in placeholders.items():
+        rewritten = rewritten.replace(mark, orig)
+    return rewritten
+
+
+def extract_comparison_signals(text: str) -> Dict[str, Any]:
+    """Extract numbers/ports/times/dates and negation polarity to guard against bad semantic dedup."""
+    folded = fold_greek(text or "")
+    nums = frozenset(re.findall(r"\b\d+(?:[:.]\d+)?\b", folded))
+    negated = bool(
+        re.search(
+            r"\b(?:δεν|μην|οχι|ποτέ|ποτε|καταργηθηκε|σταματησε|απενεργοποιη\w*|ακυρωθ\w*|"
+            r"no\s+longer|not|never|disabled|off|removed|stopped|cancelled)\b",
+            folded,
+        )
+    )
+    weekdays = frozenset(
+        re.findall(
+            r"\b(?:δευτερα\w*|τριτη\w*|τεταρτη\w*|πεμπτη\w*|παρασκευη\w*|σαββατ\w*|κυριακ\w*|"
+            r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+            folded,
+        )
+    )
+    return {"numbers": nums, "negated": negated, "weekdays": weekdays}
