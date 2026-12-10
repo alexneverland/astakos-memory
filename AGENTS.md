@@ -9,7 +9,7 @@ astakos-memory/
 ├── astakos_memory/
 │   ├── __init__.py        # AstakosMemoryProvider, Hermes register(ctx), sync queue, 7 tools
 │   ├── authz.py           # AccessContext, sql_read_filter, read/write/mutate/rel checks
-│   ├── store.py           # SQLite WAL v2 store, FTS5, relationships, maintenance, cache keys
+│   ├── store.py           # SQLite WAL v3 store, FTS5, fact-scoped aliases, rels, maintenance, cache keys
 │   ├── curator.py         # Write-side LLM curator, prompt fencing, strict JSON validation
 │   ├── gates.py           # Channel compatibility (deictic_only), precision, 1-hop bridge gates
 │   ├── text_norm.py       # Greek folding/stemming, Greeklish normalization, secret scrubbing
@@ -44,12 +44,13 @@ Every read, prefetch, history lookup, curator candidate query, relationship expa
 - **Verified Fail-Closed Curator Routing**: When `allow_fallback=False`, resolve and verify the pinned provider client BEFORE transmitting personal text (`invoke_hermes_aux_llm`), and reject mismatches or provider errors before calling `chat.completions.create()`.
 - **Untrusted Data Fencing & Schema Validation**: Treat user messages, assistant replies, and retrieved facts strictly as untrusted data. Enforce `_ALLOWED_OP_KEYS` on top-level ops and `SPLIT_UPDATE` `replacement_facts`.
 - **Zero Persisted Secrets**: `contains_secret` / `payload_contains_secret` must block credentials before outbound curator prompts, embeddings, audit logs, and database writes — even under `visibility="session"` or `"user_private"`.
-- **Identity-Aware Caches**: Include `(mutation_seq, durable_version, profile_id, session_id, user_id)` in cache keys so private vocabulary/aliases never cross boundary contexts.
+- **Identity-Aware Caches & Fact-Scoped Aliases**: Include `(mutation_seq, data_version, profile_id, session_id, user_id, active_sig)` in cache keys, and build recall aliases solely from `fact_entity_aliases` rows belonging to active facts authorized in the caller's scope (ignoring unattributed legacy `entities.aliases_json`).
 
 ## 4. Database Schema & Migration Conventions
 
-- Current schema version is `2` (`meta.schema_version = '2'`).
+- Current schema version is `3` (`schema_meta.schema_version = '3'`).
 - Any schema upgrade must run inside an atomic transaction (`BEGIN IMMEDIATE`), preserve legacy `scope='session'` records conservatively (`visibility='session'`), keep original `observed_at` and provenance, and resolve conflicting active `canonical_single_slot` duplicates before creating `idx_facts_canonical_single_slot`.
+- Schema v3 includes `owner_user_id` directly in `idx_facts_canonical_single_slot` across all visibilities so different owners hold independent canonical slots while profile-shared records (`owner_user_id=''`) stay distinct. Records already collapsed during an earlier Schema v2 startup are preserved in history and are never ownership-guessed or auto-revived.
 - Maintenance (`archive_stale_facts`, `purge_forgotten_facts`, `get_diagnostics`) must apply caller authorization filters unless explicitly called with `allow_profile_wide=True` and `ctx.is_profile_admin=True`.
 
 ## 5. Atomic Memory Semantics

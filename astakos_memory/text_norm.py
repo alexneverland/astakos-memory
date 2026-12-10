@@ -30,7 +30,8 @@ _PROTECTED_TECH_RE = re.compile(
     r"\b(?:gpt|gemini|claude|openai|codex|antigravity|hermes|telegram|whatsapp|desktop|discord|slack|signal|"
     r"chrome|chromium|playwright|firefox|ollama|fastembed|onnx|sqlite|chroma|chromadb|sqlite-vec|"
     r"synology|duplicati|restic|borg|nginx|docker|windows|linux|ubuntu|python|wireguard|ssh|backup|folder|"
-    r"fallback|server|reverse|proxy|timeout|ttl|port|ticket|metrics|endpoint|auto-reload|webhook|yaml|json|csv)"
+    r"fallback|server|reverse|proxy|timeout|ttl|port|ticket|logs|service|model|channel|session|container|search|"
+    r"backup|default|medium|low|high|reasoning|endpoint|metrics|folder|auto-reload|webhook|yaml|json|csv)"
     r"(?:-[0-9a-z.-]+)?\b|"
     r"\bcom\d+\b)",
     re.I,
@@ -48,7 +49,7 @@ _SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("bearer_auth", re.compile(r"\b(?:Authorization\s*:\s*)?Bearer\s+[A-Za-z0-9._~+/=-]{16,}\b", re.I)),
     ("basic_auth", re.compile(r"\bAuthorization\s*:\s*Basic\s+[A-Za-z0-9+/=]{12,}\b", re.I)),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b")),
-    ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)")),
     ("ssh_private_marker", re.compile(r"\b(?:id_rsa|id_ed25519|openssh\s+private\s+key)\b.*?(?:AAAA|-----BEGIN)", re.I)),
     ("wireguard_private_key", re.compile(r"(?:\bPrivateKey\s*=\s*[A-Za-z0-9+/=_-]{16,}|\bwg-[a-z0-9_-]*-priv\b)", re.I)),
     ("db_credential_url", re.compile(r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|https?)://[^/\s:@]{1,64}:[^/\s@]{2,128}@[^\s]+", re.I)),
