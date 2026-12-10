@@ -31,7 +31,7 @@ python scripts/install_plugin.py --dry-run --hermes-home <isolated-empty-directo
 | Phase 1 pre-alignment (`29a7ce2`) | 29 | 13/17 | 0 | 0 | 34.38 / 72.17 ms |
 | **`0.2.0-beta.3` policy-aligned** | **34** | **16/16** | **0** | **0** | **31.46 / 61.67 ms** |
 
-The isolated Hermes-host suite (`HERMES_WORKSPACE`) runs all **106 tests** (including curator channel-provenance hardening, full cross-channel Desktop ↔ Telegram lifecycle coverage, and real `MemoryManager.sync_all` / `prefetch_all` E2E tests) with 0 failures and 0 errors. Isolated installer checks preserve synthetic pre-existing `config.json`, `owner-links.json`, and SQLite schema v3 databases (`PRAGMA quick_check = ok`).
+The isolated Hermes-host suite (`HERMES_WORKSPACE`) runs all **108 tests** (including curator channel-provenance hardening, Greek/unaccented/Greeklish channel restrictions, `photo_media` domain specificity on `διακοπ*` roots, full cross-channel Desktop ↔ Telegram lifecycle coverage, and real `MemoryManager.sync_all` / `prefetch_all` E2E tests) with 0 failures and 0 errors. Isolated installer checks preserve synthetic pre-existing `config.json`, `owner-links.json`, and SQLite schema v3 databases (`PRAGMA quick_check = ok`).
 
 ## Schema, deployment and rollback
 

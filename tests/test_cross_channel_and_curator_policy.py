@@ -28,7 +28,7 @@ else:
     HAS_HERMES_HOST = False
 
 from astakos_memory import AstakosMemoryProvider  # noqa: E402
-from astakos_memory.curator import AstakosCurator  # noqa: E402
+from astakos_memory.curator import AstakosCurator, _resolve_curated_add_channel  # noqa: E402
 from astakos_memory.embedder import HashEmbedder  # noqa: E402
 
 
@@ -233,6 +233,131 @@ class CuratorChannelPolicyTests(unittest.TestCase):
         # Still strictly bound to desktop after failed mutations
         self.assertNotIn("9441", telegram.prefetch("Orion-Desk 9441"))
 
+    def test_curator_preserves_greek_unaccented_and_greeklish_channel_restrictions(self) -> None:
+        unit_cases = [
+            ("μόνο εδώ κράτα τη θύρα 9111", "Η θύρα είναι 9111.", "desktop", "desktop", "desktop"),
+            ("μονο εδω κρατα τη θύρα 9111", "Η θύρα είναι 9111.", "desktop", "desktop", "desktop"),
+            ("mono edo krata ti thyra 9111", "Η θύρα είναι 9111.", "desktop", "desktop", "desktop"),
+            ("mono edw krata ti thyra 9111", "Η θύρα είναι 9111.", "telegram", "telegram", "telegram"),
+            ("σε αυτο το καναλι μονο", "Ρύθμιση X.", "telegram", "telegram", "telegram"),
+            ("se ayto to kanali mono", "Ρύθμιση X.", "telegram", "telegram", "telegram"),
+            ("μόνο στο Telegram στέλνουμε alerts", "Τα alerts πάνε Telegram.", "telegram", "desktop", "telegram"),
+            ("μονο στο τελεγκραμ στελνουμε alerts", "Τα alerts πάνε στο κανάλι.", "telegram", "desktop", "telegram"),
+            ("mono sto telegram stelnoume alerts", "Τα alerts πάνε στο κανάλι.", "telegram", "desktop", "telegram"),
+            ("μόνο στο WhatsApp", "Όριο 5MB.", "whatsapp", "desktop", "whatsapp"),
+            ("μονο στο γουατσαπ", "Όριο 5MB.", "whatsapp", "desktop", "whatsapp"),
+            ("μόνο στο Desktop τρέχει το εργαλείο", "Το εργαλείο τρέχει στην 9610.", "desktop", "desktop", "desktop"),
+            ("mono sto desktop trexei to ergaleio", "Το εργαλείο τρέχει στην 9610.", "desktop", "desktop", "desktop"),
+            ("desktop only tool port 9610", "Port 9610.", "desktop", "desktop", "desktop"),
+            # Deictic phrase referencing another channel than the LLM's app_ch must NOT bind to mismatched app_ch
+            ("mono edo krata ti thyra 9111", "Η θύρα είναι 9111.", "desktop", "telegram", None),
+            # Ordinary personal memories must remain shared (None) even if LLM echoes origin_channel
+            ("Αύριο έχω ραντεβού στις 10:00", "Αύριο στις 10:00 ραντεβού.", "desktop", "desktop", None),
+            ("thelω na thymase oti avrio exw rantevou", "Αύριο ραντεβού.", "desktop", "desktop", None),
+        ]
+        for user_text, content, app_ch, vch, expected in unit_cases:
+            with self.subTest(user_text=user_text, app_ch=app_ch, vch=vch):
+                self.assertEqual(
+                    _resolve_curated_add_channel(app_ch, user_text=user_text, content=content, verified_channel=vch),
+                    expected,
+                )
+
+        # End-to-end sync_turn + cross-channel retrieval enforcement
+        def scripted_llm(_sys: str, user_prompt: str) -> str:
+            import re as _re
+            m = _re.search(r"<untrusted_user_message>\s*(.*?)\s*</untrusted_user_message>", user_prompt, _re.DOTALL)
+            u = m.group(1) if m else user_prompt
+            if "mono edo" in u:
+                return json.dumps({
+                    "ops": [{
+                        "action": "ADD",
+                        "content": "Το τοπικό script Asterisk-Desk χρησιμοποιεί θύρα 9111.",
+                        "slot_key": "asterisk.local_port",
+                        "entity": "Asterisk-Desk",
+                        "attribute": "port",
+                        "visibility": "user_private",
+                        "applicable_channel": "desktop",
+                    }]
+                })
+            if "Orion-Bot" in u:
+                return json.dumps({
+                    "ops": [{
+                        "action": "ADD",
+                        "content": "Τα alerts Orion-Bot στέλνονται στο κανάλι Telegram.",
+                        "slot_key": "orion_bot.alerts",
+                        "entity": "Orion-Bot",
+                        "visibility": "user_private",
+                        "applicable_channel": "telegram",
+                    }]
+                })
+            return json.dumps({"ops": []})
+
+        desktop = self._start_provider("desktop", "agent:main:local:dm:desk-1", "desk-actor", llm_fn=scripted_llm)
+        telegram = self._start_provider("telegram", "agent:main:telegram:dm:tg-1", "tg-actor", llm_fn=scripted_llm)
+
+        desktop.sync_turn("mono edo krata ti thyra 9111 gia to Asterisk-Desk", "Έγινε.", turn_author={"id": "desk-actor"})
+        desktop.sync_turn("μόνο στο Telegram στέλνουμε alerts από το Orion-Bot", "Σημειώθηκε.", turn_author={"id": "desk-actor"})
+
+        self.assertIn("9111", desktop.prefetch("Τι θύρα έχει το Asterisk-Desk;"))
+        self.assertNotIn("9111", telegram.prefetch("Τι θύρα έχει το Asterisk-Desk;"))
+        tg_ast = json.loads(telegram.handle_tool_call("astakos_recall", {"query": "Asterisk-Desk"}))["results"]
+        self.assertFalse(any("9111" in r["content"] or "Asterisk-Desk" in r["content"] for r in tg_ast))
+        self.assertTrue(all(r["applicable_channel"] in (None, "telegram") for r in tg_ast))
+
+        self.assertIn("Telegram", telegram.prefetch("Πού στέλνονται τα alerts Orion-Bot;"))
+        self.assertNotIn("Orion-Bot", desktop.prefetch("Πού στέλνονται τα alerts Orion-Bot;"))
+
+    def test_photo_media_domain_no_false_positive_on_diakop_roots(self) -> None:
+        desktop = self._start_provider("desktop", "agent:main:local:dm:desk-1", "desk-actor")
+        now_utc = datetime.now(timezone.utc)
+
+        # 1. "διακόπτης" (switch)
+        desktop.handle_tool_call("astakos_remember", {
+            "content": "Ο διακόπτης συντήρησης Atlas παραμένει ενεργός μέχρι το απόγευμα.",
+            "entity": "Atlas",
+            "memory_type": "temporary_state",
+            "visibility": "user_private",
+            "valid_until": (now_utc + timedelta(hours=4)).isoformat(),
+        })
+        # 2. "διακοπή ρεύματος" (power outage)
+        desktop.handle_tool_call("astakos_remember", {
+            "content": "Σήμερα έγινε διακοπή ρεύματος στο γραφείο στις 14:00.",
+            "slot_key": "office.power_outage",
+            "entity": "Γραφείο",
+            "memory_type": "fact",
+            "visibility": "user_private",
+        })
+        # 3. "διακοπές" (holidays)
+        desktop.handle_tool_call("astakos_remember", {
+            "content": "Οι καλοκαιρινές διακοπές κλείστηκαν για τον Αύγουστο στη Νάξο.",
+            "slot_key": "travel.summer_holidays",
+            "entity": "Νάξος",
+            "memory_type": "event",
+            "visibility": "user_private",
+            "valid_until": (now_utc + timedelta(days=30)).isoformat(),
+        })
+        # 4. Non-photo Cedar backup vs genuine vacation-photo Cedar backup
+        desktop.handle_tool_call("astakos_remember", {
+            "content": "Το Cedar NAS παίρνει Borg backup για τον κώδικα στις 03:00.",
+            "slot_key": "cedar.code_backup",
+            "entity": "Cedar",
+            "visibility": "user_private",
+        })
+        desktop.handle_tool_call("astakos_remember", {
+            "content": "Οι φωτογραφίες διακοπών αποθηκεύονται στο Cedar NAS στον φάκελο photos.",
+            "slot_key": "cedar.photo_backup",
+            "entity": "Cedar",
+            "visibility": "user_private",
+        })
+
+        self.assertIn("Atlas", desktop.prefetch("Είναι ενεργός ο διακόπτης συντήρησης Atlas;"))
+        self.assertIn("14:00", desktop.prefetch("Πότε έγινε η διακοπή ρεύματος στο γραφείο;"))
+        self.assertIn("Νάξο", desktop.prefetch("Πότε και πού πάμε διακοπές;"))
+
+        photo_res = desktop.prefetch("Τι backup τρέχει το Cedar NAS για φωτογραφίες διακοπών;")
+        self.assertIn("φωτογραφίες διακοπών", photo_res)
+        self.assertNotIn("κώδικα", photo_res)
+
 
 class CrossChannelEndToEndIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -374,7 +499,7 @@ class CrossChannelEndToEndIntegrationTests(unittest.TestCase):
         # 6. Temporary state update with explicit lineage
         now_utc = datetime.now(timezone.utc)
         ts_add = json.loads(desktop.handle_tool_call("astakos_remember", {
-            "content": "Το maintenance mode Atlas είναι ενεργό προσωρινά.",
+            "content": "Ο διακόπτης συντήρησης Atlas είναι ενεργός προσωρινά.",
             "entity": "Atlas",
             "memory_type": "temporary_state",
             "visibility": "user_private",
@@ -382,14 +507,14 @@ class CrossChannelEndToEndIntegrationTests(unittest.TestCase):
         }))
         self.assertEqual(ts_add["status"], "added")
         ts_upd = json.loads(telegram.handle_tool_call("astakos_remember", {
-            "content": "Το maintenance mode Atlas παραμένει ενεργό μέχρι το απόγευμα.",
+            "content": "Ο διακόπτης συντήρησης Atlas παραμένει ενεργός μέχρι το απόγευμα.",
             "replaces_id": ts_add["id"],
             "entity": "Atlas",
             "memory_type": "temporary_state",
             "valid_until": (now_utc + timedelta(hours=4)).isoformat(),
         }))
         self.assertEqual(ts_upd["status"], "updated")
-        self.assertIn("Atlas", desktop.prefetch("Είναι ενεργό το maintenance mode Atlas;"))
+        self.assertIn("Atlas", desktop.prefetch("Είναι ενεργός ο διακόπτης συντήρησης Atlas;"))
 
         # 7. SPLIT_UPDATE across channels on neutral compound fact
         comp = json.loads(desktop.handle_tool_call("astakos_remember", {

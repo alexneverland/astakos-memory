@@ -32,7 +32,9 @@ DEICTIC_CHANNEL_CUE_RE = re.compile(
     r"εδω|σε αυτο το καναλι|αυτο το καναλι|αυτου του καναλιου|"
     r"στο τρεχον καναλι|του τρεχοντοσ καναλιου|"
     r"this channel|current channel|here|"
-    r"edw|se auto to kanali|se afto to kanali|auto to kanali|afto to kanali"
+    r"edw|edo|se auto to kanali|se afto to kanali|se ayto to kanali|"
+    r"auto to kanali|afto to kanali|ayto to kanali|"
+    r"sto trexon kanali|sto trechon kanali"
     r")\b"
 )
 
@@ -45,7 +47,7 @@ _GREEK_PHONETIC_CHANNEL_MAP = {
     "γουατσαπ": "whatsapp",
 }
 _DESKTOP_QUERY_CHANNEL_RE = re.compile(
-    r"(?:καναλι|ροη|στο|για|channel|on|for)\s+desktop\b|\bdesktop\s+(?:καναλι|ροη|channel)"
+    r"(?:καναλι|ροη|στο|για|channel|on|for|sto|gia|kanali)\s+desktop\b|\bdesktop\s+(?:καναλι|ροη|channel|kanali)"
 )
 
 _CHANNEL_NOUN_PATTERNS: Tuple[re.Pattern[str], ...] = (
@@ -155,7 +157,7 @@ DOMAIN_USE_CASES: Tuple[Tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
     ),
     (
         "photo_media",
-        re.compile(r"\b(?:φωτογραφ\w*|βιντεο|photo|photos|video|διακοπ\w*)\b"),
+        re.compile(r"\b(?:φωτογραφ\w*|βιντεο|photo|photos|video)\b"),
         re.compile(r"\b(?:φωτογραφ\w*|βιντεο|photo|photos|video|media|εικον\w*)\b"),
     ),
     (
