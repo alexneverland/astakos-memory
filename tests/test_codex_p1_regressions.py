@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -9,6 +11,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 
 PKG_ROOT = Path(__file__).resolve().parent.parent
@@ -1091,6 +1094,489 @@ class CodexP1RegressionTests(unittest.TestCase):
             self.assertNotIn(r_ep_tg["id"], active_final)
         finally:
             store.close()
+
+    def test_pr2_3_overlapping_turns_isolate_caller_identity_and_fail_closed(self) -> None:
+        # Seed isolated store with Alice-owned, Bob-owned, and unowned shared facts
+        store = AstakosStore(self.db_path, self.embedder, profile_id=self.prof_id)
+        try:
+            alice_ctx = AccessContext(
+                profile_id=self.prof_id,
+                session_id="shared-room",
+                user_id="alice",
+                gateway_session_key="agent:main:telegram:group:room1",
+                origin_channel="telegram",
+                verified_channel="telegram",
+            )
+            bob_ctx = AccessContext(
+                profile_id=self.prof_id,
+                session_id="shared-room",
+                user_id="bob",
+                gateway_session_key="agent:main:telegram:group:room1",
+                origin_channel="telegram",
+                verified_channel="telegram",
+            )
+            shared_ctx = AccessContext(
+                profile_id=self.prof_id,
+                session_id="shared-room",
+                user_id="",
+                gateway_session_key="agent:main:telegram:group:room1",
+                origin_channel="telegram",
+                verified_channel="telegram",
+            )
+            r_alice_priv = store.add_fact(
+                "Alice private vault uses yubikey-slot-1.",
+                ctx=alice_ctx,
+                slot_key="vault.token",
+                entity="Vault",
+                attribute="device",
+                visibility="user_private",
+            )
+            r_alice_theme = store.add_fact(
+                "Alice workspace theme is solarized-light.",
+                ctx=alice_ctx,
+                slot_key="pref.theme",
+                entity="Theme",
+                attribute="color",
+                visibility="global",
+            )
+            r_bob_priv = store.add_fact(
+                "Bob private vault uses tpm-enclave-9.",
+                ctx=bob_ctx,
+                slot_key="vault.token",
+                entity="Vault",
+                attribute="device",
+                visibility="user_private",
+            )
+            r_bob_theme = store.add_fact(
+                "Bob workspace theme is nord-dark.",
+                ctx=bob_ctx,
+                slot_key="pref.theme",
+                entity="Theme",
+                attribute="color",
+                visibility="global",
+            )
+            store.add_fact(
+                "Shared workspace team cadence is weekly-standup.",
+                ctx=shared_ctx,
+                slot_key="team.cadence",
+                entity="Team",
+                attribute="cadence",
+                visibility="global",
+            )
+        finally:
+            store.close()
+
+        pv_mux = AstakosMemoryProvider()
+        sync_executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            pv_mux.initialize(
+                "shared-room",
+                hermes_home=str(self.hermes_home),
+                db_path=str(self.db_path),
+                platform="telegram",
+                gateway_session_key="agent:main:telegram:group:room1",
+                is_multiplexed=True,
+                embedder=self.embedder,
+                llm_fn=lambda _s, _u: '{"ops": []}',
+            )
+
+            queued_writes: list[tuple[str, str, str]] = []
+            writes_lock = threading.Lock()
+
+            def _capturing_curate(u_msg, _a_msg, **kw):
+                with writes_lock:
+                    queued_writes.append((u_msg, kw["ctx"].user_id, kw["ctx"].session_id))
+                return {"status": "ok", "ops_applied": 0}
+
+            pv_mux._curator.curate_turn = _capturing_curate  # type: ignore[method-assign]
+
+            alice_started = threading.Event()
+            bob_started = threading.Event()
+            alice_queued = threading.Event()
+            alice_out: dict[str, Any] = {}
+            bob_out: dict[str, Any] = {}
+            sync_futures: list[Any] = []
+
+            def _run_in_copied_ctx(fn):
+                ctx = contextvars.copy_context()
+                box: dict[str, Any] = {}
+
+                def _target():
+                    try:
+                        box["res"] = ctx.run(fn)
+                    except BaseException as exc:  # pragma: no cover
+                        box["err"] = exc
+
+                t = threading.Thread(target=_target)
+                t.start()
+                t.join(timeout=5)
+                if "err" in box:
+                    raise box["err"]
+                return box["res"]
+
+            def _submit_sync(user_msg: str, asst_msg: str, *, turn_author: Any):
+                ctx = contextvars.copy_context()
+                return sync_executor.submit(
+                    ctx.run,
+                    pv_mux.sync_turn,
+                    user_msg,
+                    asst_msg,
+                    session_id="shared-room",
+                    turn_author=turn_author,
+                )
+
+            def _alice_turn() -> None:
+                pv_mux.on_turn_start(1, "alice vault and theme", author_id="alice", platform="telegram")
+                alice_started.set()
+                # Hold until Bob has run on_turn_start on the SAME multiplexed provider
+                self.assertTrue(bob_started.wait(timeout=5))
+
+                # Delayed prefetch via copy_context() worker thread (like spawn_context_thread)
+                alice_out["prefetch"] = _run_in_copied_ctx(
+                    lambda: (pv_mux.prefetch("Vault yubikey enclave solarized nord", session_id="shared-room"), pv_mux.recall_status())
+                )
+                # Delayed recall, history & mutation tools via copy_context() worker thread
+                alice_out["recall"] = _run_in_copied_ctx(
+                    lambda: json.loads(
+                        pv_mux.handle_tool_call(
+                            "astakos_recall",
+                            {"query": "Vault yubikey enclave", "limit": 10},
+                            caller_gsk="agent:main:telegram:group:room1",
+                        )
+                    )
+                )
+                alice_out["history"] = _run_in_copied_ctx(
+                    lambda: json.loads(
+                        pv_mux.handle_tool_call(
+                            "astakos_history",
+                            {"slot_key": "pref.theme", "limit": 10},
+                            caller_gsk="agent:main:telegram:group:room1",
+                        )
+                    )
+                )
+                alice_out["forget_bob"] = _run_in_copied_ctx(
+                    lambda: json.loads(
+                        pv_mux.handle_tool_call(
+                            "astakos_forget",
+                            {"fact_id": r_bob_priv["id"], "reason": "cross_user_attempt"},
+                            caller_gsk="agent:main:telegram:group:room1",
+                        )
+                    )
+                )
+                alice_out["remember_alice"] = _run_in_copied_ctx(
+                    lambda: json.loads(
+                        pv_mux.handle_tool_call(
+                            "astakos_remember",
+                            {
+                                "content": "Alice workspace theme is gruvbox-light.",
+                                "slot_key": "pref.theme",
+                                "entity": "Theme",
+                                "attribute": "color",
+                                "visibility": "global",
+                            },
+                            caller_gsk="agent:main:telegram:group:room1",
+                        )
+                    )
+                )
+                # Queue Alice's turn sync and an explicit missing-author sync onto the single worker
+                sync_futures.append(_submit_sync("alice turn msg", "alice reply", turn_author={"id": "alice"}))
+                sync_futures.append(_submit_sync("anon turn msg", "anon reply", turn_author=None))
+                alice_queued.set()
+
+            def _bob_turn() -> None:
+                self.assertTrue(alice_started.wait(timeout=5))
+                pv_mux.on_turn_start(2, "bob vault and theme", author_id="bob", platform="telegram")
+                bob_started.set()
+                self.assertTrue(alice_queued.wait(timeout=5))
+
+                bob_out["prefetch"] = _run_in_copied_ctx(
+                    lambda: (pv_mux.prefetch("Vault yubikey enclave solarized nord", session_id="shared-room"), pv_mux.recall_status())
+                )
+                bob_out["prefetch_theme"] = _run_in_copied_ctx(
+                    lambda: pv_mux.prefetch("Theme workspace color nord-dark gruvbox-light", session_id="shared-room")
+                )
+                bob_out["recall"] = _run_in_copied_ctx(
+                    lambda: json.loads(
+                        pv_mux.handle_tool_call(
+                            "astakos_recall",
+                            {"query": "Vault yubikey enclave", "limit": 10},
+                            caller_gsk="agent:main:telegram:group:room1",
+                        )
+                    )
+                )
+                sync_futures.append(_submit_sync("bob turn msg", "bob reply", turn_author={"id": "bob"}))
+
+            t_alice = threading.Thread(target=contextvars.copy_context().run, args=(_alice_turn,))
+            t_bob = threading.Thread(target=contextvars.copy_context().run, args=(_bob_turn,))
+            t_alice.start()
+            t_bob.start()
+            t_alice.join(timeout=10)
+            t_bob.join(timeout=10)
+            for fut in sync_futures:
+                fut.result(timeout=5)
+
+            # Verify Alice's delayed prefetch/recall/history stayed bound to Alice (never Bob)
+            alice_pf_text, alice_pf_status = alice_out["prefetch"]
+            self.assertIn("yubikey-slot-1", alice_pf_text)
+            self.assertNotIn("tpm-enclave-9", alice_pf_text)
+            self.assertNotIn("nord-dark", alice_pf_text)
+            self.assertIsNotNone(alice_pf_status)
+
+            alice_recall_txt = " ".join(r["content"] for r in alice_out["recall"]["results"])
+            self.assertIn("yubikey-slot-1", alice_recall_txt)
+            self.assertNotIn("tpm-enclave-9", alice_recall_txt)
+
+            alice_hist_txt = " ".join(r["content"] for r in alice_out["history"]["history"])
+            self.assertIn("solarized-light", alice_hist_txt)
+            self.assertNotIn("nord-dark", alice_hist_txt)
+
+            # Alice could NOT forget Bob's private fact, and her slot write updated ONLY Alice's theme
+            self.assertFalse(alice_out["forget_bob"]["forgotten"])
+            self.assertEqual(alice_out["remember_alice"]["status"], "updated")
+
+            # Verify Bob's turn saw Bob's facts only (including unchanged nord-dark), never Alice's
+            bob_pf_text, _ = bob_out["prefetch"]
+            self.assertIn("tpm-enclave-9", bob_pf_text)
+            self.assertNotIn("yubikey-slot-1", bob_pf_text)
+            self.assertNotIn("gruvbox-light", bob_pf_text)
+            self.assertIn("nord-dark", bob_out["prefetch_theme"])
+            self.assertNotIn("gruvbox-light", bob_out["prefetch_theme"])
+
+            bob_recall_txt = " ".join(r["content"] for r in bob_out["recall"]["results"])
+            self.assertIn("tpm-enclave-9", bob_recall_txt)
+            self.assertNotIn("yubikey-slot-1", bob_recall_txt)
+
+            # Queued sync_turn attribution preserved Alice, failed closed for turn_author=None, preserved Bob
+            by_msg = {m: uid for m, uid, _sid in queued_writes}
+            self.assertEqual(by_msg["alice turn msg"], "alice")
+            self.assertEqual(by_msg["anon turn msg"], "")
+            self.assertEqual(by_msg["bob turn msg"], "bob")
+
+            # Verify directly in store that Bob's private + theme facts remained active and intact
+            verify_store = AstakosStore(self.db_path, self.embedder, profile_id=self.prof_id)
+            try:
+                bob_active_ids = {f["id"]: f for f in verify_store.list_active(ctx=bob_ctx)}
+                self.assertIn(r_bob_priv["id"], bob_active_ids)
+                self.assertEqual(bob_active_ids[r_bob_theme["id"]]["content"], "Bob workspace theme is nord-dark.")
+                alice_active_by_slot = {
+                    f["slot_key"]: f["content"] for f in verify_store.list_active(ctx=alice_ctx)
+                }
+                self.assertEqual(alice_active_by_slot["pref.theme"], "Alice workspace theme is gruvbox-light.")
+                self.assertNotIn(r_alice_theme["id"], {f["id"] for f in verify_store.list_active(ctx=alice_ctx)})
+                self.assertIn(r_alice_priv["id"], {f["id"] for f in verify_store.list_active(ctx=alice_ctx)})
+            finally:
+                verify_store.close()
+
+            # Bare thread without propagated turn ContextVar MUST fail closed for owner-restricted records
+            bare_res: dict[str, Any] = {}
+
+            def _bare_worker() -> None:
+                bare_res["prefetch"] = pv_mux.prefetch("Vault yubikey enclave Team weekly-standup", session_id="shared-room")
+                bare_res["recall"] = json.loads(
+                    pv_mux.handle_tool_call("astakos_recall", {"query": "Vault yubikey enclave Team weekly-standup", "limit": 10})
+                )
+                bare_res["history"] = json.loads(
+                    pv_mux.handle_tool_call("astakos_history", {"slot_key": "pref.theme", "limit": 10})
+                )
+                bare_res["forget"] = json.loads(
+                    pv_mux.handle_tool_call("astakos_forget", {"fact_id": r_alice_priv["id"], "reason": "no_ctx"})
+                )
+
+            t_bare = threading.Thread(target=_bare_worker)
+            t_bare.start()
+            t_bare.join(timeout=5)
+            self.assertNotIn("yubikey-slot-1", bare_res["prefetch"])
+            self.assertNotIn("tpm-enclave-9", bare_res["prefetch"])
+            self.assertIn("weekly-standup", bare_res["prefetch"])
+            bare_recall_txt = " ".join(r["content"] for r in bare_res["recall"]["results"])
+            self.assertNotIn("yubikey-slot-1", bare_recall_txt)
+            self.assertNotIn("tpm-enclave-9", bare_recall_txt)
+            self.assertIn("weekly-standup", bare_recall_txt)
+            bare_hist_txt = " ".join(r["content"] for r in bare_res["history"]["history"])
+            self.assertNotIn("solarized-light", bare_hist_txt)
+            self.assertNotIn("gruvbox-light", bare_hist_txt)
+            self.assertNotIn("nord-dark", bare_hist_txt)
+            self.assertFalse(bare_res["forget"]["forgotten"])
+
+            # Ambiguous session_id / caller_gsk on a bound turn context in multiplexed mode ALSO fails closed
+            ambig_box: dict[str, Any] = {}
+
+            def _ambig_turn() -> None:
+                pv_mux.on_turn_start(9, "alice turn", author_id="alice", platform="telegram")
+                ambig_box["pf_mismatch"] = pv_mux.prefetch("Vault yubikey enclave Team weekly-standup", session_id="other-room")
+                ambig_box["tool_mismatch"] = json.loads(
+                    pv_mux.handle_tool_call(
+                        "astakos_recall",
+                        {"query": "Vault yubikey enclave Team weekly-standup", "limit": 10},
+                        caller_gsk="agent:main:telegram:group:other-room",
+                    )
+                )
+
+            t_ambig = threading.Thread(target=contextvars.copy_context().run, args=(_ambig_turn,))
+            t_ambig.start()
+            t_ambig.join(timeout=5)
+            self.assertNotIn("yubikey-slot-1", ambig_box["pf_mismatch"])
+            self.assertIn("weekly-standup", ambig_box["pf_mismatch"])
+            ambig_tool_txt = " ".join(r["content"] for r in ambig_box["tool_mismatch"]["results"])
+            self.assertNotIn("yubikey-slot-1", ambig_tool_txt)
+            self.assertIn("weekly-standup", ambig_tool_txt)
+
+            # Single-user mode preserves initialization-bound identity even across bare threads
+            pv_single = AstakosMemoryProvider()
+            try:
+                pv_single.initialize(
+                    "shared-room",
+                    hermes_home=str(self.hermes_home),
+                    db_path=str(self.db_path),
+                    platform="telegram",
+                    user_id="alice",
+                    is_multiplexed=False,
+                    embedder=self.embedder,
+                    llm_fn=lambda _s, _u: '{"ops": []}',
+                )
+                single_writes: list[str] = []
+                pv_single._curator.curate_turn = lambda _u, _a, **kw: single_writes.append(kw["ctx"].user_id) or {"status": "ok"}  # type: ignore[method-assign]
+                single_box: dict[str, Any] = {}
+
+                def _single_worker() -> None:
+                    single_box["prefetch"] = pv_single.prefetch("Vault yubikey-slot-1", session_id="shared-room")
+                    single_box["recall"] = json.loads(pv_single.handle_tool_call("astakos_recall", {"query": "yubikey-slot-1"}))
+                    pv_single.sync_turn("single confirm", "ok", session_id="shared-room", turn_author=None)
+
+                t_single = threading.Thread(target=_single_worker)
+                t_single.start()
+                t_single.join(timeout=5)
+                self.assertIn("yubikey-slot-1", single_box["prefetch"])
+                self.assertIn("yubikey-slot-1", " ".join(r["content"] for r in single_box["recall"]["results"]))
+                self.assertEqual(single_writes, ["alice"])
+            finally:
+                pv_single.shutdown()
+        finally:
+            sync_executor.shutdown(wait=True)
+            pv_mux.shutdown()
+
+    def test_pr2_4_v2_to_v3_migration_preserves_observed_at_and_keeps_v1_backfill(self) -> None:
+        v2_db = self.tmp / "preserve_obs_v2.db"
+        conn = sqlite3.connect(v2_db)
+        conn.executescript(
+            """
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO schema_meta(key, value) VALUES ('schema_version', '2');
+            INSERT INTO schema_meta(key, value) VALUES ('mutation_seq', '1');
+            CREATE TABLE facts (
+                id TEXT PRIMARY KEY, profile_id TEXT NOT NULL DEFAULT '', owner_user_id TEXT NOT NULL DEFAULT '',
+                visibility TEXT NOT NULL DEFAULT 'global', scope TEXT NOT NULL DEFAULT 'global',
+                session_id TEXT NOT NULL DEFAULT '', applicable_channel TEXT, origin_channel TEXT NOT NULL DEFAULT '',
+                memory_type TEXT NOT NULL DEFAULT 'fact', slot_key TEXT NOT NULL DEFAULT '',
+                entity TEXT NOT NULL DEFAULT '', entity_id TEXT NOT NULL DEFAULT '', attribute TEXT NOT NULL DEFAULT '',
+                domain TEXT NOT NULL DEFAULT '', structured_value_json TEXT NOT NULL DEFAULT '{}',
+                content TEXT NOT NULL, content_folded TEXT NOT NULL,
+                provenance_source TEXT NOT NULL DEFAULT 'curator', provenance_ref TEXT NOT NULL DEFAULT '',
+                verification_state TEXT NOT NULL DEFAULT 'user_confirmed',
+                confidence REAL NOT NULL DEFAULT 0.9, importance REAL NOT NULL DEFAULT 0.7,
+                status TEXT NOT NULL DEFAULT 'active', superseded_by TEXT,
+                superseded_by_ids_json TEXT NOT NULL DEFAULT '[]', merged_from_json TEXT NOT NULL DEFAULT '[]',
+                revision INTEGER NOT NULL DEFAULT 1, observed_at TEXT NOT NULL DEFAULT '',
+                valid_from TEXT NOT NULL, valid_until TEXT, relation_type TEXT NOT NULL DEFAULT '',
+                state_markers_json TEXT NOT NULL DEFAULT '[]', embedding BLOB, embed_model TEXT NOT NULL DEFAULT '',
+                recall_count INTEGER NOT NULL DEFAULT 0, last_recalled_at TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX idx_facts_canonical_single_slot ON facts(
+                profile_id, visibility,
+                CASE WHEN visibility = 'session' THEN session_id ELSE '' END,
+                CASE WHEN visibility = 'user_private' THEN owner_user_id ELSE '' END,
+                COALESCE(applicable_channel, ''), slot_key
+            ) WHERE status = 'active' AND slot_key != ''
+                AND memory_type NOT IN ('event', 'preference', 'temporary_state')
+                AND relation_type NOT IN ('follow_up', 'state_update', 'temporary_state');
+            """
+        )
+        blank_created = "2026-01-10T09:00:00Z"
+        custom_obs = "2025-11-05T14:30:00Z"
+        custom_created = "2026-01-12T10:00:00Z"
+        rows = [
+            ("v2_blank_obs", "prof_obs", "alice", "global", "global", "s1", "obs.blank", "BlankObs", "blankobs", "Fact with intentionally blank observed_at.", "fact with intentionally blank observed_at.", "", blank_created),
+            ("v2_custom_obs", "prof_obs", "alice", "global", "global", "s1", "obs.custom", "CustomObs", "customobs", "Fact with distinct historical observed_at.", "fact with distinct historical observed_at.", custom_obs, custom_created),
+        ]
+        for fid, pid, oid, vis, scp, sid, sk, ent, eid, c, cf, obs_at, cr_at in rows:
+            vec = self.embedder.embed_documents([c])[0].tobytes()
+            conn.execute(
+                """
+                INSERT INTO facts (
+                    id, profile_id, owner_user_id, visibility, scope, session_id,
+                    slot_key, entity, entity_id, content, content_folded, status,
+                    valid_from, observed_at, embedding, embed_model, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
+                """,
+                (fid, pid, oid, vis, scp, sid, sk, ent, eid, c, cf, cr_at, obs_at, vec, self.embedder.model_name, cr_at, cr_at),
+            )
+        conn.commit()
+        conn.close()
+
+        # First open: v2 -> v3 upgrade
+        st1 = AstakosStore(v2_db, self.embedder, profile_id="prof_obs")
+        try:
+            ver1 = st1._conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0]
+            self.assertEqual(int(ver1), SCHEMA_VERSION)
+            obs1 = {
+                r["id"]: (r["observed_at"], r["created_at"])
+                for r in st1._conn.execute("SELECT id, observed_at, created_at FROM facts").fetchall()
+            }
+            self.assertEqual(obs1["v2_blank_obs"], ("", blank_created))
+            self.assertEqual(obs1["v2_custom_obs"], (custom_obs, custom_created))
+        finally:
+            st1.close()
+
+        # Second open: reopen v3 DB and verify observed_at remains untouched
+        st2 = AstakosStore(v2_db, self.embedder, profile_id="prof_obs")
+        try:
+            ver2 = st2._conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0]
+            self.assertEqual(int(ver2), SCHEMA_VERSION)
+            obs2 = {
+                r["id"]: (r["observed_at"], r["created_at"])
+                for r in st2._conn.execute("SELECT id, observed_at, created_at FROM facts").fetchall()
+            }
+            self.assertEqual(obs2["v2_blank_obs"], ("", blank_created))
+            self.assertEqual(obs2["v2_custom_obs"], (custom_obs, custom_created))
+        finally:
+            st2.close()
+
+        # Genuine v1 DB without observed_at column still receives legacy observed_at backfill
+        v1_db = self.tmp / "legacy_v1_obs.db"
+        v1_conn = sqlite3.connect(v1_db)
+        v1_conn.execute(
+            """
+            CREATE TABLE facts (
+                id TEXT PRIMARY KEY, slot_key TEXT NOT NULL DEFAULT '', entity TEXT NOT NULL DEFAULT '',
+                attribute TEXT NOT NULL DEFAULT '', domain TEXT NOT NULL DEFAULT '', content TEXT NOT NULL,
+                content_folded TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'global', session_id TEXT NOT NULL DEFAULT '',
+                applicable_channel TEXT, origin_channel TEXT NOT NULL DEFAULT '', importance REAL NOT NULL DEFAULT 0.7,
+                status TEXT NOT NULL DEFAULT 'active', superseded_by TEXT, valid_from TEXT NOT NULL,
+                valid_until TEXT, relation_type TEXT NOT NULL DEFAULT '', state_markers_json TEXT NOT NULL DEFAULT '[]',
+                embedding BLOB, embed_model TEXT NOT NULL DEFAULT '', recall_count INTEGER NOT NULL DEFAULT 0,
+                last_recalled_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            )
+            """
+        )
+        v1_created = "2026-01-01T08:00:00Z"
+        v1_conn.execute(
+            "INSERT INTO facts VALUES ('v1-obs', 'v1.slot', 'LegacyEnt', 'prop', '', 'Legacy v1 record.', 'legacy v1 record.', "
+            "'global', '', NULL, '', 0.8, 'active', NULL, ?, NULL, '', '[]', NULL, '', 0, NULL, ?, ?)",
+            (v1_created, v1_created, v1_created),
+        )
+        v1_conn.commit()
+        v1_conn.close()
+
+        st_v1 = AstakosStore(v1_db, self.embedder, profile_id="prof_obs")
+        try:
+            row_v1 = st_v1._conn.execute(
+                "SELECT observed_at, created_at FROM facts WHERE id = 'v1-obs'"
+            ).fetchone()
+            self.assertEqual(row_v1["observed_at"], v1_created)
+            self.assertEqual(row_v1["created_at"], v1_created)
+        finally:
+            st_v1.close()
 
 
 if __name__ == "__main__":
