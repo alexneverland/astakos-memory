@@ -12,12 +12,12 @@ Store or update an explicit structured atomic fact.
   - `entity`, `attribute`, `domain`, `memory_type` (`fact|preference|decision|event|procedure|relationship|temporary_state`)
   - `visibility`: `global` (default), `session`, or `user_private`
   - `applicable_channel`: `telegram|whatsapp|desktop|discord|slack|signal` (or omit for channel-neutral)
-  - `replaces_id`, `valid_until`, `importance`, `relationships`
+  - `replaces_id`, `importance`
 - **Guarantees**: Never promotes `session` or `user_private` targets to `global` silently; rejects detected secrets.
 
 ## 2. `astakos_recall`
 
-Explicit semantic + lexical search across active authorized memories.
+Explicit semantic + lexical search across active authorized memories, enforcing caller visibility, owner, and verified transport channel (`applicable_channel`) boundaries.
 
 - **Arguments**: `query` *(required)*, `limit` *(1–15, default 5)*.
 - **Returns**: Ordered matches with `id`, `revision`, `slot_key`, `entity`, `attribute`, `content`, `visibility`, `applicable_channel`, `score`, and `dense_score`.
@@ -30,13 +30,13 @@ Soft-delete (`status='forgotten'`) a specific authorized fact ID with audit logg
 
 ## 4. `astakos_history`
 
-Inspect version history (`[ΕΝΕΡΓΟ]` active vs `[ΙΣΤΟΡΙΚΟ]` superseded/archived rows) for temporal auditing.
+Inspect version history (`[ΕΝΕΡΓΟ]` active vs `[ΙΣΤΟΡΙΚΟ]` superseded/archived rows) for temporal auditing within the caller's authorized scope and verified transport channel.
 
 - **Arguments**: `query`, `slot_key`, `entity`, `limit` *(1–20, default 8)*.
 
 ## 5. `astakos_merge`
 
-Consolidate two or more compatible active facts (`source_ids`) into one canonical record while marking sources `merged`.
+Consolidate two or more compatible active facts (`source_ids`) into one canonical record while marking sources `superseded` (`status='superseded'` with `superseded_by` and `merged_from` lineage).
 
 - **Guardrails**: Rejects mixed visibilities, incompatible applicable channels, missing source authorization, or distinct dated events.
 
@@ -44,7 +44,7 @@ Consolidate two or more compatible active facts (`source_ids`) into one canonica
 
 Move low-importance, stale, non-recalled facts within the caller's authorized scope to `status='archived'`.
 
-- **Arguments**: `older_than_days` *(default 30)*, `max_importance` *(default 0.45)*, `dry_run` *(default false)*.
+- **Arguments**: `older_than_days` *(default 30)*, `max_importance` *(default 0.5)*, `dry_run` *(default false)* (VIP `>= 0.8` protected).
 
 ## 7. `astakos_stats`
 
