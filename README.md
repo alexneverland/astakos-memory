@@ -144,7 +144,7 @@ First-turn memory injection runs **entirely locally** with zero LLM calls:
 
 ## Compatibility & System Requirements
 
-- **Python**: `>=3.11, <3.15` (tested on Python 3.11–3.14)
+- **Python**: `>=3.11, <3.15` (CI verified on Python 3.11–3.12)
 - **Hermes Agent**: External `MemoryProvider` contract (`plugins/memory`, `agent/memory_provider.py`, `agent/memory_manager.py`, `agent/auxiliary_client.py`); compatible with Hermes workspaces exposing `MemoryProvider` and `MemoryManager`.
 - **Dependencies**: `numpy>=1.26.0`, `fastembed>=0.5.0`; optional `sqlite-vec>=0.1.6`.
 - **Disk & RAM**: ~1.1 GB disk space for the cached `paraphrase-multilingual-mpnet-base-v2` ONNX model; ~600–900 MB RSS when ONNX Runtime loads the 768-dim encoder.

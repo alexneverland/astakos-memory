@@ -7,7 +7,7 @@ All notable changes to Astakos Memory are documented in this file.
 ### Security & Authorization Hardening
 - **Fail-closed owner checks (`authz.py`)**: Missing `ctx.user_id` no longer passes SQL or Python authorization filters for owner-restricted (`owner_user_id != ''`) facts or structured relationships.
 - **Per-turn `ContextVar` isolation & secret-screened reply context (`__init__.py`, `curator.py`)**: Binds overlapping multiplexed turns to immutable per-turn slots, clears missing caller identity, isolates and screens complete `previous_assistant_text` for secrets before caching/embedding/prompting, and preserves module-level Hermes `register(ctx)`.
-- **Verified channel boundary & attested direct-channel `owner-links.json` (`authz.py`, `store.py`, `__init__.py`)**: Enforces `applicable_channel` via `sql_retrieval_filter` before ranking/output across prefetch, explicit recall, history, compression, diagnostics, and 1-hop relationship expansion; supports Hermes Desktop (`platform="desktop"`) over attested `local:dm` routes while keeping `cli` fail-closed.
+- **Verified channel boundary & attested direct-channel `owner-links.json` (`authz.py`, `store.py`, `__init__.py`)**: Enforces `applicable_channel` via `sql_retrieval_filter` before ranking/output across prefetch, explicit recall, history, compression, non-admin fact/relationship diagnostics, and 1-hop relationship expansion (aggregate `curator_metrics` telemetry and explicit `is_profile_admin=True` counts remain profile-wide); supports Hermes Desktop (`platform="desktop"`) over attested `local:dm` routes while keeping `cli` fail-closed.
 - **Verified fail-closed curator routing (`curator.py`)**: Explicit `resolve_provider_client(...)` probe and direct client invocation before personal data egress when `allow_fallback=false`, preventing silent provider/model fallback or unauthorized routing.
 - **Strict JSON op validation (`curator.py`)**: Enforced allowlisted operation fields on top-level ops and `SPLIT_UPDATE` `replacement_facts`, with explicit target-ID validation, secret scrubbing, and prompt-injection fencing.
 - **Schema v3 & conservative upgrades (`store.py`)**: Owner-scoped canonical single-slot uniqueness (`idx_facts_canonical_single_slot` includes `owner_user_id` across all visibilities), `fact_entity_aliases` table for authorized fact-scoped aliases, and atomic `v1 → v2 → v3` migrations preserving legacy `scope='session'` and stored `observed_at`.
@@ -21,7 +21,7 @@ All notable changes to Astakos Memory are documented in this file.
 ### Retrieval, CI & Benchmarks
 - Kept NumPy exact cosine search (`VectorSearchBackend`) as default after 13×–36× latency advantage over optional `sqlite-vec` with `1.0` Top-5 agreement up to 3,000 facts.
 - Verified local `sentence-transformers/paraphrase-multilingual-mpnet-base-v2` (768-dim) + Greek/Greeklish normalization (`17/17` positive, `0` leaks, `28–32 ms` median full prefetch).
-- Packaging and 44-test offline unit/security/regression suite verified in CI across Python 3.11–3.14.
+- Packaging and 44-test offline unit/security/regression suite verified in CI on Python 3.11–3.12 (compatible with Python 3.11–3.14).
 
 ## [0.1.0-alpha.1] — Initial Prototype
 - Initial SQLite WAL + FTS5 + ONNX MPNet store, write-side LLM curator, 1-hop structured entity relationships, and precision/channel gates.
