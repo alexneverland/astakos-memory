@@ -302,7 +302,7 @@ def run_migration(
 
     if target_store is not None and ctx is not None:
         # Check ALL authorized active + historical rows for true idempotency across batches
-        existing_rows = target_store.history(ctx=ctx, limit=50000)
+        existing_rows = target_store.history(ctx=ctx, limit=50000, restrict_channel=False)
         for ex in existing_rows:
             seen_folded[ex["content_folded"]] = SourceRecord(
                 source_kind="existing_target",
@@ -434,7 +434,7 @@ def run_migration(
 
 def rollback_migration_batch(store: AstakosStore, batch_id: str, *, ctx: AccessContext) -> int:
     """Forget/retire all facts imported in a specific migration batch_id without affecting prior memories."""
-    rows = store.history(ctx=ctx, limit=50000)
+    rows = store.history(ctx=ctx, limit=50000, restrict_channel=False)
     removed = 0
     for r in rows:
         if r.get("status") != "active":

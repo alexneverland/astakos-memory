@@ -102,9 +102,9 @@ On completed turns (queued sequentially through Hermes's memory worker):
 First-turn memory injection runs **entirely locally** with zero LLM calls:
 
 1. **Query Normalization**: `normalize_greeklish_query()` transliterates ordinary Greeklish tokens while preserving technical identifiers (`ssh`, `nginx`, `D:\Builds\...`, `PRO-142`, URLs). Both original and normalized queries are embedded using cached MPNet ONNX vectors (`query: ...` prefix handling is automatic).
-2. **Candidate Scoring**: SQLite applies `sql_read_filter` first (never letting forbidden rows compete), computes normalized FTS5/BM25 rank + NumPy exact cosine similarity over authorized active rows, and merges entity/alias boosts.
+2. **Candidate Scoring**: SQLite applies `sql_retrieval_filter` first, then computes normalized FTS5/BM25 rank + NumPy exact cosine similarity over eligible active rows, and merges entity/alias boosts.
 3. **Safety & Precision Gates (`gates.py`)**:
-   - **Channel compatibility (`deictic_only`)**: Deictic queries (*"εδώ"*, *"in this channel"*) require a verified matching `applicable_channel`; neutral queries still see explicitly labeled channel-specific facts.
+   - **Channel boundary**: A fact with `applicable_channel` is retrievable only from that verified transport. Neither a neutral question nor explicitly naming another channel overrides the boundary. Channel-neutral facts still follow their owner and session scope.
    - **Property/entity precision**: Drops false-positive entity overlaps where the requested attribute is absent or belongs to an incompatible domain, while supporting Greek inflection stems.
    - **1-Hop Bridge**: Uses authorized positive rows in `entity_relationships` (up to `1` bridged line within the `5`-line cap).
 
