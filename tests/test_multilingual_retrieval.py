@@ -184,12 +184,21 @@ class MultilingualRetrievalTest(unittest.TestCase):
         self.assertEqual(normalize_greeklish_query("Poio einai to taxi?", v_both), "ποιο είναι το τάξι?")
 
         # 2. Ambiguous ξ homophones block x -> χ fallback even when unambiguous χ word matches
+        #    (and metadata survives .copy() or explicit ambiguous_keys on a plain dict copy)
         v_ambig_xi = build_phonetic_vocab_from_texts(["Η τάξη άρχισε.", "Το τάξι ήρθε.", "Το ταχύ ρεύμα."])
         self.assertEqual(normalize_greeklish_query("Poio einai to taxi?", v_ambig_xi), "ποιο ειναι το taxi?")
+        self.assertEqual(normalize_greeklish_query("Poio einai to taxi?", v_ambig_xi.copy()), "ποιο ειναι το taxi?")
+        self.assertEqual(
+            normalize_greeklish_query("Poio einai to taxi?", dict(v_ambig_xi), ambiguous_keys=v_ambig_xi.ambiguous_keys),
+            "ποιο ειναι το taxi?",
+        )
 
-        # 3. Ambiguous χ homophones are not disambiguated
+        # 3. Ambiguous χ homophones are not disambiguated even inside a recognized Greeklish query
         v_ambig_chi = build_phonetic_vocab_from_texts(["Ο χήρος έφυγε.", "Ο χοίρος έφαγε."])
-        self.assertEqual(normalize_greeklish_query("Xiros", v_ambig_chi), "Xiros")
+        chi_norm = normalize_greeklish_query("Pou einai o xiros?", v_ambig_chi)
+        self.assertIn("που", chi_norm)
+        self.assertNotIn("χήρος", chi_norm)
+        self.assertNotIn("χοίρος", chi_norm)
 
         # 4. Protected technical IDs containing x or "arxeio" remain verbatim
         v_prot = build_phonetic_vocab_from_texts(["Το Αρχείο Ζέφυρος Βήτα. Χρήση codex και nginx."])
@@ -237,12 +246,16 @@ class MultilingualRetrievalTest(unittest.TestCase):
         self.assertGreaterEqual(by_id[target]["score"] - by_id[sibling]["score"], 0.15)
         self.assertGreater(by_id[target]["score"], by_id[single]["score"])
 
-        # strong_ids precedence overrides full multiword entity boost
+        # strong_ids precedence overrides AND suppresses full multiword entity boost on non-ID siblings
         hits_id, _ = self.store.search_active(
             "Se poia thira akouei to Arxeio Zefyros Vita gia ORION-4812?", ctx=telegram,
         )
         self.assertEqual(hits_id[0]["id"], ticket)
         self.assertEqual(hits_id[0]["exact_id_hits"], 1)
+        by_id_id = {h["id"]: h for h in hits_id}
+        self.assertEqual(by_id_id[target]["exact_id_hits"], 0)
+        self.assertEqual(by_id_id[sibling]["exact_id_hits"], 0)
+        self.assertLess(abs(by_id_id[target]["score"] - by_id_id[sibling]["score"]), 0.05)
 
         # Unauthorized caller gets empty hits and no vocab leakage
         q = "Se poia thira akouei to Arxeio Zefyros Vita?"

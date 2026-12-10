@@ -438,6 +438,9 @@ class _PhoneticVocab(dict):
         super().__init__(mapping)
         self.ambiguous_keys: frozenset[str] = frozenset(ambiguous_keys)
 
+    def copy(self) -> "_PhoneticVocab":
+        return _PhoneticVocab(self, ambiguous_keys=self.ambiguous_keys)
+
 
 def build_phonetic_vocab_from_texts(texts: Iterable[str]) -> Dict[str, str]:
     """Build unambiguous Greek phonetic-key -> canonical word map from allowed texts only."""
@@ -452,13 +455,20 @@ def build_phonetic_vocab_from_texts(texts: Iterable[str]) -> Dict[str, str]:
     return _PhoneticVocab(unambiguous, ambiguous_keys=ambiguous)
 
 
-def normalize_greeklish_query(query: str, vocab: Optional[Dict[str, str]] = None) -> str:
+def normalize_greeklish_query(
+    query: str,
+    vocab: Optional[Dict[str, str]] = None,
+    *,
+    ambiguous_keys: Optional[Iterable[str]] = None,
+) -> str:
     """Safely convert Greeklish tokens in pure or mixed Greek/Greeklish/English queries without corrupting IDs/paths."""
     if not query:
         return query
 
     vmap = vocab or {}
-    ambiguous_keys = getattr(vmap, "ambiguous_keys", frozenset())
+    blocked_keys = getattr(vmap, "ambiguous_keys", frozenset())
+    if ambiguous_keys is not None:
+        blocked_keys = blocked_keys | frozenset(ambiguous_keys)
     latin_words = [w.lower() for w in _LATIN_WORD_RE.findall(query)]
     if not latin_words:
         return query
@@ -469,7 +479,7 @@ def normalize_greeklish_query(query: str, vocab: Optional[Dict[str, str]] = None
             continue
         key = greek_phonetic_key(transliterate_greeklish_word(word))
         canonical = vmap.get(key)
-        if canonical is None and "x" in word and key not in ambiguous_keys:
+        if canonical is None and "x" in word and key not in blocked_keys:
             # Greeklish x can also be χ. Keep the existing ξ reading unless only χ
             # matches an unambiguous word in the caller's authorized vocabulary.
             canonical = vmap.get(greek_phonetic_key(transliterate_greeklish_word(word.replace("x", "ch"))))
