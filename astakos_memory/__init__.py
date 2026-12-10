@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import contextvars
 from dataclasses import dataclass
 import json
 import logging
@@ -10,7 +11,7 @@ import os
 from pathlib import Path
 import sys
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .authz import (
     AccessContext,
@@ -61,6 +62,16 @@ except ModuleNotFoundError as _imp_err:
         def initialize(self, session_id: str, **kwargs) -> None: ...
         @abstractmethod
         def get_tool_schemas(self) -> list[dict[str, Any]]: ...
+
+
+_UNSET: Any = object()
+
+
+@dataclass
+class _TurnSlot:
+    """Immutable per-turn AccessContext paired with isolated recall status."""
+    ctx: AccessContext
+    recall_status: Optional[RecallStatus] = None
 
 
 def _schema(name: str, description: str, properties: Dict[str, Any], required: tuple = ()) -> Dict[str, Any]:
@@ -167,10 +178,16 @@ class AstakosMemoryProvider(MemoryProvider):
         self._embedder: Optional[Embedder] = None
         self._owns_embedder = False
         self._ctx: Optional[AccessContext] = None
+        self._init_user_id: str = ""
         self._default_visibility: str = "global"
         self._last_recall_status: Optional[RecallStatus] = None
+        self._turn_slot_var: contextvars.ContextVar[Optional[_TurnSlot]] = contextvars.ContextVar(
+            f"astakos_turn_slot_{id(self)}",
+            default=None,
+        )
         self._hermes_home: Optional[Path] = None
-        self._previous_assistant_by_session: Dict[str, str] = {}
+        self._previous_assistant_by_identity: Dict[Tuple[str, str, str], str] = {}
+        self._last_session_user: Dict[Tuple[str, str], str] = {}
         self._session_flags: Dict[str, Any] = {}
 
     @property
@@ -200,17 +217,21 @@ class AstakosMemoryProvider(MemoryProvider):
         agent_id = str(kwargs.get("agent_identity") or "primary").strip()
         user_id = str(kwargs.get("user_id") or kwargs.get("user_id_alt") or "").strip()
         actual_sid = str(session_id or "").strip()
+        is_multiplexed = bool(kwargs.get("is_multiplexed", False))
+        # Preserve initialization-bound identity ONLY for explicitly single-user contexts
+        self._init_user_id = "" if is_multiplexed else user_id
+        eff_init_uid = "" if is_multiplexed else user_id
 
         self._ctx = AccessContext(
             profile_id=prof_id,
             agent_identity=agent_id,
-            user_id=user_id,
+            user_id=eff_init_uid,
             session_id=actual_sid,
             gateway_session_key=gsk,
             origin_channel=platform,
             verified_channel=resolve_verified_channel(platform, gsk),
             agent_context=agent_ctx,
-            is_multiplexed=bool(kwargs.get("is_multiplexed", False)),
+            is_multiplexed=is_multiplexed,
         )
         self._default_visibility = normalize_visibility(kwargs.get("default_visibility"), kwargs.get("default_scope"))
 
@@ -252,19 +273,70 @@ class AstakosMemoryProvider(MemoryProvider):
         self._curator = AstakosCurator(self._store, llm_fn=kwargs.get("llm_fn"), config=curator_cfg)
         self._closed = False
         self._last_recall_status = None
+        self._turn_slot_var.set(None)
         self._session_flags = {
             "resumed": bool(kwargs.get("resumed", False)),
             "message_count": int(kwargs.get("message_count", 0) or 0),
             "parent_session_id": str(kwargs.get("parent_session_id") or ""),
         }
 
-    def _turn_ctx(self, *, session_id: str = "", turn_author: Optional[Dict[str, Any]] = None) -> AccessContext:
+    def _turn_ctx(
+        self,
+        *,
+        session_id: str = "",
+        turn_author: Any = _UNSET,
+        author_id: Any = _UNSET,
+        caller_gsk: Any = _UNSET,
+        platform: Any = _UNSET,
+    ) -> AccessContext:
         assert self._ctx is not None
-        sid = str(session_id or "").strip() or self._ctx.session_id
-        uid = self._ctx.user_id
-        if isinstance(turn_author, dict) and turn_author.get("id") is not None:
-            uid = str(turn_author.get("id") or "").strip()
-        return self._ctx.with_turn(session_id=sid, user_id=uid)
+        base = self._ctx
+        init_uid = self._init_user_id
+        slot = self._turn_slot_var.get()
+        slot_ctx = slot.ctx if (slot is not None and slot.ctx.profile_id == base.profile_id) else None
+        origin = slot_ctx or base
+
+        req_sid = str(session_id or "").strip()
+        sid = req_sid or origin.session_id or base.session_id
+
+        req_gsk = "" if caller_gsk is _UNSET or caller_gsk is None else str(caller_gsk).strip()
+        gsk = req_gsk or origin.gateway_session_key
+
+        req_plat = "" if platform is _UNSET or platform is None else str(platform).strip().lower()
+        plat = req_plat or origin.origin_channel
+
+        if turn_author is not _UNSET:
+            if isinstance(turn_author, dict) and str(turn_author.get("id") or "").strip():
+                uid = str(turn_author.get("id") or "").strip()
+            elif base.is_multiplexed or not init_uid:
+                uid = ""
+            else:
+                uid = init_uid
+        elif author_id is not _UNSET:
+            clean_aid = str(author_id).strip() if author_id is not None else ""
+            if clean_aid:
+                uid = clean_aid
+            elif base.is_multiplexed or not init_uid:
+                uid = ""
+            else:
+                uid = init_uid
+        elif slot_ctx is not None:
+            sid_conflict = bool(req_sid and slot_ctx.session_id and req_sid != slot_ctx.session_id)
+            gsk_conflict = bool(req_gsk and slot_ctx.gateway_session_key and req_gsk != slot_ctx.gateway_session_key)
+            if base.is_multiplexed and (sid_conflict or gsk_conflict):
+                uid = ""
+            else:
+                uid = slot_ctx.user_id
+        else:
+            uid = "" if base.is_multiplexed else init_uid
+
+        return origin.with_turn(session_id=sid, user_id=uid, caller_gsk=gsk, origin_channel=plat)
+
+    def _clear_session_prev_assistant(self, profile_id: str, session_id: str) -> None:
+        keys = [k for k in self._previous_assistant_by_identity if k[0] == profile_id and k[1] == session_id]
+        for k in keys:
+            self._previous_assistant_by_identity.pop(k, None)
+        self._last_session_user.pop((profile_id, session_id), None)
 
     def identity_signature(self) -> Dict[str, Any]:
         if self._ctx is None:
@@ -316,22 +388,54 @@ class AstakosMemoryProvider(MemoryProvider):
         )
 
     def recall_status(self) -> Optional[RecallStatus]:
-        return self._last_recall_status
+        slot = self._turn_slot_var.get()
+        if slot is not None:
+            return slot.recall_status
+        with self._lock:
+            if self._ctx is not None and self._ctx.is_multiplexed:
+                return None
+            return self._last_recall_status
 
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
         del turn_number, message
-        if self._closed or self._ctx is None:
-            return
         with self._lock:
-            plat = str(kwargs.get("platform") or self._ctx.origin_channel or "").strip().lower()
-            aid = kwargs.get("author_id")
-            uid = str(aid).strip() if aid is not None else self._ctx.user_id
-            gsk = str(kwargs.get("caller_gsk") or self._ctx.gateway_session_key or "").strip()
-            self._ctx = self._ctx.with_turn(user_id=uid, caller_gsk=gsk, origin_channel=plat)
+            if self._closed or self._ctx is None:
+                return
+            base = self._ctx
+            init_uid = self._init_user_id
+
+        plat = str(kwargs.get("platform") or base.origin_channel or "").strip().lower()
+        aid = kwargs.get("author_id")
+        clean_aid = str(aid).strip() if aid is not None else ""
+        if clean_aid:
+            uid = clean_aid
+        elif base.is_multiplexed or not init_uid:
+            uid = ""
+        else:
+            uid = init_uid
+        gsk = str(kwargs.get("caller_gsk") or base.gateway_session_key or "").strip()
+        sid = str(kwargs.get("session_id") or base.session_id or "").strip()
+
+        turn_ctx = base.with_turn(session_id=sid, user_id=uid, caller_gsk=gsk, origin_channel=plat)
+        prev_slot = self._turn_slot_var.get()
+        self._turn_slot_var.set(_TurnSlot(ctx=turn_ctx))
+
+        if not uid or (
+            prev_slot is not None
+            and prev_slot.ctx.session_id == sid
+            and prev_slot.ctx.user_id
+            and prev_slot.ctx.user_id != uid
+        ):
+            with self._lock:
+                self._clear_session_prev_assistant(base.profile_id, sid)
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
+        slot = self._turn_slot_var.get()
         with self._lock:
-            self._last_recall_status = None
+            if slot is not None:
+                slot.recall_status = None
+            elif not (self._ctx and self._ctx.is_multiplexed):
+                self._last_recall_status = None
             if self._closed or not self._store or not self._ctx or not self._ctx.is_primary_context:
                 return ""
             tctx = self._turn_ctx(session_id=session_id)
@@ -358,8 +462,12 @@ class AstakosMemoryProvider(MemoryProvider):
             return ""
 
         self._store.mark_recalled([f["id"] for f in selected], ctx=tctx)
-        with self._lock:
-            self._last_recall_status = RecallStatus("Astakos Memory", len(selected), glyph="🦞")
+        status = RecallStatus("Astakos Memory", len(selected), glyph="🦞")
+        if slot is not None:
+            slot.recall_status = status
+        elif not tctx.is_multiplexed:
+            with self._lock:
+                self._last_recall_status = status
 
         lines = ["## Astakos Memory"]
         for f in selected:
@@ -385,19 +493,26 @@ class AstakosMemoryProvider(MemoryProvider):
     ) -> None:
         """Runs serialized inside Hermes's MemoryManager worker (no unbounded ad-hoc threads)."""
         del messages
-        with self._lock:
-            if self._closed or not self._curator or not self._ctx or not self._ctx.is_primary_context:
-                return
-            tctx = self._turn_ctx(session_id=session_id, turn_author=turn_author)
-            prev_asst = self._previous_assistant_by_session.get(tctx.session_id, "")
-            self._previous_assistant_by_session[tctx.session_id] = str(assistant_content or "")[:800]
-
+        raw_user = str(user_content or "")
+        raw_asst = str(assistant_content or "")
+        turn_has_secret = contains_secret(raw_user) or contains_secret(raw_asst)
         with self._write_lock:
             with self._lock:
-                if self._closed or self._curator is None:
+                if self._closed or not self._curator or not self._ctx or not self._ctx.is_primary_context:
                     return
+                tctx = self._turn_ctx(session_id=session_id, turn_author=turn_author)
+                sess_key = (tctx.profile_id, tctx.session_id)
+                ident_key = (*sess_key, tctx.user_id)
+                if not tctx.user_id or self._last_session_user.get(sess_key) != tctx.user_id:
+                    self._clear_session_prev_assistant(*sess_key)
+                prev_asst = self._previous_assistant_by_identity.pop(ident_key, "")
+                if contains_secret(prev_asst):
+                    prev_asst = ""
+                if tctx.user_id:
+                    self._last_session_user[sess_key] = tctx.user_id
+                curator = self._curator
             try:
-                self._curator.curate_turn(
+                result = curator.curate_turn(
                     user_content,
                     assistant_content,
                     ctx=tctx,
@@ -407,6 +522,11 @@ class AstakosMemoryProvider(MemoryProvider):
                 )
             except Exception as exc:
                 logger.warning("Astakos sync_turn error: %s", type(exc).__name__)
+                return
+            if tctx.user_id and not turn_has_secret and result.get("status") in {"curated", "skipped"}:
+                with self._lock:
+                    if self._last_session_user.get(sess_key) == tctx.user_id:
+                        self._previous_assistant_by_identity[ident_key] = raw_asst[:800]
 
     def on_session_switch(
         self,
@@ -422,22 +542,25 @@ class AstakosMemoryProvider(MemoryProvider):
             if self._closed or self._ctx is None:
                 return
             old_sid = self._ctx.session_id
-            if reset and old_sid:
-                self._previous_assistant_by_session.pop(old_sid, None)
-            if rewound and old_sid:
-                self._previous_assistant_by_session.pop(old_sid, None)
-            self._ctx = self._ctx.with_turn(session_id=str(new_session_id or old_sid).strip())
+            if (reset or rewound) and old_sid:
+                self._clear_session_prev_assistant(self._ctx.profile_id, old_sid)
+            reset_uid = self._init_user_id if (not self._ctx.is_multiplexed and self._init_user_id) else ""
+            self._ctx = self._ctx.with_turn(session_id=str(new_session_id or old_sid).strip(), user_id=reset_uid)
             self._session_flags = {
                 "parent_session_id": str(parent_session_id or ""),
                 "reset": bool(reset),
                 "rewound": bool(rewound),
             }
             self._last_recall_status = None
+            self._turn_slot_var.set(None)
 
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
         del messages
         with self._lock:
+            if self._ctx is not None:
+                self._clear_session_prev_assistant(self._ctx.profile_id, self._ctx.session_id)
             self._last_recall_status = None
+            self._turn_slot_var.set(None)
 
     def on_pre_compress(self, messages: list[dict[str, Any]], **kwargs) -> str:
         del kwargs
@@ -468,7 +591,12 @@ class AstakosMemoryProvider(MemoryProvider):
             if caller_home and canonical_profile_id(caller_home) != self._ctx.profile_id:
                 return json.dumps({"error": "Cross-profile memory tool call denied"})
             # NEVER allow LLM tool args to switch session_id to an arbitrary foreign session!
-            tctx = self._turn_ctx()
+            tctx = self._turn_ctx(
+                caller_gsk=kwargs["caller_gsk"] if "caller_gsk" in kwargs else _UNSET,
+                author_id=kwargs["author_id"] if "author_id" in kwargs else _UNSET,
+                turn_author=kwargs["turn_author"] if "turn_author" in kwargs else _UNSET,
+                platform=kwargs["platform"] if "platform" in kwargs else _UNSET,
+            )
 
         if tool_name == "astakos_remember":
             content = str(args.get("content") or "").strip()
@@ -492,9 +620,21 @@ class AstakosMemoryProvider(MemoryProvider):
                 if replaces_id or (slot_key and args.get("replaces_id") is not None):
                     res = self._store.update_fact(content, replaces_id=replaces_id, **common)
                 elif slot_key and self._store.history(ctx=tctx, slot_key=slot_key, limit=1):
-                    # Try update ONLY when caller has an active matching slot; otherwise add
-                    active_slot = [f for f in self._store.list_active(ctx=tctx) if f.get("slot_key") == slot_key]
-                    if active_slot and str(args.get("memory_type") or "fact") not in {"event", "preference", "temporary_state"}:
+                    req_mtype = str(args.get("memory_type") or "fact").strip().lower()
+                    req_ch = args.get("applicable_channel")
+                    ch_clean = str(req_ch).strip().lower() if isinstance(req_ch, str) and req_ch.strip() else None
+                    active_slot = [
+                        f for f in self._store.list_active(ctx=tctx)
+                        if f.get("slot_key") == slot_key
+                        and f.get("memory_type") not in {"event", "preference", "temporary_state", "relationship"}
+                        and f.get("relation_type") not in {"follow_up", "state_update", "temporary_state"}
+                        and str(f.get("owner_user_id") or "") == tctx.user_id
+                        and normalize_visibility(f.get("visibility"), f.get("scope")) == req_vis
+                        and (ch_clean is None or (f.get("applicable_channel") or None) == ch_clean)
+                    ]
+                    if len(active_slot) == 1 and req_mtype not in {"event", "preference", "temporary_state", "relationship"}:
+                        res = self._store.update_fact(content, replaces_id=active_slot[0]["id"], **common)
+                    elif active_slot and req_mtype not in {"event", "preference", "temporary_state", "relationship"}:
                         res = self._store.update_fact(content, **common)
                     else:
                         res = self._store.add_fact(content, **common)
@@ -599,6 +739,7 @@ class AstakosMemoryProvider(MemoryProvider):
         with self._write_lock:
             with self._lock:
                 self._closed = True
+                self._turn_slot_var.set(None)
                 if self._store is not None:
                     self._store.close()
                     self._store = None
