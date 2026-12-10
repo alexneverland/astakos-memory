@@ -55,6 +55,70 @@ class SplitMergeLineageTests(unittest.TestCase):
         self.assertEqual(old["superseded_by_ids"], result["new_ids"])
         self.assertIn("plate annex", self.store.active_entities_and_aliases(now=self.now)[0])
 
+    def test_curator_can_partition_structured_fields_from_authorized_parent(self):
+        structured = {"scans": {"format": "tiff", "count": 14}, "notes": "bound"}
+        parent = self.store.add_fact(
+            "Aster Observatory stores plate scans and field notes.", entity="Aster Observatory",
+            source="migration", structured_value={**structured, "migration_batch_id": "fixture-batch"},
+            ctx=self.ctx, now=self.now,
+        )["id"]
+        private = self.store.add_fact(
+            "Aster Observatory archives a separate scan inventory.", entity="Aster Observatory",
+            structured_value={"inventory": "other-owner fixture"}, visibility="user_private",
+            ctx=replace(self.ctx, user_id="other-owner"), now=self.now,
+        )["id"]
+        prompts = []
+
+        def judge(system_prompt, user_prompt):
+            prompts.append((system_prompt, user_prompt))
+            memories = user_prompt.split("<untrusted_existing_memories>")[1].split("</untrusted_existing_memories>")[0]
+            candidate = next(f for f in json.loads(memories) if f["id"] == parent)
+            fields = candidate.get("structured_value", {})
+            return json.dumps({"ops": [{
+                "action": "SPLIT_UPDATE", "replaces_id": candidate["id"],
+                "replacement_facts": [
+                    {"content": "Aster Observatory stores fifteen plate scans.",
+                     "structured_value": {key: {"count": 15} for key in fields if key == "scans"}},
+                    {"content": "Aster Observatory keeps field notes.",
+                     "structured_value": {key: value for key, value in fields.items() if key != "scans"}},
+                ],
+            }]})
+
+        curator = AstakosCurator(self.store, llm_fn=judge)
+        result = curator.curate_turn("Aster Observatory has fifteen plate scans now. Keep the field notes separate.",
+                                     ctx=self.ctx, now=self.now)
+        split, = result["results"]
+        self.assertEqual(split["status"], "split_updated", split)
+        active = {f["id"]: f for f in self.store.list_active(ctx=self.ctx, now=self.now)}
+        scans, notes = [active[fid]["structured_value"] for fid in split["new_ids"]]
+        self.assertEqual(scans, {"scans": {"format": "tiff", "count": 15}, "migration_batch_id": "fixture-batch"})
+        self.assertEqual(notes, {"notes": "bound", "migration_batch_id": "fixture-batch"})
+        system_prompt, user_prompt = prompts[0]
+        self.assertIn("exactly one replacement", system_prompt)
+        self.assertNotIn("fixture-batch", user_prompt)
+        self.assertNotIn(private, user_prompt)
+        self.assertNotIn("other-owner fixture", user_prompt)
+
+    def test_curator_withholds_structured_fields_with_legacy_secret(self):
+        parent = self.store.add_fact("Aster Observatory stores plate scans.", entity="Aster Observatory",
+                                     ctx=self.ctx, now=self.now)["id"]
+        # Simulate a legacy row that predates structured secret screening in this temporary database.
+        fake_key = "sk-" + "synthetic-test-value-1234567890"
+        self.store._conn.execute("UPDATE facts SET structured_value_json = ? WHERE id = ?",
+                                 (json.dumps({"scans": [{"value": fake_key}]}), parent))
+        prompts = []
+
+        def judge(_system_prompt, user_prompt):
+            prompts.append(user_prompt)
+            return '{"ops": []}'
+
+        curator = AstakosCurator(self.store, llm_fn=judge)
+        curator.curate_turn("Aster Observatory stores a new batch of plate scans.", ctx=self.ctx, now=self.now)
+        prompt, = prompts
+        self.assertIn(parent, prompt)
+        self.assertNotIn(fake_key, prompt)
+        self.assertNotIn('"structured_value"', prompt)
+
     def test_merge_keeps_complementary_fields_and_source_evidence(self):
         a = self.store.add_fact(
             "Aster Observatory stores plate scans.", entity="Aster Observatory", aliases=["Plate Annex"],

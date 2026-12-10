@@ -76,6 +76,9 @@ Allowed JSON keys per op (use ONLY these keys; NEVER emit "fact", "origin_channe
 
 Strict rules:
 - Put one self-contained statement in "content" per ADD, UPDATE, MERGE, or replacement. Do not mix a dated event with a hypothetical outcome.
+- For a SPLIT_UPDATE with multiple replacements, assign every top-level key from the parent's
+  "structured_value" to exactly one replacement's "structured_value". Copy unchanged values and update
+  changed values in the relevant replacement. Internal migration metadata is carried over automatically.
 - Brief states such as being home alone today use "temporary_state", with an absolute observation date in "content"
   and an ISO 8601 "valid_until" if the user gives a cutoff. Dated one-off events use "event". Never treat today's state as permanent.
 - Never identify an episode by slot, topic, or similarity alone. Separate bookings get separate ADDs.
@@ -492,8 +495,9 @@ class AstakosCurator:
         candidate_by_id = {f["id"]: f for f in candidates}
         allowed_ids = set(candidate_by_id)
 
-        existing_block = [
-            {
+        existing_block = []
+        for f in candidates:
+            entry = {
                 "id": f["id"],
                 "revision": f.get("revision", 1),
                 "slot_key": f["slot_key"],
@@ -504,8 +508,12 @@ class AstakosCurator:
                 "applicable_channel": f["applicable_channel"],
                 "content": redact_secrets(f["content"]),
             }
-            for f in candidates
-        ]
+            structured = f.get("structured_value")
+            if isinstance(structured, dict):
+                fields = {key: value for key, value in structured.items() if key != "migration_batch_id"}
+                if fields and not payload_contains_secret(fields):
+                    entry["structured_value"] = fields
+            existing_block.append(entry)
 
         safe_user = redact_secrets(user_text or "")[: self.config.max_user_chars]
         safe_asst = redact_secrets(assistant_text or "")[: self.config.max_assistant_chars]
