@@ -59,12 +59,6 @@ _SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("oauth_token_kv", re.compile(r"\b(?:oauth|access|refresh|session)_token\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{12,}", re.I)),
 )
 
-_SECRET_FIELD_NAMES = frozenset({
-    "password", "passwd", "pwd", "passphrase", "pin", "pincode", "accesspin", "devicepin", "unlockpin",
-    "κωδικος", "κωδικοςπροσβασης", "apikey", "secretkey", "clientsecret", "privatekey", "authtoken",
-    "accesstoken", "refreshtoken", "sessiontoken", "oauthtoken",
-})
-
 _TRIVIAL_EL_EN_RE = re.compile(
     r"^(?:ναι|οχι|όχι|οκ|ενταξει|εντάξει|ευχαριστω|ευχαριστώ|καλημερα|καλημέρα|καλησπερα|καλησπέρα|γεια|"
     r"μπραβο|μπράβο|τελεια|τέλεια|συνεχισε|συνέχισε|προχωρα|προχώρα|εγινε|έγινε|"
@@ -170,6 +164,15 @@ def fold_greek(text: str) -> str:
     return stripped.replace("ς", "σ")
 
 
+def _normalize_secret_field_name(name: str) -> str:
+    return re.sub(r"[\s_-]+", "", fold_greek(name))
+
+
+_SECRET_FIELD_NAMES = frozenset(map(_normalize_secret_field_name, (
+    "password", "passwd", "pwd", "passphrase", "pin", "pin code", "access PIN", "device PIN", "unlock PIN",
+    "κωδικός", "κωδικός πρόσβασης", "API key", "secret key", "client secret", "private key", "auth token",
+    "access token", "refresh token", "session token", "OAuth token",
+)))
 
 _DAY_WORDS = (
     (re.compile(r"\b(?:χτεσ|χθεσ|xtes|xthes|yesterday)\b"), -1),
@@ -298,8 +301,7 @@ def payload_contains_secret(obj: Any) -> bool:
     if isinstance(obj, dict):
         for key, value in obj.items():
             if isinstance(key, str) and value is not None and not isinstance(value, bool) and value != "":
-                normalized_key = re.sub(r"[\s_-]+", "", fold_greek(key))
-                if normalized_key in _SECRET_FIELD_NAMES:
+                if _normalize_secret_field_name(key) in _SECRET_FIELD_NAMES:
                     return True
             if payload_contains_secret(key) or payload_contains_secret(value):
                 return True

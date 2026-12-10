@@ -117,16 +117,16 @@ class SplitMergeLineageTests(unittest.TestCase):
             self.assertNotIn("other-owner fixture", prompt)
 
     def test_curator_withholds_structured_fields_with_legacy_secret(self):
-        unsafe_fields = {"scans": [{"Access PIN": 9462}]}
         content = "Aster Observatory stores plate scans and field notes."
-        rejected = self.store.add_fact(content, structured_value=unsafe_fields, ctx=self.ctx, now=self.now)
-        self.assertEqual(rejected.get("reason"), "secret_detected")
         parent = self.store.add_fact(content, entity="Aster Observatory", ctx=self.ctx, now=self.now)["id"]
 
         fake_key = "sk-" + "synthetic-test-value-1234567890"
-        cases = [("numeric PIN", unsafe_fields, "9462"), ("API key", {"scans": [{"value": fake_key}]}, fake_key)]
-        for secret_type, fields, secret in cases:
-            with self.subTest(secret_type=secret_type):
+        cases = [("Access PIN", 9462), ("κωδικός", 9462), ("κωδικός πρόσβασης", 9462), ("value", fake_key)]
+        for field_name, secret in cases:
+            with self.subTest(field_name=field_name):
+                fields = {"scans": [{field_name: secret}]}
+                rejected = self.store.add_fact(content, structured_value=fields, ctx=self.ctx, now=self.now)
+                self.assertEqual(rejected.get("reason"), "secret_detected")
                 # Insert an old row into the temporary fixture database, bypassing current write checks.
                 self.store._conn.execute("UPDATE facts SET structured_value_json = ? WHERE id = ?",
                                          (json.dumps(fields), parent))
@@ -143,7 +143,7 @@ class SplitMergeLineageTests(unittest.TestCase):
                                              ctx=self.ctx, now=self.now)
                 prompt, = prompts
                 self.assertIn(parent, prompt)
-                self.assertNotIn(secret, prompt)
+                self.assertNotIn(str(secret), prompt)
                 self.assertNotIn('"structured_value"', prompt)
                 self.assertEqual(result["results"][0]["reason"], "split_requires_structured_partition")
                 single = self.store.split_update_fact(parent, [{"content": "Aster keeps both records."}],
