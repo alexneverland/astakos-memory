@@ -1703,6 +1703,12 @@ class CodexP1RegressionTests(unittest.TestCase):
             self.assertNotIn("7443", provider.prefetch("Ποια θύρα χρησιμοποιεί ο server Orion;"))
         self.assertEqual(desktop._turn_ctx(caller_gsk="agent:main:telegram:dm:foreign").user_id, "")
         self.assertEqual(desktop._turn_ctx(turn_author={"id": "local-actor", "is_bot": True}).user_id, "")
+        unidentified = start("telegram", None)
+        result = json.loads(unidentified.handle_tool_call("astakos_remember", {"content": "Unidentified write"}))
+        self.assertEqual(result["reason"], "missing_trusted_author")
+        with patch.object(unidentified._curator, "curate_turn") as curate:
+            unidentified.sync_turn("Unidentified message", "Response", turn_author=None)
+        curate.assert_not_called()
         self.assertNotIn("owner_links", desktop.read_config_fields(str(self.hermes_home))["values"])
         desktop.save_config({"local_files_only": True}, str(self.hermes_home))
         self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["owner_links"], links)

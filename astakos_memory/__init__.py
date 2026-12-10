@@ -549,6 +549,9 @@ class AstakosMemoryProvider(MemoryProvider):
                 tctx = self._turn_ctx(session_id=session_id, turn_author=turn_author)
                 sess_key = (tctx.profile_id, tctx.session_id)
                 ident_key = (*sess_key, tctx.user_id)
+                if self._linked_owners and not tctx.user_id:
+                    self._clear_session_prev_assistant(*sess_key)
+                    return
                 if not tctx.user_id or self._last_session_user.get(sess_key) != tctx.user_id:
                     self._clear_session_prev_assistant(*sess_key)
                 prev_asst = self._previous_assistant_by_identity.pop(ident_key, "")
@@ -643,6 +646,11 @@ class AstakosMemoryProvider(MemoryProvider):
                 turn_author=kwargs["turn_author"] if "turn_author" in kwargs else _UNSET,
                 platform=kwargs["platform"] if "platform" in kwargs else _UNSET,
             )
+
+        if self._linked_owners and not tctx.user_id and tool_name in {
+            "astakos_remember", "astakos_forget", "astakos_merge", "astakos_archive_stale"
+        }:
+            return json.dumps({"status": "rejected", "reason": "missing_trusted_author"})
 
         if tool_name == "astakos_remember":
             content = str(args.get("content") or "").strip()
