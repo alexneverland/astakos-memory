@@ -1011,33 +1011,66 @@ class AstakosStore:
                     (now_iso, slot_key, *params),
                 ).fetchall()
                 cand_dicts = [self._row_to_dict(r) for r in rows]
-                if cand_dicts:
-                    compatible = cand_dicts
-                    if applicable_channel is not None and not allow_channel_change:
-                        req_ch = applicable_channel.strip().lower() or None
-                        ch_matched = [c for c in compatible if (c.get("applicable_channel") or None) == req_ch]
-                        if ch_matched:
-                            compatible = ch_matched
-                    if (visibility is not None or scope is not None) and not allow_visibility_expansion:
-                        req_vis_filter = normalize_visibility(visibility, scope)
-                        vis_matched = [
-                            c for c in compatible
-                            if normalize_visibility(c.get("visibility"), c.get("scope")) == req_vis_filter
-                        ]
-                        if vis_matched:
-                            compatible = vis_matched
-                    if len(compatible) > 1:
-                        return {
-                            "status": "rejected",
-                            "reason": "ambiguous_slot_target",
-                            "candidate_count": len(compatible),
-                        }
-                    only_t = compatible[0]
-                    only_mtype = str(only_t.get("memory_type") or "fact").strip().lower()
-                    only_rel = str(only_t.get("relation_type") or "").strip().lower()
-                    if only_mtype in _MULTI_VALUE_TYPES or only_rel in _EPISODIC_RELATION_TYPES:
-                        return {"status": "rejected", "reason": "non_canonical_slot_requires_replaces_id"}
-                    targets.append(only_t)
+                if not cand_dicts:
+                    return {"status": "rejected", "reason": "target_not_found_or_unauthorized"}
+
+                canonical_cands = [
+                    c for c in cand_dicts
+                    if str(c.get("memory_type") or "fact").strip().lower() not in _MULTI_VALUE_TYPES
+                    and str(c.get("relation_type") or "").strip().lower() not in _EPISODIC_RELATION_TYPES
+                ]
+                if not canonical_cands:
+                    return {"status": "rejected", "reason": "non_canonical_slot_requires_replaces_id"}
+
+                compatible = canonical_cands
+                if applicable_channel is not None and not allow_channel_change:
+                    req_ch = applicable_channel.strip().lower() or None
+                    compatible = [c for c in compatible if (c.get("applicable_channel") or None) == req_ch]
+                if (visibility is not None or scope is not None) and not allow_visibility_expansion:
+                    req_vis_filter = normalize_visibility(visibility, scope)
+                    compatible = [
+                        c for c in compatible
+                        if normalize_visibility(c.get("visibility"), c.get("scope")) == req_vis_filter
+                        and (req_vis_filter != "session" or str(c.get("session_id") or "") == eff_ctx.session_id)
+                    ]
+
+                req_vis = normalize_visibility(visibility, scope) if (visibility is not None or scope is not None) else None
+                if not compatible:
+                    if len(canonical_cands) == 1:
+                        only_c = canonical_cands[0]
+                        ok_m, m_reason = can_mutate_target(
+                            eff_ctx, only_c, new_visibility=req_vis, allow_visibility_expansion=allow_visibility_expansion
+                        )
+                        if not ok_m:
+                            return {"status": "rejected", "reason": m_reason}
+                        if applicable_channel is not None and not allow_channel_change:
+                            if (only_c.get("applicable_channel") or None) != (applicable_channel.strip().lower() or None):
+                                return {"status": "rejected", "reason": "applicable_channel_change_denied"}
+                    return {"status": "rejected", "reason": "target_not_found_or_unauthorized"}
+
+                mutable: List[Dict[str, Any]] = []
+                last_deny_reason = ""
+                for c in compatible:
+                    ok_m, m_reason = can_mutate_target(
+                        eff_ctx, c, new_visibility=req_vis, allow_visibility_expansion=allow_visibility_expansion
+                    )
+                    if not ok_m:
+                        last_deny_reason = m_reason
+                        continue
+                    if vstate == "assistant_inferred" and c.get("verification_state") == "user_confirmed":
+                        last_deny_reason = "inferred_cannot_overwrite_user_confirmed"
+                        continue
+                    mutable.append(c)
+
+                if len(mutable) > 1:
+                    return {
+                        "status": "rejected",
+                        "reason": "ambiguous_slot_target",
+                        "candidate_count": len(mutable),
+                    }
+                if not mutable:
+                    return {"status": "rejected", "reason": last_deny_reason or "target_not_found_or_unauthorized"}
+                targets.append(mutable[0])
 
             if not targets:
                 # NEVER silently turn a failed UPDATE into ADD
