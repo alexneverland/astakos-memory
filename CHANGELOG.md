@@ -2,6 +2,12 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-beta.4] — 2026-12-10
+
+- Allow Greeklish `x` → `χ` vocabulary fallback in `normalize_greeklish_query` when the caller's authorized vocabulary unambiguously supports `χ` and the `ξ` reading is neither present nor ambiguous (`_PhoneticVocab` carrying `ambiguous_keys`, `.copy()`, optional `ambiguous_keys` argument, `ξ` precedence, and protected technical IDs).
+- Add a `+0.20` ranking boost in `AstakosStore.search_active` for authorized FTS candidates whose full multiword normalized `entity` appears in the Greeklish-normalized query (and not in raw tokens), while `strong_ids` retains precedence and `sql_retrieval_filter` authorization runs first.
+- Expand `tests/test_multilingual_retrieval.py` (113 tests total) with Telegram Greeklish recall, `x` → `χ` ambiguity/precedence/protected-ID safety, and strong-ID boost suppression regressions.
+
 ## [0.2.0-beta.3] — 2026-12-10
 
 - Version structured-only corrections and preserve omitted nested JSON fields. Reject invalid JSON shapes and make whole-object replacement explicit.

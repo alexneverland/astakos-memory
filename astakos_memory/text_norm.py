@@ -431,6 +431,17 @@ def is_greeklish_query(text: str) -> bool:
     return False
 
 
+class _PhoneticVocab(dict):
+    """Dict subclass carrying ambiguous phonetic keys that should block fallback disambiguation."""
+
+    def __init__(self, mapping: Dict[str, str], ambiguous_keys: Iterable[str] = ()) -> None:
+        super().__init__(mapping)
+        self.ambiguous_keys: frozenset[str] = frozenset(ambiguous_keys)
+
+    def copy(self) -> "_PhoneticVocab":
+        return _PhoneticVocab(self, ambiguous_keys=self.ambiguous_keys)
+
+
 def build_phonetic_vocab_from_texts(texts: Iterable[str]) -> Dict[str, str]:
     """Build unambiguous Greek phonetic-key -> canonical word map from allowed texts only."""
     forms_by_key: Dict[str, Dict[str, str]] = {}
@@ -439,25 +450,41 @@ def build_phonetic_vocab_from_texts(texts: Iterable[str]) -> Dict[str, str]:
             key = greek_phonetic_key(tok)
             if key:
                 forms_by_key.setdefault(key, {}).setdefault(fold_greek(tok), tok.lower())
-    return {k: next(iter(forms.values())) for k, forms in forms_by_key.items() if len(forms) == 1}
+    unambiguous = {k: next(iter(forms.values())) for k, forms in forms_by_key.items() if len(forms) == 1}
+    ambiguous = frozenset(k for k, forms in forms_by_key.items() if len(forms) > 1)
+    return _PhoneticVocab(unambiguous, ambiguous_keys=ambiguous)
 
 
-def normalize_greeklish_query(query: str, vocab: Optional[Dict[str, str]] = None) -> str:
+def normalize_greeklish_query(
+    query: str,
+    vocab: Optional[Dict[str, str]] = None,
+    *,
+    ambiguous_keys: Optional[Iterable[str]] = None,
+) -> str:
     """Safely convert Greeklish tokens in pure or mixed Greek/Greeklish/English queries without corrupting IDs/paths."""
     if not query:
         return query
 
     vmap = vocab or {}
+    blocked_keys = getattr(vmap, "ambiguous_keys", frozenset())
+    if ambiguous_keys is not None:
+        blocked_keys = blocked_keys | frozenset(ambiguous_keys)
     latin_words = [w.lower() for w in _LATIN_WORD_RE.findall(query)]
     if not latin_words:
         return query
     # Vocabulary evidence licenses only the matched token, not neighboring English words.
-    vocab_matches = {
-        w: vmap[key]
-        for w in latin_words
-        if len(w) >= 4 and w not in _GREEKLISH_KEEP_EN
-        and (key := greek_phonetic_key(transliterate_greeklish_word(w))) in vmap
-    }
+    vocab_matches = {}
+    for word in latin_words:
+        if len(word) < 4 or word in _GREEKLISH_KEEP_EN:
+            continue
+        key = greek_phonetic_key(transliterate_greeklish_word(word))
+        canonical = vmap.get(key)
+        if canonical is None and "x" in word and key not in blocked_keys:
+            # Greeklish x can also be χ. Keep the existing ξ reading unless only χ
+            # matches an unambiguous word in the caller's authorized vocabulary.
+            canonical = vmap.get(greek_phonetic_key(transliterate_greeklish_word(word.replace("x", "ch"))))
+        if canonical is not None:
+            vocab_matches[word] = canonical
     has_greek = bool(_GREEK_RANGE_RE.search(query))
     mixed_gl_articles = {"o", "i", "to", "ta", "oi", "tis", "tou", "ton", "tin", "me"}
     if not (vocab_matches or is_greeklish_query(query) or (has_greek and any(w in mixed_gl_articles for w in latin_words))):
