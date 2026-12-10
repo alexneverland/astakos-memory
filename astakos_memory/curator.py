@@ -77,8 +77,9 @@ Allowed JSON keys per op (use ONLY these keys; NEVER emit "fact", "origin_channe
 Strict rules:
 - Put one self-contained statement in "content" per ADD, UPDATE, MERGE, or replacement. Do not mix a dated event with a hypothetical outcome.
 - For a SPLIT_UPDATE with multiple replacements, assign every top-level key from the parent's
-  "structured_value" to exactly one replacement's "structured_value". Copy unchanged values and update
-  changed values in the relevant replacement. Internal migration metadata is carried over automatically.
+  "structured_value" to exactly one replacement's "structured_value" when those fields are supplied.
+  Propose the replacement statements even if structured fields are not yet shown. Internal migration
+  metadata is carried over automatically.
 - Brief states such as being home alone today use "temporary_state", with an absolute observation date in "content"
   and an ISO 8601 "valid_until" if the user gives a cutoff. Dated one-off events use "event". Never treat today's state as permanent.
 - Never identify an episode by slot, topic, or similarity alone. Separate bookings get separate ADDs.
@@ -443,6 +444,57 @@ class AstakosCurator:
                 return None, {"outcome": _classify_llm_exception(exc), "provider": "custom", "model": "custom", "latency_ms": ms}
         return invoke_hermes_aux_llm(_CURATOR_SYSTEM_PROMPT, user_prompt, config=self.config)
 
+    def _complete_split_partition(
+        self, replacements: List[Dict[str, Any]], parent: Dict[str, Any], ctx: AccessContext, now: datetime,
+    ) -> List[Dict[str, Any]]:
+        """Ask about unresolved fields only after the judge proposes a multi-child split."""
+        structured = parent.get("structured_value")
+        if len(replacements) < 2 or not isinstance(structured, dict):
+            return replacements
+        patches = [child.get("structured_value", {}) for child in replacements]
+        if any(not isinstance(patch, dict) for patch in patches):
+            return replacements
+        missing = {key: value for key, value in structured.items()
+                   if key != "migration_batch_id" and sum(key in patch for patch in patches) != 1}
+        if not missing or payload_contains_secret(missing):
+            return replacements
+
+        current = self.store._active_fact_by_id(parent["id"], ctx, now=now)
+        if current is None or current["revision"] != parent["revision"]:
+            return replacements
+
+        task = {
+            "parent_fields": missing,
+            "replacements": [
+                {"content": child["content"], "structured_value": {k: v for k, v in patch.items() if k in missing}}
+                for child, patch in zip(replacements, patches)
+            ],
+        }
+        prompt = (
+            "Complete only the structured field partition for an existing SPLIT_UPDATE proposal. "
+            "Return JSON {\"ops\": [...]} with one object per replacement in the same order. "
+            "Each object must contain only a structured_value object, empty if needed. "
+            "Assign each key in parent_fields to exactly one replacement. Copy its value unless the "
+            "replacement corrects it. Keep all other fields outside this response.\n\n"
+            f"<untrusted_existing_memories>\n{json.dumps(task, ensure_ascii=False)}\n</untrusted_existing_memories>"
+        )
+        raw, _ = self._call_judge(prompt)
+        assignments, _ = _parse_ops_json(raw) if raw is not None else (None, "")
+        if assignments is None or len(assignments) != len(replacements) or payload_contains_secret(assignments):
+            return replacements
+        partition = [item.get("structured_value") for item in assignments]
+        if any(set(item) != {"structured_value"} for item in assignments) or any(
+            not isinstance(fields, dict) or not fields.keys() <= missing.keys() for fields in partition
+        ):
+            return replacements
+        if any(sum(key in fields for fields in partition) != 1 for key in missing):
+            return replacements
+
+        return [
+            {**child, "structured_value": {**{k: v for k, v in patch.items() if k not in missing}, **fields}}
+            for child, patch, fields in zip(replacements, patches, partition)
+        ]
+
     def curate_turn(
         self,
         user_text: str,
@@ -495,9 +547,8 @@ class AstakosCurator:
         candidate_by_id = {f["id"]: f for f in candidates}
         allowed_ids = set(candidate_by_id)
 
-        existing_block = []
-        for f in candidates:
-            entry = {
+        existing_block = [
+            {
                 "id": f["id"],
                 "revision": f.get("revision", 1),
                 "slot_key": f["slot_key"],
@@ -508,12 +559,8 @@ class AstakosCurator:
                 "applicable_channel": f["applicable_channel"],
                 "content": redact_secrets(f["content"]),
             }
-            structured = f.get("structured_value")
-            if isinstance(structured, dict):
-                fields = {key: value for key, value in structured.items() if key != "migration_batch_id"}
-                if fields and not payload_contains_secret(fields):
-                    entry["structured_value"] = fields
-            existing_block.append(entry)
+            for f in candidates
+        ]
 
         safe_user = redact_secrets(user_text or "")[: self.config.max_user_chars]
         safe_asst = redact_secrets(assistant_text or "")[: self.config.max_assistant_chars]
@@ -636,7 +683,7 @@ class AstakosCurator:
                     continue
                 res = self.store.split_update_fact(
                     op["replaces_id"],
-                    op["replacement_facts"],
+                    self._complete_split_partition(op["replacement_facts"], target, eff_ctx, now),
                     ctx=eff_ctx,
                     expected_revision=target.get("revision"),
                     origin_channel=eff_ctx.origin_channel or origin_channel,

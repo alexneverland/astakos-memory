@@ -59,6 +59,12 @@ _SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("oauth_token_kv", re.compile(r"\b(?:oauth|access|refresh|session)_token\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{12,}", re.I)),
 )
 
+_SECRET_FIELD_NAMES = frozenset({
+    "password", "passwd", "pwd", "passphrase", "pin", "pincode", "accesspin", "devicepin", "unlockpin",
+    "κωδικος", "κωδικοςπροσβασης", "apikey", "secretkey", "clientsecret", "privatekey", "authtoken",
+    "accesstoken", "refreshtoken", "sessiontoken", "oauthtoken",
+})
+
 _TRIVIAL_EL_EN_RE = re.compile(
     r"^(?:ναι|οχι|όχι|οκ|ενταξει|εντάξει|ευχαριστω|ευχαριστώ|καλημερα|καλημέρα|καλησπερα|καλησπέρα|γεια|"
     r"μπραβο|μπράβο|τελεια|τέλεια|συνεχισε|συνέχισε|προχωρα|προχώρα|εγινε|έγινε|"
@@ -286,11 +292,18 @@ def redact_secrets(text: str) -> str:
 
 
 def payload_contains_secret(obj: Any) -> bool:
-    """Recursively check strings, dicts, and lists for embedded secrets."""
+    """Check nested values and recognize credentials supplied under a sensitive field name."""
     if isinstance(obj, str):
         return contains_secret(obj)
     if isinstance(obj, dict):
-        return any(payload_contains_secret(k) or payload_contains_secret(v) for k, v in obj.items())
+        for key, value in obj.items():
+            if isinstance(key, str) and value is not None and not isinstance(value, bool) and value != "":
+                normalized_key = re.sub(r"[\s_-]+", "", fold_greek(key))
+                if normalized_key in _SECRET_FIELD_NAMES:
+                    return True
+            if payload_contains_secret(key) or payload_contains_secret(value):
+                return True
+        return False
     if isinstance(obj, (list, tuple, set)):
         return any(payload_contains_secret(x) for x in obj)
     return False

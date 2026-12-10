@@ -1581,6 +1581,8 @@ class AstakosStore:
                     _overlay_split_fields({key: parent_fields[key] for key in patch if key in parent_fields}, patch)
                     for patch in patches
                 ]
+            if payload_contains_secret(child_fields):
+                return {"status": "rejected", "reason": "secret_detected"}
             if batch_id is not None:
                 for fields in child_fields:
                     fields["migration_batch_id"] = batch_id
