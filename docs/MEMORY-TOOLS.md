@@ -30,7 +30,7 @@ Soft-delete (`status='forgotten'`) a specific authorized fact ID with audit logg
 
 ## 4. `astakos_history`
 
-Inspect version history (`[ΕΝΕΡΓΟ]` active vs `[ΙΣΤΟΡΙΚΟ]` superseded/archived rows) for temporal auditing within the caller's authorized scope and verified transport channel.
+Inspect version history (`[ΕΝΕΡΓΟ]` active vs `[ΙΣΤΟΡΙΚΟ]` expired, superseded or archived rows) for temporal auditing within the caller's authorized scope and verified transport channel.
 
 - **Arguments**: `query`, `slot_key`, `entity`, `limit` *(1–20, default 8)*.
 

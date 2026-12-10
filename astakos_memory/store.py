@@ -37,6 +37,7 @@ from .text_norm import (
     fold_greek,
     folded_tokens,
     greek_stem,
+    memory_validity,
     normalize_greeklish_query,
     payload_contains_secret,
 )
@@ -63,7 +64,7 @@ def _utc_now(now: Optional[datetime] = None) -> str:
     dt = now or datetime.now(timezone.utc)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.isoformat()
+    return dt.astimezone(timezone.utc).isoformat()
 
 
 def canonical_entity_id(name: str) -> str:
@@ -844,6 +845,10 @@ class AstakosStore:
         mtype = str(memory_type or "fact").strip().lower()
         if mtype not in MEMORY_TYPES:
             mtype = "fact"
+        try:
+            mtype, valid_until = memory_validity(clean, mtype, valid_until, now=now, relation_type=relation_type)
+        except (ValueError, TypeError, OverflowError):
+            return {"status": "rejected", "reason": "invalid_valid_until"}
         vstate = str(verification_state or "user_confirmed").strip().lower()
         if vstate not in VERIFICATION_STATES:
             vstate = "user_confirmed"
@@ -1137,7 +1142,16 @@ class AstakosStore:
                     return {"status": "rejected", "reason": "inferred_cannot_overwrite_user_confirmed"}
 
             primary = targets[0]
-            if len(targets) == 1 and primary["content_folded"] == folded:
+            eff_mtype = (memory_type or primary.get("memory_type") or "fact").strip().lower()
+            if eff_mtype not in MEMORY_TYPES:
+                eff_mtype = "fact"
+            try:
+                eff_mtype, eff_until = memory_validity(
+                    clean, eff_mtype, valid_until if valid_until is not None else primary["valid_until"], now=now, relation_type=relation_type,
+                )
+            except (ValueError, TypeError, OverflowError):
+                return {"status": "rejected", "reason": "invalid_valid_until"}
+            if primary["content_folded"] == folded and primary["valid_until"] == eff_until:
                 self._log(conn, "NOOP_UNCHANGED", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=primary["id"], slot_key=slot_key or primary["slot_key"], reason="identical_content", source=source, ts=now_iso)
                 return {"status": "unchanged", "id": primary["id"], "revision": primary["revision"]}
 
@@ -1157,9 +1171,6 @@ class AstakosStore:
             eff_attr = attribute.strip() or primary.get("attribute") or ""
             eff_domain = domain.strip() or primary.get("domain") or ""
             eff_slot = slot_key.strip() or primary.get("slot_key") or ""
-            eff_mtype = (memory_type or primary.get("memory_type") or "fact").strip().lower()
-            if eff_mtype not in MEMORY_TYPES:
-                eff_mtype = "fact"
             eff_imp = max(0.0, min(1.0, float(primary["importance"] if importance is None else importance)))
             eff_conf = max(0.0, min(1.0, float(primary.get("confidence", 0.9) if confidence is None else confidence)))
             eff_owner = str(primary.get("owner_user_id") or eff_ctx.user_id or "")
@@ -1171,8 +1182,8 @@ class AstakosStore:
             # Supersede old target(s) FIRST so unique single-slot partial index stays satisfied
             for old_id in superseded_ids:
                 conn.execute(
-                    "UPDATE facts SET status = 'superseded', superseded_by = ?, superseded_by_ids_json = ?, valid_until = ?, updated_at = ? WHERE id = ?",
-                    (new_id, json.dumps([new_id]), now_iso, now_iso, old_id),
+                    "UPDATE facts SET status = 'superseded', superseded_by = ?, superseded_by_ids_json = ?, valid_until = MIN(COALESCE(valid_until, ?), ?), updated_at = ? WHERE id = ?",
+                    (new_id, json.dumps([new_id]), now_iso, now_iso, now_iso, old_id),
                 )
             self._retire_relationships_for_sources(conn, superseded_ids, new_status="superseded", now_iso=now_iso)
 
@@ -1196,7 +1207,7 @@ class AstakosStore:
                     json.dumps(struct_val or (primary.get("structured_value") or {}), ensure_ascii=False),
                     clean, folded, provenance_source, provenance_ref, vstate, eff_conf, eff_imp,
                     json.dumps(superseded_ids), next_rev,
-                    now_iso, now_iso, valid_until, relation_type.strip(),
+                    now_iso, now_iso, eff_until, relation_type.strip(),
                     json.dumps(list(state_markers), ensure_ascii=False),
                     vec_bytes, emb_model, now_iso, now_iso,
                 ),
@@ -1222,7 +1233,7 @@ class AstakosStore:
                 owner_user_id=eff_owner,
                 applicable_channel=eff_ch,
                 valid_from=now_iso,
-                valid_until=valid_until,
+                valid_until=eff_until,
                 now_iso=now_iso,
             )
             if isinstance(self.vector_backend, SqliteVecBackend):
@@ -1279,7 +1290,8 @@ class AstakosStore:
                 return {"status": "rejected", "reason": "stale_revision"}
 
             # Pre-validate EVERY replacement BEFORE any mutation
-            for item, _, _, _, _, _ in prepared:
+            term_limits = []
+            for item, clean, _, _, _, _ in prepared:
                 raw_vis = item.get("visibility") or item.get("scope")
                 child_vis = normalize_visibility(raw_vis) if raw_vis is not None else p_vis
                 ok_m, m_reason = can_mutate_target(
@@ -1287,6 +1299,16 @@ class AstakosStore:
                 )
                 if not ok_m:
                     return {"status": "rejected", "reason": m_reason}
+                requested_type = str(item.get("memory_type") or parent["memory_type"]).strip().lower()
+                if requested_type not in MEMORY_TYPES:
+                    requested_type = "fact"
+                try:
+                    term_limits.append(memory_validity(
+                        clean, requested_type, item.get("valid_until", parent["valid_until"]),
+                        now=now, relation_type=str(item.get("relation_type") or ""),
+                    ))
+                except (ValueError, TypeError, OverflowError):
+                    return {"status": "rejected", "reason": "invalid_valid_until"}
 
             next_rev = int(parent.get("revision") or 1) + 1
             new_ids = [uuid4().hex for _ in prepared]
@@ -1295,12 +1317,12 @@ class AstakosStore:
 
             # Supersede parent FIRST inside TX so single-slot unique index allows replacements cleanly
             conn.execute(
-                "UPDATE facts SET status = 'superseded', superseded_by = ?, superseded_by_ids_json = ?, valid_until = ?, updated_at = ? WHERE id = ?",
-                (new_ids[0], json.dumps(new_ids), now_iso, now_iso, replaces_id),
+                "UPDATE facts SET status = 'superseded', superseded_by = ?, superseded_by_ids_json = ?, valid_until = MIN(COALESCE(valid_until, ?), ?), updated_at = ? WHERE id = ?",
+                (new_ids[0], json.dumps(new_ids), now_iso, now_iso, now_iso, replaces_id),
             )
             self._retire_relationships_for_sources(conn, [replaces_id], new_status="superseded", now_iso=now_iso)
 
-            for new_id, (item, clean, folded, vec_bytes, emb_model, rels) in zip(new_ids, prepared):
+            for new_id, (item, clean, folded, vec_bytes, emb_model, rels), (eff_mtype, eff_vu) in zip(new_ids, prepared, term_limits):
                 raw_vis = item.get("visibility") or item.get("scope")
                 child_vis = normalize_visibility(raw_vis) if raw_vis is not None else p_vis
                 # Preserve restricted visibility and applicable_channel from parent unless missing on parent
@@ -1312,13 +1334,9 @@ class AstakosStore:
 
                 eff_entity = str(item.get("entity") or parent.get("entity") or "").strip()
                 eff_domain = str(item.get("domain") or parent.get("domain") or "").strip()
-                eff_mtype = str(item.get("memory_type") or parent.get("memory_type") or "fact").strip().lower()
-                if eff_mtype not in MEMORY_TYPES:
-                    eff_mtype = "fact"
                 eff_imp = max(0.0, min(1.0, float(item.get("importance", parent["importance"] or 0.85))))
                 eff_owner = str(parent.get("owner_user_id") or eff_ctx.user_id or "")
                 eff_sid = str(parent.get("session_id") or eff_ctx.session_id or "")
-                eff_vu = item.get("valid_until") if isinstance(item.get("valid_until"), str) else parent.get("valid_until")
                 markers = item.get("state_markers") if isinstance(item.get("state_markers"), list) else []
                 leg_scope = "global" if child_vis == "global" else "session"
 
@@ -1435,6 +1453,9 @@ class AstakosStore:
             dates = {_LITERAL_DATE_RE.search(s["content"]).group(0) for s in sources if _LITERAL_DATE_RE.search(s["content"])}
             if len(dates) > 1 or any(s.get("memory_type") == "event" for s in sources):
                 return {"status": "rejected", "reason": "cannot_merge_distinct_events"}
+            if any(row["valid_until"] or row["memory_type"] == "temporary_state" for row in sources):
+                return {"status": "rejected", "reason": "cannot_merge_time_limited_facts"}
+
             neg_flags = {extract_comparison_signals(s["content"])["negated"] for s in sources}
             if len(neg_flags) > 1:
                 return {"status": "rejected", "reason": "conflicting_polarity_in_merge"}

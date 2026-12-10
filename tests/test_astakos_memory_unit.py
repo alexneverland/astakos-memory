@@ -118,7 +118,86 @@ class AstakosMemoryUnitTests(unittest.TestCase):
         )
         self.assertEqual(e1["status"], "added")
         self.assertEqual(e2["status"], "added")
-        self.assertEqual(len(self.store.list_active()), 2)
+        after_trip = datetime(2026, 6, 20, tzinfo=timezone.utc)
+        self.assertEqual({row["id"] for row in self.store.list_active(now=after_trip)}, {e2["id"]})
+        self.assertEqual({row["id"] for row in self.store.history(slot_key="trip.alpha")}, {e1["id"], e2["id"]})
+
+    def test_day_bound_curated_state_expires_at_local_midnight_only(self) -> None:
+        now = datetime(2026, 12, 10, 20, tzinfo=timezone(timedelta(hours=2)))
+        cutoff = datetime(2026, 12, 10, 22, tzinfo=timezone.utc)
+        ctx = self.store._ctx(user_id="synthetic-owner")
+        state = "Ο Νικόλαος είναι μόνος στο σπίτι."
+        preference = "Ο Νικόλαος προτιμά το πράσινο τσάι."
+        ops = [{"action": "ADD", "content": state},
+               {"action": "ADD", "content": preference, "memory_type": "preference"}]
+        curator = AstakosCurator(self.store, llm_fn=lambda *_: json.dumps({"ops": ops}))
+        result = curator.curate_turn(
+            "Σήμερα ο Νικόλαος είναι μόνος στο σπίτι. Ο Νικόλαος προτιμά το πράσινο τσάι.",
+            "Το σημείωσα.", ctx=ctx, now=now,
+        )
+        self.assertEqual(result["ops_applied"], 2)
+        rows = {r["content"]: r for r in self.store.list_active(ctx=ctx, now=cutoff - timedelta(seconds=1))}
+        self.assertEqual(rows[state]["memory_type"], "temporary_state")
+        self.assertEqual(rows[state]["valid_until"], cutoff.isoformat())
+        self.assertIsNone(rows[preference]["valid_until"])
+        current, _ = self.store.search_active(state, ctx=ctx, now=cutoff)
+        self.assertNotIn(rows[state]["id"], {r["id"] for r in current})
+        history = {r["id"]: r for r in self.store.history(ctx=ctx)}
+        self.assertEqual(history[rows[state]["id"]]["valid_until"], cutoff.isoformat())
+        self.assertIn(rows[preference]["id"], {r["id"] for r in current})
+
+    def test_greeklish_early_cutoff_and_dated_past_event(self) -> None:
+        from astakos_memory.text_norm import memory_validity
+
+        now = datetime(2026, 12, 10, 13, tzinfo=timezone(timedelta(hours=2)))
+        expected = "2026-12-10T14:00:00+00:00"
+        state = "Simera einai monoi sto spiti."
+        self.assertEqual(memory_validity(state, "fact", "2026-12-10T16:00:00+02:00", now=now),
+                         ("temporary_state", expected))
+        self.assertEqual(memory_validity(state, "fact", "2026-12-11T16:00:00+02:00", now=now),
+                         ("temporary_state", "2026-12-10T22:00:00+00:00"))
+        event = self.store.add_fact("Η συνάντηση 09/12/2026 ακυρώθηκε.", memory_type="event", now=now)
+        self.assertEqual(event["status"], "added")
+        self.assertEqual(self.store.list_active(now=now), [])
+        self.assertEqual(self.store.history()[0]["valid_until"], "2026-12-09T22:00:00+00:00")
+
+    def test_update_and_split_do_not_turn_temporary_facts_into_permanent_facts(self) -> None:
+        now = datetime(2026, 12, 10, 15, tzinfo=timezone.utc)
+        end = "2026-12-10T18:00:00+00:00"
+        original = self.store.add_fact("Ο συνθετικός κόμβος Atlas είναι offline.",
+                                       memory_type="temporary_state", valid_until=end, now=now)
+        corrected = self.store.update_fact("Ο κόμβος Atlas είναι εκτός λειτουργίας.", replaces_id=original["id"], now=now)
+        self.assertEqual(corrected["status"], "updated")
+        rejected = self.store.split_update_fact(corrected["id"], [{"content": "Μη έγκυρο.", "valid_until": "later"}], now=now)
+        self.assertEqual(rejected["reason"], "invalid_valid_until")
+        self.assertEqual(self.store.list_active(now=now)[0]["id"], corrected["id"])
+        split = self.store.split_update_fact(corrected["id"], [{"content": "Ο κόμβος Atlas είναι offline."}], now=now)
+        self.assertEqual(split["status"], "split_updated")
+        self.assertEqual(self.store.list_active(now=now)[0]["valid_until"], end)
+        self.assertEqual(self.store.list_active(now=datetime.fromisoformat(end)), [])
+
+    def test_expired_state_stays_in_history_and_out_of_first_turn_prefetch(self) -> None:
+        provider = AstakosMemoryProvider()
+        provider.initialize("dry-run", hermes_home=str(self.tmp), db_path=str(self.tmp / "provider.db"),
+                            user_id="synthetic-owner", embedder=self.embedder)
+        try:
+            record = json.loads(provider.handle_tool_call("astakos_remember", {
+                "content": "Στις 2020-12-10 ο συνθετικός κόμβος Atlas ήταν offline.",
+                "entity": "Atlas", "slot_key": "atlas.offline", "memory_type": "event",
+                "visibility": "user_private", "valid_until": "2020-12-10T18:00:00+02:00",
+            }))
+            self.assertEqual(record["status"], "added")
+            query = "Ο συνθετικός κόμβος Atlas ήταν offline;"
+            self.assertEqual(provider.prefetch(query, session_id="dry-run"), "")
+            manual = json.loads(provider.handle_tool_call("astakos_recall", {"query": query}))
+            self.assertEqual(manual["count"], 0)
+            history = json.loads(provider.handle_tool_call("astakos_history", {"slot_key": "atlas.offline"}))["history"]
+            self.assertEqual(history[0]["id"], record["id"])
+            self.assertEqual(history[0]["status"], "expired")
+            self.assertEqual(history[0]["label"], "[ΙΣΤΟΡΙΚΟ]")
+            self.assertEqual(history[0]["valid_until"], "2020-12-10T16:00:00+00:00")
+        finally:
+            provider.shutdown()
 
     def test_soft_archive_protects_vip_and_recalled_facts(self) -> None:
         old_dt = datetime.now(timezone.utc) - timedelta(days=45)

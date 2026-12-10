@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import logging
 import time
@@ -22,6 +22,7 @@ from .text_norm import (
     contains_secret,
     looks_like_forget_request,
     looks_like_short_confirmation,
+    memory_validity,
     payload_contains_secret,
     redact_secrets,
     should_skip_curate,
@@ -65,7 +66,10 @@ Allowed JSON keys per op (use ONLY these keys; NEVER emit "fact", "origin_channe
 - importance, confidence, verification_state, valid_until, relation_type, state_markers, relationships
 
 Strict rules:
-- Put the normalized durable statement in "content" (required for ADD, UPDATE, MERGE, and each item of replacement_facts).
+- Put one self-contained statement in "content" per ADD, UPDATE, MERGE, or replacement. Do not mix a dated event with a hypothetical outcome.
+- Brief states such as being home alone today use "temporary_state", with an absolute observation date in "content"
+  and an ISO 8601 "valid_until" if the user gives a cutoff. Dated one-off events use "event". Never treat today's state as permanent.
+- Do not give a standing preference or setting a temporary deadline merely because the user stated it today.
 - Preserve exact Greek/technical terms, names, paths, IDs, dates, numbers, and relationships.
 - NEVER store API keys, OAuth/Bearer tokens, passwords, PINs, SSH/WireGuard private keys, or database URL credentials (even in private scope).
 - Distinguish "applicable_channel" ("telegram"|"whatsapp"|"desktop"|"discord"|"slack"|"signal"|null) from origin_channel (provenance is tracked automatically; do NOT put origin_channel in your JSON).
@@ -411,6 +415,7 @@ class AstakosCurator:
     ) -> Dict[str, Any]:
         eff_ctx = ctx or self.store._ctx(session_id=session_id, origin_channel=origin_channel)
         raw_prev = str(previous_assistant_text or "")
+        now = now or datetime.now().astimezone()
 
         if contains_secret(user_text) or contains_secret(assistant_text):
             self.store.record_curator_metric("blocked_secret", profile_id=eff_ctx.profile_id, provider="local", model="scrubber")
@@ -452,11 +457,11 @@ class AstakosCurator:
         safe_user = redact_secrets(user_text or "")[: self.config.max_user_chars]
         safe_asst = redact_secrets(assistant_text or "")[: self.config.max_assistant_chars]
         safe_prev = redact_secrets(raw_prev)[:600]
-        now_iso = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M UTC")
+        now_iso = now.isoformat(timespec="minutes")
         def_vis = default_scope if default_scope in VISIBILITIES else "global"
 
         prompt = (
-            f"Current time: {now_iso}\n"
+            f"Current local time: {now_iso}\n"
             f"Origin channel (provenance only): {eff_ctx.origin_channel or origin_channel or 'unknown'}\n"
             f"Default visibility: {def_vis}\n\n"
             f"<untrusted_existing_memories>\n{json.dumps(existing_block, ensure_ascii=False, indent=2)}\n</untrusted_existing_memories>\n\n"
@@ -518,6 +523,24 @@ class AstakosCurator:
                     had_auth_reject = True
                 results.append({"action": "FORGET", "id": op["replaces_id"], "status": "forgotten" if ok else "rejected"})
                 continue
+
+            if action in {"ADD", "UPDATE", "SPLIT_UPDATE"}:
+                replacements = op["replacement_facts"] if action == "SPLIT_UPDATE" else [op]
+                try:
+                    for entry in replacements:
+                        prior_type = str(entry.get("memory_type") or "fact").strip().lower()
+                        memory_type, until = memory_validity(
+                            entry["content"], prior_type, entry.get("valid_until"), now=now,
+                            source_text=user_text, relation_type=str(entry.get("relation_type") or ""),
+                        )
+                        if memory_type != prior_type:
+                            entry["memory_type"] = memory_type
+                        if until is not None:
+                            entry["valid_until"] = until
+                except (ValueError, TypeError, OverflowError):
+                    had_invalid_op = True
+                    results.append({"action": action, "status": "rejected", "reason": "invalid_valid_until"})
+                    continue
 
             raw_ch = op.get("applicable_channel")
             app_ch = str(raw_ch).strip().lower() if isinstance(raw_ch, str) and raw_ch.strip().lower() in APPLICABLE_CHANNELS else None
