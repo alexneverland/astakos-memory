@@ -563,13 +563,21 @@ class AstakosHardeningTests(unittest.TestCase):
             aux_mod = types.ModuleType("agent.auxiliary_client")
             aux_mod.resolve_provider_client = lambda *a, **k: (None, "")
             aux_mod.call_llm = lambda *a, **k: None
+            aux_mod.extract_content_or_reasoning = MagicMock()
             sys.modules["agent"] = pkg_mod
             sys.modules["agent.auxiliary_client"] = aux_mod
             added_stub = True
 
         try:
             # 1. Provider='auto' refused when allow_fallback=False (0 calls made)
-            text, meta = invoke_hermes_aux_llm("sys", "usr", config=CuratorConfig(provider="auto", allow_fallback=False))
+            with patch("agent.auxiliary_client.call_llm") as fallback_call, patch(
+                "agent.auxiliary_client.resolve_provider_client"
+            ) as resolve_client:
+                text, meta = invoke_hermes_aux_llm(
+                    "sys", "usr", config=CuratorConfig(provider="auto", allow_fallback=False)
+                )
+            fallback_call.assert_not_called()
+            resolve_client.assert_not_called()
             self.assertIsNone(text)
             self.assertEqual(meta["outcome"], "auth_rejected")
 
