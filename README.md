@@ -76,8 +76,8 @@ flowchart TD
 
     Q["Incoming Turn Query + AccessContext"] --> QF["Secret & Small-Talk Skipper"]
     QF --> RET["Hybrid Search (FTS5/BM25 + Local 768-dim MPNet + NumPy Cosine)"]
-    RET --> AUTH["Fail-Closed Authz Filter (profile, user, session, visibility)"]
-    AUTH --> GATES["Channel (deictic_only) + Precision + 1-Hop Bridge Gates"]
+    RET --> AUTH["Fail-Closed Authz & Verified-Channel Filter (profile, user, session, visibility, channel)"]
+    AUTH --> GATES["Precision, Channel & 1-Hop Bridge Gates"]
     GATES --> CTX["First-Turn <memory-context> (max 5 lines)"]
 ```
 
@@ -251,7 +251,7 @@ See [docs/PRIVACY-AND-SECURITY.md](docs/PRIVACY-AND-SECURITY.md).
 
 ## Backup & Rollback
 
-- Astakos Memory stores all state under `$HERMES_HOME/astakos_memory/` (`astakos_memory.db` + `embeddings_cache.db` + `config.json`).
+- Astakos Memory stores all state under `$HERMES_HOME/astakos_memory/` (`astakos_memory.db` + `embeddings_cache.db` + `config.json`, plus optional `owner-links.json`).
 - Back up safely online using Python's `sqlite3.Connection.backup()` API (never naive `cp` while SQLite WAL writes are active).
 - Rolling back to Hermes's previous provider is a single change in `config.yaml` (`memory.provider: mnemosyne` or built-in) plus restarting Hermes — existing databases remain untouched.
 
@@ -265,7 +265,7 @@ See [docs/BACKUP-AND-ROLLBACK.md](docs/BACKUP-AND-ROLLBACK.md).
 - `AstakosCurator` extraction quality depends on your chosen LLM provider's JSON compliance and multilingual reasoning accuracy.
 - Built-in NumPy exact cosine search is benchmarked up to ~3,000 active facts per profile; tens of thousands of facts per profile will increase read scan latency linearly.
 - Regex-based secret protection is defense-in-depth, not infallible DLP.
-- Selective migration from external legacy stores imports records conservatively as `inferred` / `pending_review` and flags compound records for manual split review rather than treating imports as blindly verified.
+- Selective migration from external legacy stores imports records conservatively as `uncertain` (unless explicitly marked `user_confirmed` or `assistant_inferred` by the source) and flags compound records for manual split review rather than treating imports as blindly verified.
 
 ---
 

@@ -8,14 +8,14 @@ This file provides self-contained architectural, security, and testing instructi
 astakos-memory/
 ├── astakos_memory/
 │   ├── __init__.py        # AstakosMemoryProvider, Hermes register(ctx), sync queue, 7 tools
-│   ├── authz.py           # AccessContext, sql_read_filter, read/write/mutate/rel checks
+│   ├── authz.py           # AccessContext, resolve_verified_channel, sql_read_filter, sql_retrieval_filter, read/write/mutate/rel checks
 │   ├── store.py           # SQLite WAL v3 store, FTS5, fact-scoped aliases, rels, maintenance, cache keys
 │   ├── curator.py         # Write-side LLM curator, prompt fencing, strict JSON validation
-│   ├── gates.py           # Channel compatibility (deictic_only), precision, 1-hop bridge gates
+│   ├── gates.py           # Verified-channel compatibility, precision, and 1-hop bridge gates
 │   ├── text_norm.py       # Greek folding/stemming, Greeklish normalization, secret scrubbing
 │   ├── embedder.py        # Shared thread-safe ONNX MPNet pool + bounded L1/L2 caches
 │   ├── vector_backend.py  # VectorSearchBackend (NumPy default, optional sqlite-vec)
-│   ├── migration.py       # Portable selective migration CLI (--dry-run / --apply / --rollback)
+│   ├── migration.py       # Portable selective migration CLI (dry-run default / --apply; Python rollback_migration_batch helper)
 │   └── plugin.yaml        # Hermes plugin manifest (name: astakos-memory)
 ├── tests/                 # Offline unit & security hardening suite (fictional data only)
 ├── scripts/               # Plugin installer & reproducible benchmark runners
@@ -30,7 +30,7 @@ astakos-memory/
 2. **Preserve Relative Package Imports**: Modules inside `astakos_memory/` must use relative imports (`from .authz import ...`) so Hermes Agent's synthetic user-plugin namespace loads cleanly without manipulating `sys.path`.
 3. **Fail-Closed Hermes Host Contract**: Import `agent.memory_provider` strictly when `agent` is present; only fall back to the local shim when `agent` is absent (standalone unit tests).
 4. **Vector Backend Parity**: `NumpyExactCosineBackend` is the default (`use_sqlite_vec: false`). Never compare embeddings across differing `embed_model` values.
-5. **Single Authoritative SQLite WAL File**: Keep all persistent profile state under `$HERMES_HOME/astakos_memory/` (`astakos_memory.db` + `embeddings_cache.db` + `config.json`). Never hold SQLite write transactions open across LLM inference or embedding calls.
+5. **Single Authoritative SQLite WAL File**: Keep all persistent profile state under `$HERMES_HOME/astakos_memory/` (`astakos_memory.db` + `embeddings_cache.db` + `config.json`, plus optional `owner-links.json`). Never hold SQLite write transactions open across LLM inference or embedding calls.
 
 ## 3. Security & Authorization Model
 
@@ -45,6 +45,7 @@ Every read, prefetch, history lookup, curator candidate query, relationship expa
 - **Untrusted Data Fencing & Schema Validation**: Treat user messages, assistant replies, and retrieved facts strictly as untrusted data. Enforce `_ALLOWED_OP_KEYS` on top-level ops and `SPLIT_UPDATE` `replacement_facts`.
 - **Zero Persisted Secrets**: `contains_secret` / `payload_contains_secret` must block credentials before outbound curator prompts, embeddings, audit logs, and database writes — even under `visibility="session"` or `"user_private"`.
 - **Identity-Aware Caches & Fact-Scoped Aliases**: Include `(mutation_seq, data_version, profile_id, session_id, user_id, active_sig)` in cache keys, and build recall aliases solely from `fact_entity_aliases` rows belonging to active facts authorized in the caller's scope (ignoring unattributed legacy `entities.aliases_json`).
+- **Verified Channel Boundary & Optional Owner Links**: `sql_retrieval_filter` enforces verified `applicable_channel` before ranking/output across automatic prefetch, explicit recall, history, compression, diagnostics, and 1-hop relationship expansion (query text never grants channel access). Optional `$HERMES_HOME/astakos_memory/owner-links.json` maps explicitly confirmed direct-DM sender IDs only (including Hermes Desktop `platform="desktop"` over attested `agent:<id>:local:dm:<chat>` routes, checking `"desktop"` then `"local"`, while unmapped `cli` routes remain fail-closed).
 
 ## 4. Database Schema & Migration Conventions
 

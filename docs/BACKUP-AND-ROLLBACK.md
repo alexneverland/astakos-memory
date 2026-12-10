@@ -18,7 +18,7 @@ dst.close()
 src.close()
 ```
 
-Keep `$HERMES_HOME/astakos_memory/config.json` and `$HERMES_HOME/config.yaml` alongside your database backup.
+Keep `$HERMES_HOME/astakos_memory/config.json`, optional `$HERMES_HOME/astakos_memory/owner-links.json`, and `$HERMES_HOME/config.yaml` alongside your database backup.
 
 ## Restoring from Backup
 

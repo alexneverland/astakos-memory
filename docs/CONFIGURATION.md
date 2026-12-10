@@ -43,7 +43,7 @@ All options have safe defaults and can also be overridden programmatically via `
 }
 ```
 
-The `local` transport is used by Desktop on some Hermes installations. Use `desktop` when Hermes reports that transport instead. Linked identities apply to direct gateway conversations only, with an explicit turn author and an agreeing transport and gateway key. A linked account can access the owner's private facts, but session-scoped facts still require the original session. A channel-bound fact keeps its application channel. No account is linked by default. Links are read at provider initialization. Revoke a link in this file and restart the provider to apply the revocation.
+The `local` transport is used by Desktop on some Hermes installations. When Hermes Desktop (`platform="desktop"`) runs over an attested `agent:<id>:local:dm:<chat>` route, Astakos resolves `verified_channel="desktop"` and checks `owner-links.json` under `"desktop"` (falling back to `"local"`), while unmapped `cli` routes never inherit Desktop owner links or channel access. Linked identities apply to direct gateway conversations only, with an explicit turn author and an agreeing transport and gateway key. A linked account can access the owner's private facts, but session-scoped facts still require the original session. A channel-bound fact keeps its application channel. No account is linked by default. Links are read at provider initialization. Revoke a link in this file and restart the provider to apply the revocation.
 
 ## Selecting Your Own Provider / Model
 
