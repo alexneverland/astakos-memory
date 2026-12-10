@@ -33,19 +33,17 @@ All options have safe defaults and can also be overridden programmatically via `
 
 ## Linking the same owner across direct channels
 
-`owner_links` is an optional mapping in the local plugin config. Link accounts only after the profile owner has confirmed that they control each account. Use the actual transport and the exact sender ID supplied by Hermes. Never use a display name as an account ID.
+`$HERMES_HOME/astakos_memory/owner-links.json` holds the optional owner mapping. It is separate from `config.json` so saving ordinary settings cannot restore a revoked link. Link accounts only after the profile owner has confirmed that they control each account. Use the actual transport and the exact sender ID supplied by Hermes. Never use a display name as an account ID.
 
 ```json
 {
-  "owner_links": {
-    "local": {"example-desktop-sender": "example-owner"},
-    "telegram": {"example-telegram-sender": "example-owner"},
-    "whatsapp": {"example-whatsapp-sender": "example-owner"}
-  }
+  "local": {"example-desktop-sender": "example-owner"},
+  "telegram": {"example-telegram-sender": "example-owner"},
+  "whatsapp": {"example-whatsapp-sender": "example-owner"}
 }
 ```
 
-The `local` transport is used by Desktop on some Hermes installations. Use `desktop` when Hermes reports that transport instead. Linked identities apply to direct gateway conversations only, with an explicit turn author and an agreeing transport and gateway key. A linked account can access the owner's private facts, but session-scoped facts still require the original session. A channel-bound fact keeps its application channel. No account is linked by default. Configuration is read at provider initialization.
+The `local` transport is used by Desktop on some Hermes installations. Use `desktop` when Hermes reports that transport instead. Linked identities apply to direct gateway conversations only, with an explicit turn author and an agreeing transport and gateway key. A linked account can access the owner's private facts, but session-scoped facts still require the original session. A channel-bound fact keeps its application channel. No account is linked by default. Links are read at provider initialization. Revoke a link in this file and restart the provider to apply the revocation.
 
 ## Selecting Your Own Provider / Model
 

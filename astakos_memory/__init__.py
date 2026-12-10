@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import contextvars
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 import os
@@ -73,6 +73,7 @@ class _TurnSlot:
     ctx: AccessContext
     recall_status: Optional[RecallStatus] = None
     has_author: bool = False
+    is_bot: bool = False
 
 
 def _schema(name: str, description: str, properties: Dict[str, Any], required: tuple = ()) -> Dict[str, Any]:
@@ -247,7 +248,11 @@ class AstakosMemoryProvider(MemoryProvider):
             except Exception:
                 file_cfg = {}
 
-        owner_links = file_cfg.get("owner_links", {})
+        links_file = home_path / "astakos_memory" / "owner-links.json"
+        try:
+            owner_links = json.loads(links_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            owner_links = {}
         if not isinstance(owner_links, dict):
             raise ValueError("owner_links must be a mapping")
         self._owner_links = {}
@@ -347,13 +352,16 @@ class AstakosMemoryProvider(MemoryProvider):
         else:
             uid = "" if base.is_multiplexed else init_uid
 
+        linked_local = False
         if self._linked_owners:
             # Map only trusted per-turn authors in an attested direct transport session.
             # Preserve the session ID and channel so that links cannot broaden session scope.
             if (gsk != origin.gateway_session_key or plat != origin.origin_channel
                     or (slot_ctx is not None and sid != slot_ctx.session_id)):
                 uid = ""
-            elif (isinstance(turn_author, dict) and turn_author.get("is_bot")) or uid.startswith("bot:"):
+            elif ((slot_ctx is not None and slot.is_bot)
+                  or (isinstance(turn_author, dict) and turn_author.get("is_bot"))
+                  or uid.startswith("bot:")):
                 uid = ""
             else:
                 explicit_actor = (isinstance(turn_author, dict) and bool(str(turn_author.get("id") or "").strip())) or (
@@ -364,11 +372,16 @@ class AstakosMemoryProvider(MemoryProvider):
                 if ((explicit_actor or bound_actor) and len(parts) == 5
                         and parts[0] == "agent" and parts[1] and parts[2] == plat
                         and parts[3] == "dm" and parts[4]):
-                    uid = self._owner_links.get(plat, {}).get(uid, "" if uid in self._linked_owners else uid)
+                    mapped = self._owner_links.get(plat, {}).get(uid)
+                    linked_local = mapped is not None and plat == "local"
+                    uid = mapped or ("" if uid in self._linked_owners else uid)
                 elif uid in self._linked_owners:
                     uid = ""
 
-        return origin.with_turn(session_id=sid, user_id=uid, caller_gsk=gsk, origin_channel=plat)
+        context = origin.with_turn(session_id=sid, user_id=uid, caller_gsk=gsk, origin_channel=plat)
+        if linked_local:
+            context = replace(context, origin_channel="desktop", verified_channel="desktop")
+        return context
 
     def _clear_session_prev_assistant(self, profile_id: str, session_id: str) -> None:
         keys = [k for k in self._previous_assistant_by_identity if k[0] == profile_id and k[1] == session_id]
@@ -401,10 +414,6 @@ class AstakosMemoryProvider(MemoryProvider):
         target.parent.mkdir(parents=True, exist_ok=True)
         allowed = {f["key"] for f in self.get_config_schema()}
         clean = {k: values[k] for k in values if k in allowed and not contains_secret(str(values[k]))}
-        if target.is_file():
-            current = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(current, dict) and "owner_links" in current:
-                clean["owner_links"] = current["owner_links"]
         target.write_text(json.dumps(clean, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def read_config_fields(self, hermes_home: str) -> Dict[str, Any]:
@@ -415,6 +424,8 @@ class AstakosMemoryProvider(MemoryProvider):
                 vals = json.loads(target.read_text(encoding="utf-8"))
             except Exception:
                 vals = {}
+        if not isinstance(vals, dict):
+            vals = {}
         vals.pop("owner_links", None)
         placeholders = {f["key"]: str(f["default"]) for f in self.get_config_schema()}
         return {"values": vals, "placeholders": placeholders}
@@ -464,7 +475,7 @@ class AstakosMemoryProvider(MemoryProvider):
 
         turn_ctx = base.with_turn(session_id=sid, user_id=uid, caller_gsk=gsk, origin_channel=plat)
         prev_slot = self._turn_slot_var.get()
-        self._turn_slot_var.set(_TurnSlot(ctx=turn_ctx, has_author=bool(clean_aid) and not is_bot))
+        self._turn_slot_var.set(_TurnSlot(ctx=turn_ctx, has_author=bool(clean_aid) and not is_bot, is_bot=is_bot))
 
         if not uid or (
             prev_slot is not None
@@ -535,7 +546,7 @@ class AstakosMemoryProvider(MemoryProvider):
         *,
         session_id: str = "",
         messages: Optional[list[dict[str, Any]]] = None,
-        turn_author: Optional[dict[str, Any]] = None,
+        turn_author: Any = _UNSET,
     ) -> None:
         """Runs serialized inside Hermes's MemoryManager worker (no unbounded ad-hoc threads)."""
         del messages
@@ -546,7 +557,9 @@ class AstakosMemoryProvider(MemoryProvider):
             with self._lock:
                 if self._closed or not self._curator or not self._ctx or not self._ctx.is_primary_context:
                     return
-                tctx = self._turn_ctx(session_id=session_id, turn_author=turn_author)
+                # The host may omit this argument. Explicit None is its no-author signal.
+                author = None if turn_author is _UNSET and not self._linked_owners else turn_author
+                tctx = self._turn_ctx(session_id=session_id, turn_author=author)
                 sess_key = (tctx.profile_id, tctx.session_id)
                 ident_key = (*sess_key, tctx.user_id)
                 if self._linked_owners and not tctx.user_id:

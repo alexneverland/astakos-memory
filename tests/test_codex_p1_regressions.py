@@ -1665,7 +1665,8 @@ class CodexP1RegressionTests(unittest.TestCase):
         config.parent.mkdir(parents=True, exist_ok=True)
         links = {"local": {"local-actor": "owner-a"}, "telegram": {"tg-actor": "owner-a"},
                  "whatsapp": {"wa-actor": "owner-a"}}
-        config.write_text(json.dumps({"owner_links": links}), encoding="utf-8")
+        links_file = config.with_name("owner-links.json")
+        links_file.write_text(json.dumps(links), encoding="utf-8")
 
         def start(platform, actor, mode="dm", *, bot=False):
             provider = AstakosMemoryProvider()
@@ -1680,6 +1681,14 @@ class CodexP1RegressionTests(unittest.TestCase):
         fact = "Ο συνθετικός server Orion ακούει στη θύρα 7443."
         desktop = start("local", "local-actor")
         self.assertEqual(desktop._turn_ctx().user_id, "owner-a")
+        self.assertEqual(desktop._turn_ctx().verified_channel, "desktop")
+        self.assertEqual(start("local", "other-local")._turn_ctx().verified_channel, None)
+        bound = json.loads(desktop.handle_tool_call("astakos_remember", {
+            "content": "Στο Desktop ο server Polaris ακούει στη θύρα 9321.",
+            "visibility": "user_private", "entity": "Polaris", "applicable_channel": "desktop",
+        }))
+        self.assertEqual(bound["status"], "added")
+        self.assertIn("9321", desktop.prefetch("Ποια θύρα χρησιμοποιεί εδώ ο server Polaris;"))
         written = json.loads(desktop.handle_tool_call("astakos_remember", {
             "content": fact, "visibility": "user_private", "entity": "Orion",
         }))
@@ -1703,15 +1712,28 @@ class CodexP1RegressionTests(unittest.TestCase):
             self.assertNotIn("7443", provider.prefetch("Ποια θύρα χρησιμοποιεί ο server Orion;"))
         self.assertEqual(desktop._turn_ctx(caller_gsk="agent:main:telegram:dm:foreign").user_id, "")
         self.assertEqual(desktop._turn_ctx(turn_author={"id": "local-actor", "is_bot": True}).user_id, "")
+        bot = start("telegram", "tg-actor", bot=True)
+        self.assertEqual(bot._turn_ctx(author_id="tg-actor").user_id, "")
+        self.assertEqual(bot._turn_ctx(turn_author={"id": "tg-actor"}).user_id, "")
+        with patch.object(desktop._curator, "curate_turn", return_value={"status": "curated"}) as curate:
+            desktop.sync_turn("Trusted turn", "Response")
+            self.assertEqual(curate.call_args.kwargs["ctx"].user_id, "owner-a")
+            desktop.sync_turn("Explicitly unidentified turn", "Response", turn_author=None)
+            self.assertEqual(curate.call_count, 1)
         unidentified = start("telegram", None)
         result = json.loads(unidentified.handle_tool_call("astakos_remember", {"content": "Unidentified write"}))
         self.assertEqual(result["reason"], "missing_trusted_author")
         with patch.object(unidentified._curator, "curate_turn") as curate:
             unidentified.sync_turn("Unidentified message", "Response", turn_author=None)
         curate.assert_not_called()
+        revoked = {"local": links["local"], "whatsapp": links["whatsapp"]}
+        links_file.write_text(json.dumps(revoked), encoding="utf-8")
+        config.write_text("{malformed", encoding="utf-8")
         self.assertNotIn("owner_links", desktop.read_config_fields(str(self.hermes_home))["values"])
         desktop.save_config({"local_files_only": True}, str(self.hermes_home))
-        self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["owner_links"], links)
+        self.assertEqual(json.loads(config.read_text(encoding="utf-8")), {"local_files_only": True})
+        self.assertEqual(json.loads(links_file.read_text(encoding="utf-8")), revoked)
+        self.assertNotIn("7443", start("telegram", "tg-actor").prefetch("Ποια θύρα χρησιμοποιεί ο server Orion;"))
 
 
 if __name__ == "__main__":

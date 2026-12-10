@@ -524,6 +524,24 @@ class AstakosHardeningTests(unittest.TestCase):
         self.assertEqual(rolled, 1)
         self.assertEqual(len(self.store.list_active(ctx=ctx)), 0)
 
+    def test_deferred_compound_conflict_keeps_atomic_record_out_in_either_order(self) -> None:
+        from astakos_memory.migration import SourceRecord, run_migration
+
+        atomic = SourceRecord("legacy_profile_facts", "p:a", "The router Atlas uses port 7443.",
+                              category="tech", entity="Atlas")
+        compound = SourceRecord("legacy_chroma_long_term", "c:b",
+                                "The router Atlas uses port 8443; also Atlas uses wired Ethernet.",
+                                category="tech", entity="Atlas")
+        ctx = AccessContext(profile_id=self.store.profile_id, user_id="synthetic-owner")
+        for records in ([atomic, compound], [compound, atomic]):
+            with self.subTest(first=records[0].provenance_ref):
+                result = run_migration(records, target_store=self.store, ctx=ctx, dry_run=False)
+                self.assertEqual(result.compound_candidates, 1)
+                self.assertEqual(result.conflicting, 1)
+                self.assertEqual(result.requires_manual_review, 2)
+                self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(self.store.list_active(ctx=ctx), [])
+
     # -- Findings A–E Targeted Regression Tests --
 
     def test_finding_a_missing_identity_fails_closed_and_same_owner_cross_channel(self) -> None:

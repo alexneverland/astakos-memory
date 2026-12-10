@@ -312,7 +312,8 @@ def run_migration(
             if ex.get("provenance_ref"):
                 seen_provenance.add(str(ex["provenance_ref"]))
 
-    accepted_items: List[Tuple[SourceRecord, str, str]] = []
+    accepted_items: List[Tuple[SourceRecord, str, str, Tuple[str, str], frozenset[str]]] = []
+    deferred_signatures: Dict[Tuple[str, str], Set[frozenset[str]]] = {}
 
     for rec in sources:
         report.source_records += 1
@@ -360,13 +361,6 @@ def run_migration(
         sigs = extract_comparison_signals(clean)
         sig_key = (fold_greek(rec.entity), rec.category)
         sig_val = frozenset(sigs["numbers"] | sigs["weekdays"] | ({f"neg:{sigs['negated']}"}))
-        if rec.entity and sig_key in slot_signatures and sig_val not in slot_signatures[sig_key]:
-            report.conflicting += 1
-            report.requires_manual_review += 1
-            bucket["conflicting"] += 1
-            bucket["manual_review"] += 1
-            continue
-
         seen_folded[folded] = rec
         seen_provenance.add(rec.provenance_ref)
         if looks_compound_record(clean):
@@ -374,16 +368,37 @@ def run_migration(
             report.requires_manual_review += 1
             bucket["compound"] += 1
             bucket["manual_review"] += 1
+            if rec.entity:
+                deferred_signatures.setdefault(sig_key, set()).add(sig_val)
+            continue
+        if rec.entity and sig_key in slot_signatures and sig_val not in slot_signatures[sig_key]:
+            report.conflicting += 1
+            report.requires_manual_review += 1
+            bucket["conflicting"] += 1
+            bucket["manual_review"] += 1
             continue
         slot_signatures.setdefault(sig_key, set()).add(sig_val)
         mtype = classify_memory_type(clean, relation_type=rec.relation_type, category=rec.category)
-        accepted_items.append((rec, clean, mtype))
+        accepted_items.append((rec, clean, mtype, sig_key, sig_val))
+
+    # Deferred compound rows can still hold conflicting evidence. Resolve this after
+    # collecting both sources so the result does not depend on their input order.
+    insertable = []
+    for rec, clean, mtype, sig_key, sig_val in accepted_items:
+        bucket = report.by_source[rec.source_kind]
+        if deferred_signatures.get(sig_key, set()) - {sig_val}:
+            report.conflicting += 1
+            report.requires_manual_review += 1
+            bucket["conflicting"] += 1
+            bucket["manual_review"] += 1
+            continue
+        insertable.append((rec, clean, mtype))
         report.accepted_candidates += 1
         bucket["accepted_candidates"] += 1
 
     if not dry_run and target_store is not None and ctx is not None:
         now_past = datetime.now(timezone.utc) - timedelta(seconds=5)
-        for rec, clean, mtype in accepted_items:
+        for rec, clean, mtype in insertable:
             vstate = (
                 rec.verification_state
                 if rec.verification_state in {"user_confirmed", "assistant_inferred"}
