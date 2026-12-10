@@ -1,0 +1,35 @@
+# Privacy & Security
+
+## Local Execution vs. External LLM Curation
+
+Astakos Memory clearly separates local and network operations:
+
+| Stage | Where It Runs | Data Handled |
+| --- | --- | --- |
+| SQLite WAL + FTS5 storage | **Local disk** | Curated facts, relationships, audit log |
+| ONNX 768-dim MPNet embeddings | **Local CPU (`fastembed`)** | Fact & query text when generating embeddings |
+| Hybrid retrieval, authz & gates | **Local Python + NumPy** | Active facts authorized for current `AccessContext` |
+| Write-side curation (`AstakosCurator`) | **Configured LLM provider** *(may be cloud)* | Secret-redacted turn excerpt + up to 10 authorized shortlist facts |
+
+If your threat model requires **zero cloud egress**, set `curator_provider` in `config.json` to a local LLM endpoint or omit write-side LLM curation and write facts explicitly with `astakos_remember`.
+
+## Authorization Invariants (`authz.py`)
+
+- **Fail-closed missing identity**: When `ctx.user_id` is empty, caller queries are blocked from accessing any fact or relationship carrying a non-empty `owner_user_id`.
+- **SQL and Python parity**: Pre-filtering (`sql_read_filter`) and row validation (`can_read_fact`) apply identical visibility, session, owner, and expiry rules.
+- **No scope widening on mutation**: `UPDATE` and `SPLIT_UPDATE` preserve `visibility="session"` / `"user_private"` and `applicable_channel` unless explicitly authorized in trusted code.
+- **Channel vs. provenance**: `origin_channel` logs where a fact was discussed; `applicable_channel` restricts where a channel-specific rule applies (`deictic_only` for ambiguous *"here"* queries).
+
+## Pinned Provider Routing (`allow_fallback: false`)
+
+When `allow_fallback: false`:
+1. `"auto"` provider routing is rejected before any network call.
+2. `invoke_hermes_aux_llm` verifies `resolve_provider_client(provider, model)` matches the configured provider before transmitting prompt content.
+3. Quota errors, timeouts, or probe failures return typed error telemetry (`quota_exhausted`, `timeout`, `provider_unavailable`) without falling back to secondary providers.
+
+## Prompt Injection & Secret Scrubbing
+
+- User turns, assistant replies, and retrieved facts are placed inside `<untrusted_*>` delimiters.
+- Every LLM-returned operation must pass deterministic validation (`_ALLOWED_OP_KEYS`, shortlisted `replaces_id` / `source_ids`, valid visibility/type ranges).
+- `text_norm.contains_secret()` blocks API keys (`sk-`, `AIza`, `ghp_`, `xox`, `AKIA`), OAuth/Bearer/Basic headers, JWTs, SSH/WireGuard private keys, credential URLs, and common `.env`/password patterns prior to persistence, logs, caches, or LLM transmission.
+- *Limitation*: Regex scrubbing is heuristic defense-in-depth and cannot identify unknown custom token formats.
