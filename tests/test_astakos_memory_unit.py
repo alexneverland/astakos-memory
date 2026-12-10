@@ -1,0 +1,477 @@
+"""Offline unit & Hermes MemoryManager integration tests for astakos_memory."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+PKG_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PKG_ROOT))
+HERMES_WS = os.environ.get("HERMES_WORKSPACE", "").strip()
+if HERMES_WS and Path(HERMES_WS).is_dir():
+    sys.path.insert(1, HERMES_WS)
+    from agent.memory_manager import MemoryManager  # noqa: E402
+    from agent.turn_context import _memory_turn_start_and_prefetch, compose_user_api_content  # noqa: E402
+    HAS_HERMES_HOST = True
+else:
+    MemoryManager = None  # type: ignore
+    _memory_turn_start_and_prefetch = None  # type: ignore
+    compose_user_api_content = None  # type: ignore
+    HAS_HERMES_HOST = False
+from astakos_memory import AstakosMemoryProvider  # noqa: E402
+from astakos_memory.curator import AstakosCurator  # noqa: E402
+from astakos_memory.embedder import HashEmbedder  # noqa: E402
+from astakos_memory.store import AstakosStore  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+
+class AstakosMemoryUnitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="astakos_mem_unit_"))
+        self.db_path = self.tmp / "astakos_memory.db"
+        self.embedder = HashEmbedder()
+        self.store = AstakosStore(self.db_path, self.embedder)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_add_dedup_and_secret_scrubber(self) -> None:
+        r1 = self.store.add_fact(
+            "Το νυχτερινό backup του Synology NAS τρέχει με Restic.",
+            slot_key="synology.backup",
+            entity="Synology NAS",
+            attribute="backup_tool",
+        )
+        self.assertEqual(r1["status"], "added")
+
+        # Exact or same-slot semantic duplicate -> NOOP
+        r2 = self.store.add_fact(
+            "Το νυχτερινό backup του Synology NAS τρέχει με Restic.",
+            slot_key="synology.backup",
+            entity="Synology NAS",
+            attribute="backup_tool",
+        )
+        self.assertEqual(r2["status"], "noop_duplicate")
+
+        # Secret must NEVER be stored
+        synth_key = "sk-" + "proj-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+        r_sec = self.store.add_fact(
+            f"Το API κλειδί είναι {synth_key}",
+            slot_key="openai.key",
+        )
+        self.assertEqual(r_sec["status"], "rejected")
+        self.assertEqual(r_sec["reason"], "secret_detected")
+        self.assertEqual(len(self.store.list_active()), 1)
+
+    def test_update_supersession_and_explicit_history(self) -> None:
+        r1 = self.store.add_fact(
+            "Για το fallback του Codex έχει οριστεί το gemini-pro-orchestrator-neon.",
+            slot_key="codex.fallback_model",
+            entity="Codex",
+            attribute="fallback_model",
+            importance=0.9,
+        )
+        r2 = self.store.update_fact(
+            "Το fallback του Codex έχει πλέον μοντέλο gemini-4-neon-medium.",
+            replaces_id=r1["id"],
+            slot_key="codex.fallback_model",
+            entity="Codex",
+            attribute="fallback_model",
+            importance=0.9,
+        )
+        self.assertEqual(r2["status"], "updated")
+        self.assertEqual(r2["superseded_ids"], [r1["id"]])
+
+        active = self.store.list_active()
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0]["id"], r2["id"])
+
+        hist = self.store.history(slot_key="codex.fallback_model")
+        statuses = {h["id"]: h["status"] for h in hist}
+        self.assertEqual(statuses[r1["id"]], "superseded")
+        self.assertEqual(statuses[r2["id"]], "active")
+
+    def test_episodic_preservation(self) -> None:
+        e1 = self.store.add_fact(
+            "Στις 2026-06-13, ο Νικόλαος πήγε κατασκήνωση στο βουνό.",
+            slot_key="trip.alpha",
+            entity="Νικόλαος",
+            relation_type="temporary_state",
+            state_markers=["away"],
+        )
+        e2 = self.store.add_fact(
+            "Στις 2026-06-17, πήγαμε να πάρουμε τον Νικόλαο από την κατασκήνωση.",
+            slot_key="trip.alpha",
+            entity="Νικόλαος",
+            relation_type="follow_up",
+            state_markers=["returned"],
+        )
+        self.assertEqual(e1["status"], "added")
+        self.assertEqual(e2["status"], "added")
+        self.assertEqual(len(self.store.list_active()), 2)
+
+    def test_soft_archive_protects_vip_and_recalled_facts(self) -> None:
+        old_dt = datetime.now(timezone.utc) - timedelta(days=45)
+        low_unrecalled = self.store.add_fact(
+            "Προσωρινή δοκιμή script buffer 128.",
+            slot_key="temp.note",
+            importance=0.3,
+            now=old_dt,
+        )
+        low_recalled = self.store.add_fact(
+            "Η δοκιμαστική πόρτα είναι 8181.",
+            slot_key="temp.port",
+            importance=0.35,
+            now=old_dt,
+        )
+        self.store.mark_recalled([low_recalled["id"]])
+        vip = self.store.add_fact(
+            "Το προφίλ γραφείου χρησιμοποιεί nginx στην πόρτα 8443.",
+            slot_key="nginx.port",
+            importance=0.9,
+            now=old_dt,
+        )
+
+        res = self.store.archive_stale_facts(older_than_days=30, max_importance=0.5, vip_floor=0.8)
+        self.assertEqual(res["archived_count"], 1)
+        self.assertEqual(res["archived_ids"], [low_unrecalled["id"]])
+
+        active_ids = {f["id"] for f in self.store.list_active()}
+        self.assertNotIn(low_unrecalled["id"], active_ids)
+        self.assertIn(low_recalled["id"], active_ids)
+        self.assertIn(vip["id"], active_ids)
+
+        hist = self.store.history(query="buffer 128")
+        self.assertEqual(hist[0]["status"], "archived")
+
+    def test_forget_and_audit_log(self) -> None:
+        r = self.store.add_fact("Λάθος σημείωση για διαγραφή.", slot_key="bad.note")
+        ok = self.store.forget_fact(r["id"], reason="wrong")
+        self.assertTrue(ok)
+        self.assertEqual(self.store.list_active(), [])
+        actions = [e["action"] for e in self.store.curator_log_entries()]
+        self.assertIn("FORGET", actions)
+
+    def test_curator_with_mock_llm_json_and_correction_promotion(self) -> None:
+        def mock_llm(_sys_p: str, user_p: str) -> str:
+            if "άλλαξε" in user_p:
+                return json.dumps({
+                    "ops": [{
+                        "action": "UPDATE",
+                        "slot_key": "nginx.port",
+                        "entity": "Nginx",
+                        "attribute": "port",
+                        "content": "Ο reverse proxy Nginx ακούει πλέον στην πόρτα 9443.",
+                        "scope": "global",
+                        "importance": 0.9,
+                    }]
+                })
+            if "καλημέρα" in user_p.lower():
+                return json.dumps({"ops": [{"action": "NOOP"}]})
+            return json.dumps({
+                "ops": [{
+                    "action": "ADD",
+                    "slot_key": "nginx.port",
+                    "entity": "Nginx",
+                    "attribute": "port",
+                    "content": "Ο reverse proxy Nginx ακούει στην πόρτα 8443.",
+                    "scope": "global",
+                    "importance": 0.9,
+                }]
+            })
+
+        curator = AstakosCurator(self.store, llm_fn=mock_llm)
+        c1 = curator.curate_turn("Ο reverse proxy Nginx ακούει στην 8443.", "Εντάξει.", origin_channel="telegram")
+        self.assertEqual(c1["results"][0]["status"], "added")
+        self.assertEqual(len(self.store.list_active()), 1)
+
+        c2 = curator.curate_turn("Αυτό άλλαξε, ο Nginx ακούει πλέον στην πόρτα 9443.", "Το ενημέρωσα.")
+        self.assertEqual(c2["results"][0]["status"], "updated")
+        active = self.store.list_active()
+        self.assertEqual(len(active), 1)
+        self.assertIn("9443", active[0]["content"])
+
+    def test_hermes_provider_prefetch_channels_precision_and_multiplexing(self) -> None:
+        prof_home = str(self.tmp / "hermes_profile")
+        p_tg = AstakosMemoryProvider()
+        p_tg.initialize(
+            "sess-tg",
+            hermes_home=prof_home,
+            db_path=str(self.db_path),
+            embedder=self.embedder,
+            gateway_session_key="agent:main:telegram:dm:1",
+            platform="telegram",
+        )
+        p_pc = AstakosMemoryProvider()
+        p_pc.initialize(
+            "sess-pc",
+            hermes_home=prof_home,
+            db_path=str(self.db_path),
+            embedder=self.embedder,
+            gateway_session_key="holdout_pc",
+            platform="local",
+        )
+        p_wa = AstakosMemoryProvider()
+        p_wa.initialize(
+            "sess-wa",
+            hermes_home=prof_home,
+            db_path=str(self.db_path),
+            embedder=self.embedder,
+            gateway_session_key="agent:main:whatsapp:dm:1",
+            platform="whatsapp",
+        )
+
+        # Seed facts across tools
+        p_tg.handle_tool_call("astakos_remember", {
+            "content": "Για το κανάλι WhatsApp, το Kestrel uploader έχει μέγιστο όριο αρχείου 5MB.",
+            "slot_key": "kestrel.max_upload.whatsapp",
+            "entity": "Kestrel uploader",
+            "attribute": "size_limit",
+            "applicable_channel": "whatsapp",
+            "importance": 0.9,
+        })
+        p_tg.handle_tool_call("astakos_remember", {
+            "content": "Για το κανάλι Telegram, το Kestrel uploader έχει μέγιστο όριο αρχείου 20MB.",
+            "slot_key": "kestrel.max_upload.telegram",
+            "entity": "Kestrel uploader",
+            "attribute": "size_limit",
+            "applicable_channel": "telegram",
+            "importance": 0.9,
+        })
+        p_tg.handle_tool_call("astakos_remember", {
+            "content": "Ο διακομιστής Helios χρησιμοποιεί τη θύρα 9443 για το metrics endpoint.",
+            "slot_key": "helios.port",
+            "entity": "Helios",
+            "attribute": "port",
+            "importance": 0.9,
+        })
+        p_pc.handle_tool_call("astakos_remember", {
+            "content": "Το ιδιωτικό WireGuard προφίλ γραφείου ονομάζεται office-tunnel και διαχειρίζεται μέσω Bitwarden.",
+            "slot_key": "wg.profile",
+            "entity": "WireGuard",
+            "attribute": "location_path",
+            "visibility": "session",
+            "importance": 0.9,
+        })
+        self.store.add_fact(
+            "Το deploy script του Vortex είναι D:\\Builds\\Vortex\\deploy_worker.ps1.",
+            ctx=p_pc._turn_ctx(),
+            slot_key="vortex.script",
+            entity="Vortex",
+            attribute="location_path",
+            importance=0.9,
+        )
+        self.store.add_fact(
+            "Το ληγμένο token EXP-771.",
+            ctx=p_pc._turn_ctx(),
+            slot_key="exp.tok",
+            valid_until=(datetime.now(timezone.utc) - timedelta(days=2)).isoformat(),
+        )
+
+        # 1. Neutral query from Telegram gets BOTH active Kestrel channel-labeled facts
+        ctx_neutral = p_tg.prefetch("Ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader;")
+        self.assertIn("20MB", ctx_neutral)
+        self.assertIn("5MB", ctx_neutral)
+
+        # 2. Deictic query on TG gets ONLY 20MB; on local (absent) abstains; on WA gets ONLY 5MB
+        ctx_deictic_tg = p_tg.prefetch("Ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader εδώ;")
+        self.assertIn("20MB", ctx_deictic_tg)
+        self.assertNotIn("5MB", ctx_deictic_tg)
+
+        ctx_deictic_pc = p_pc.prefetch("Ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader σε αυτό το κανάλι;")
+        self.assertEqual(ctx_deictic_pc, "")
+
+        # 3. Neutral fact saved from Telegram works in WhatsApp (origin_channel NEVER filters!)
+        ctx_helios = p_wa.prefetch("Σε ποια θύρα τρέχει ο διακομιστής Helios εδώ;")
+        self.assertIn("9443", ctx_helios)
+
+        # 4. Wrong attribute -> abstains
+        self.assertEqual(p_pc.prefetch("Τι έκδοση firmware έχει ο διακομιστής Helios;"), "")
+        self.assertEqual(p_pc.prefetch("Πόσο κοστίζει το Vortex deploy_worker.ps1;"), "")
+
+        # 5. Session scope isolation & expired filtering (non-secret private session note)
+        self.assertIn("office-tunnel", p_pc.prefetch("Πού βρίσκεται το ιδιωτικό WireGuard προφίλ γραφείου;"))
+        self.assertEqual(p_tg.prefetch("Πού βρίσκεται το ιδιωτικό WireGuard προφίλ γραφείου;"), "")
+        self.assertEqual(p_pc.prefetch("Τι δίνει το token EXP-771;"), "")
+
+        # 6. Exact path + Greeklish support
+        self.assertIn("deploy_worker.ps1", p_pc.prefetch(r"Πού είναι το D:\Builds\Vortex\deploy_worker.ps1;"))
+        self.assertIn("5MB", p_wa.prefetch("Poio einai to megisto orio arxeiou tou Kestrel uploader edw;"))
+
+        # 7. Real Hermes MemoryManager turn integration (when HERMES_WORKSPACE is provided)
+        if HAS_HERMES_HOST:
+            mgr = MemoryManager()
+            mgr.add_provider(p_tg)
+            agent = SimpleNamespace(_memory_manager=mgr, _user_turn_count=1, session_id="t-unit", _emit_status=lambda _s: None)
+            raw_ctx = _memory_turn_start_and_prefetch(agent, "Ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader εδώ;", None, "")
+            api = compose_user_api_content("Ποιο είναι το μέγιστο όριο αρχείου του Kestrel uploader εδώ;", raw_ctx, "") or ""
+            self.assertIn("20MB", api)
+            self.assertNotIn("5MB", api)
+            self.assertIsNotNone(p_tg.recall_status())
+            self.assertEqual(p_tg.recall_status().count, 1)
+
+        p_tg.shutdown()
+        p_pc.shutdown()
+        p_wa.shutdown()
+
+    def test_partial_correction_split_update_preserves_untouched_parts(self) -> None:
+        parent = self.store.add_fact(
+            "Για το Cedar NAS το backup τρέχει με Borg στις 02:30, αποθηκεύει στο /mnt/vault και κρατάει retention 30 ημέρες.",
+            slot_key="cedar.backup.summary",
+            entity="Cedar NAS",
+            attribute="schedule",
+            domain="database_analytics",
+            applicable_channel=None,
+            origin_channel="telegram",
+            importance=0.9,
+        )
+        res = self.store.split_update_fact(
+            parent["id"],
+            [
+                {
+                    "content": "Το backup του Cedar NAS τρέχει στις 03:45.",
+                    "slot_key": "cedar.backup.time",
+                    "entity": "Cedar NAS",
+                    "attribute": "schedule",
+                    "domain": "database_analytics",
+                    "importance": 0.9,
+                },
+                {
+                    "content": "Το backup του Cedar NAS χρησιμοποιεί Borg, αποθηκεύει στο /mnt/vault και κρατάει retention 30 ημέρες.",
+                    "slot_key": "cedar.backup.config",
+                    "entity": "Cedar NAS",
+                    "attribute": "backup_tool",
+                    "domain": "database_analytics",
+                    "importance": 0.9,
+                },
+            ],
+        )
+        self.assertEqual(res["status"], "split_updated")
+        self.assertEqual(len(res["new_ids"]), 2)
+
+        active = self.store.list_active()
+        active_text = " ".join(f["content"] for f in active)
+        self.assertIn("03:45", active_text)
+        self.assertNotIn("02:30", active_text)
+        self.assertIn("Borg", active_text)
+        self.assertIn("/mnt/vault", active_text)
+        self.assertIn("30 ημέρες", active_text)
+        self.assertTrue(all(f["merged_from"] == [parent["id"]] for f in active))
+
+        hist = self.store.history(entity="Cedar NAS")
+        statuses = {h["id"]: h["status"] for h in hist}
+        self.assertEqual(statuses[parent["id"]], "superseded")
+
+    def test_merge_facts_and_cross_channel_merge_guard(self) -> None:
+        p1 = self.store.add_fact(
+            "Ο reverse proxy Polaris ακούει στη θύρα 7443.",
+            slot_key="polaris.port",
+            entity="Polaris",
+            attribute="port",
+            importance=0.85,
+        )
+        p2 = self.store.add_fact(
+            "Ο Polaris έχει ενεργό TLS auto-reload.",
+            slot_key="polaris.tls",
+            entity="Polaris",
+            attribute="config",
+            importance=0.85,
+        )
+        merged = self.store.merge_facts(
+            [p1["id"], p2["id"]],
+            "Ο reverse proxy Polaris ακούει στη θύρα 7443 με ενεργό TLS auto-reload.",
+            slot_key="polaris.unified",
+            entity="Polaris",
+            attribute="port",
+            importance=0.9,
+        )
+        self.assertEqual(merged["status"], "merged")
+        active = self.store.list_active()
+        self.assertEqual(len(active), 1)
+        self.assertIn("7443", active[0]["content"])
+        self.assertIn("TLS auto-reload", active[0]["content"])
+        self.assertEqual(set(active[0]["merged_from"]), {p1["id"], p2["id"]})
+
+        # Safety guard: conflicting channels MUST be rejected without superseding
+        c_tg = self.store.add_fact(
+            "Για το Telegram το όριο του Kestrel είναι 20MB.",
+            entity="Kestrel",
+            applicable_channel="telegram",
+        )
+        c_wa = self.store.add_fact(
+            "Για το WhatsApp το όριο του Kestrel είναι 5MB.",
+            entity="Kestrel",
+            applicable_channel="whatsapp",
+        )
+        rej = self.store.merge_facts(
+            [c_tg["id"], c_wa["id"]],
+            "Το όριο του Kestrel είναι 5MB ή 20MB.",
+            entity="Kestrel",
+        )
+        self.assertEqual(rej["status"], "rejected")
+        self.assertEqual(rej["reason"], "conflicting_applicable_channels")
+        active_ids = {f["id"] for f in self.store.list_active()}
+        self.assertIn(c_tg["id"], active_ids)
+        self.assertIn(c_wa["id"], active_ids)
+
+    def test_read_side_one_hop_entity_bridge_synthesis_and_negative_safety(self) -> None:
+        pv = AstakosMemoryProvider()
+        pv.initialize(
+            "sess-bridge",
+            hermes_home=str(self.tmp / "home_bridge"),
+            db_path=str(self.db_path),
+            embedder=self.embedder,
+            gateway_session_key="bridge_pc",
+            platform="local",
+        )
+        tctx = pv._turn_ctx()
+        self.store.add_fact(
+            "Το project Vortex φιλοξενείται στον server Atlas.",
+            ctx=tctx,
+            slot_key="vortex.host",
+            entity="Vortex",
+            attribute="host",
+            relationships=[{"subject": "Vortex", "predicate": "hosted_on", "object": "Atlas", "polarity": "positive"}],
+            importance=0.9,
+        )
+        self.store.add_fact(
+            "Ο server Atlas τρέχει Ubuntu 24.04 και έχει SSH στη θύρα 2222.",
+            ctx=tctx,
+            slot_key="atlas.ssh",
+            entity="Atlas",
+            attribute="port",
+            importance=0.9,
+        )
+        # Mere mention WITHOUT relationship must NOT bridge!
+        self.store.add_fact(
+            "Το project MentionOnly συζητήθηκε δίπλα στον server Atlas.",
+            ctx=tctx,
+            slot_key="mention.only",
+            entity="MentionOnly",
+            attribute="note",
+            importance=0.7,
+        )
+
+        # Compositional 1-hop structured relationship: Vortex -> Atlas -> SSH port 2222
+        ctx_bridge = pv.prefetch("Σε ποια θύρα συνδέομαι με SSH για το project Vortex;")
+        self.assertIn("Atlas", ctx_bridge)
+        self.assertIn("2222", ctx_bridge)
+
+        # Negative wrong-attribute query & mention-only entity MUST abstain cleanly
+        self.assertEqual(pv.prefetch("Πόσο κοστίζει η συνδρομή για το project Vortex;"), "")
+        self.assertEqual(pv.prefetch("Σε ποια θύρα συνδέομαι με SSH για το project MentionOnly;"), "")
+        pv.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
