@@ -258,7 +258,7 @@ def extract_markdown_memory_ro(md_path: Path, *, source_label: str) -> List[Sour
                 category="hermes_curated_md",
                 importance=0.9,
                 confidence=0.9,
-                verification_state="user_confirmed",
+                verification_state="uncertain",
                 visibility="global",
             )
         )

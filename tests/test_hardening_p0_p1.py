@@ -466,6 +466,7 @@ class AstakosHardeningTests(unittest.TestCase):
         from astakos_memory.migration import (
             SourceRecord,
             _assert_not_live_hermes_target,
+            extract_markdown_memory_ro,
             rollback_migration_batch,
             run_migration,
         )
@@ -474,6 +475,12 @@ class AstakosHardeningTests(unittest.TestCase):
         protected = self.tmp / "protected_hermes_home"
         with self.assertRaises(PermissionError):
             _assert_not_live_hermes_target(protected / "astakos_memory" / "test.db", protected_hermes_home=protected)
+
+        markdown = self.tmp / "MEMORY.md"
+        markdown.write_text("- The synthetic gateway uses port 9876.\n", encoding="utf-8")
+        exported = extract_markdown_memory_ro(markdown, source_label="hermes_MEMORY_md")
+        self.assertEqual(len(exported), 1)
+        self.assertEqual(exported[0].verification_state, "uncertain")
 
         recs = [
             SourceRecord("legacy_profile_facts", "p:1", "Ο Κώστας έχει συνάντηση κάθε Τετάρτη; επίσης το workshop τρέχει στο Node-A.", category="work", entity="Κώστας"),
