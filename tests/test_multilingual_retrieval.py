@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -66,6 +67,38 @@ class MultilingualRetrievalTest(unittest.TestCase):
             with self.subTest(query=query):
                 hits, _ = self.store.search_active(query)
                 self.assertIsNotNone(next(h for h in hits if h["id"] == target["id"])["fts_rank"])
+
+    def test_explicit_telegram_greeklish_recall_prioritizes_full_entity_match(self):
+        profile = self.provider._turn_ctx().profile_id
+        desktop = AccessContext(profile_id=profile, user_id="synthetic-owner", verified_channel="desktop")
+        telegram = AccessContext(profile_id=profile, user_id="synthetic-owner", verified_channel="telegram")
+        entity = "Αρχείο Ζέφυρος Βήτα"
+        content = "Το δοκιμαστικό Αρχείο Ζέφυρος Βήτα ακούει στη θύρα 4817 και κρατά αντίγραφα για 19 ημέρες."
+        target = self.store.add_fact(content, entity=entity, ctx=desktop)["id"]
+        restricted = self.store.add_fact(
+            "Το Αρχείο Ζέφυρος Βήτα έχει θυρίδα ελέγχου.",
+            entity=entity, ctx=desktop, applicable_channel="desktop",
+        )["id"]
+        distractors = [
+            f"Το Αρχείο Ζέφυρος {suffix} ακούει στη θύρα {port}."
+            for port, suffix in enumerate(("Άλφα", "Γάμμα", "Δέλτα", "Εψιλον", "Ζήτα", "Ήτα"), start=5300)
+        ]
+        embedder = self.store.embedder
+        query_vector = np.zeros(embedder.dim, dtype=np.float32)
+        query_vector[embedder._indices[content]] = 0.22
+        for distractor in distractors:
+            self.store.add_fact(distractor, importance=0.9)
+            query_vector[embedder._indices[distractor]] = 0.34
+
+        query = "Se poia thira akouei to Arxeio Zefyros Vita?"
+        with patch.object(embedder, "embed_query", return_value=query_vector), patch.object(
+            self.provider, "_turn_ctx", return_value=telegram,
+        ):
+            recall = json.loads(self.provider.handle_tool_call("astakos_recall", {"query": query}))
+            self.assertEqual(recall["results"][0]["id"], target)
+            self.assertNotIn(restricted, {row["id"] for row in recall["results"]})
+            _, normalized = self.store.search_active(query, ctx=telegram)
+            self.assertIn("αρχείο ζέφυρος βήτα", normalized)
 
     def test_distinct_homophones_are_not_disambiguated_from_vocabulary_alone(self):
         self.store.add_fact("Η φόρμα ζητάει τον τύπο του εισιτηρίου.")
@@ -142,3 +175,77 @@ class MultilingualRetrievalTest(unittest.TestCase):
         prefetch = self.provider.prefetch(query)
         self.assertIn("FABLE-271", prefetch)
         self.assertNotIn("FABLE-272", prefetch)
+
+    def test_greeklish_x_fallback_respects_xi_precedence_ambiguity_and_protected_ids(self):
+        from astakos_memory.text_norm import build_phonetic_vocab_from_texts, normalize_greeklish_query
+
+        # 1. ξ keeps precedence when both ξ and χ exist unambiguously in authorized vocab
+        v_both = build_phonetic_vocab_from_texts(["Το τάξι είναι έτοιμο.", "Το ταχύ δίκτυο τρέχει."])
+        self.assertEqual(normalize_greeklish_query("Poio einai to taxi?", v_both), "ποιο είναι το τάξι?")
+
+        # 2. Ambiguous ξ homophones block x -> χ fallback even when unambiguous χ word matches
+        v_ambig_xi = build_phonetic_vocab_from_texts(["Η τάξη άρχισε.", "Το τάξι ήρθε.", "Το ταχύ ρεύμα."])
+        self.assertEqual(normalize_greeklish_query("Poio einai to taxi?", v_ambig_xi), "ποιο ειναι το taxi?")
+
+        # 3. Ambiguous χ homophones are not disambiguated
+        v_ambig_chi = build_phonetic_vocab_from_texts(["Ο χήρος έφυγε.", "Ο χοίρος έφαγε."])
+        self.assertEqual(normalize_greeklish_query("Xiros", v_ambig_chi), "Xiros")
+
+        # 4. Protected technical IDs containing x or "arxeio" remain verbatim
+        v_prot = build_phonetic_vocab_from_texts(["Το Αρχείο Ζέφυρος Βήτα. Χρήση codex και nginx."])
+        path_q = r"Se poio fakelo einai to C:\work\arxeio\test.txt?"
+        self.assertIn(r"C:\work\arxeio\test.txt", normalize_greeklish_query(path_q, v_prot))
+        slug_q = "Se poia thira trexei to arxeio_service kai to nginx kai to codex?"
+        slug_norm = normalize_greeklish_query(slug_q, v_prot)
+        self.assertIn("arxeio_service", slug_norm)
+        self.assertIn("nginx", slug_norm)
+        self.assertIn("codex", slug_norm)
+        tech_q = "Ti egine me to ticket XRAY-4812 kai to x86_64 kai to 0xdeadbeef?"
+        tech_norm = normalize_greeklish_query(tech_q, v_prot)
+        self.assertIn("XRAY-4812", tech_norm)
+        self.assertIn("x86_64", tech_norm)
+        self.assertIn("0xdeadbeef", tech_norm)
+
+    def test_greeklish_entity_boost_requires_full_multiword_entity_and_defers_to_strong_ids(self):
+        profile = self.provider._turn_ctx().profile_id
+        desktop = AccessContext(profile_id=profile, user_id="synthetic-owner", verified_channel="desktop")
+        telegram = AccessContext(profile_id=profile, user_id="synthetic-owner", verified_channel="telegram")
+        stranger = AccessContext(profile_id=profile, user_id="other-user", verified_channel="telegram")
+
+        target = self.store.add_fact(
+            "Το Αρχείο Ζέφυρος Βήτα ακούει στη θύρα 4829.", entity="Αρχείο Ζέφυρος Βήτα", ctx=desktop,
+        )["id"]
+        sibling = self.store.add_fact(
+            "Το Αρχείο Ζέφυρος Άλφα ακούει στη θύρα 5300.", entity="Αρχείο Ζέφυρος Άλφα", ctx=desktop,
+        )["id"]
+        single = self.store.add_fact(
+            "Ο Ζέφυρος έχει θύρα 5301.", entity="Ζέφυρος", ctx=desktop,
+        )["id"]
+        ticket = self.store.add_fact(
+            "Το ticket ORION-4812 αφορά το Αρχείο Ζέφυρος Βήτα.", entity="Αρχείο Ζέφυρος Βήτα", ctx=desktop,
+        )["id"]
+        desk_only = self.store.add_fact(
+            "Στο Desktop το Αρχείο Ζέφυρος Βήτα έχει ιδιωτική θύρα 9998.",
+            entity="Αρχείο Ζέφυρος Βήτα", ctx=desktop, applicable_channel="desktop",
+        )["id"]
+
+        # Full multiword entity gets +0.20 boost whereas sibling / single-word entity do not
+        hits_tg, norm_tg = self.store.search_active("Se poia thira akouei to Arxeio Zefyros Vita?", ctx=telegram)
+        self.assertIn("αρχείο ζέφυρος βήτα", norm_tg)
+        by_id = {h["id"]: h for h in hits_tg}
+        self.assertNotIn(desk_only, by_id)
+        self.assertGreaterEqual(by_id[target]["score"] - by_id[sibling]["score"], 0.15)
+        self.assertGreater(by_id[target]["score"], by_id[single]["score"])
+
+        # strong_ids precedence overrides full multiword entity boost
+        hits_id, _ = self.store.search_active(
+            "Se poia thira akouei to Arxeio Zefyros Vita gia ORION-4812?", ctx=telegram,
+        )
+        self.assertEqual(hits_id[0]["id"], ticket)
+        self.assertEqual(hits_id[0]["exact_id_hits"], 1)
+
+        # Unauthorized caller gets empty hits and no vocab leakage
+        q = "Se poia thira akouei to Arxeio Zefyros Vita?"
+        other_hits, other_norm = self.store.search_active(q, ctx=stranger)
+        self.assertEqual(other_hits, [])
+        self.assertEqual(other_norm, q)

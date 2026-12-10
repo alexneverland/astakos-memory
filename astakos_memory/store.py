@@ -2281,6 +2281,8 @@ class AstakosStore:
                         pass
 
         strong_ids = extract_strong_ids(query)
+        normalized_phrase = f" {' '.join(folded_tokens(norm_query))} " if norm_query != query and not strong_ids else ""
+        raw_phrase = f" {' '.join(folded_tokens(query))} " if normalized_phrase else ""
         dense_pairs = [(idx, float(dense_scores.get(f["id"], 0.0))) for idx, f in enumerate(active)]
         dense_order = sorted(dense_pairs, key=lambda x: -x[1])
         dense_rank_map = {idx: rk for rk, (idx, _) in enumerate(dense_order)}
@@ -2299,6 +2301,12 @@ class AstakosStore:
                 # Preserve the full-match boost without giving a shared path
                 # the same weight as a match on the path and requested ticket.
                 score += 0.35 * exact_hits / len(strong_ids)
+            elif normalized_phrase and f_rank is not None:
+                entity_tokens = folded_tokens(fact.get("entity") or "")
+                if len(entity_tokens) >= 2:
+                    entity_phrase = f" {' '.join(entity_tokens)} "
+                    if entity_phrase in normalized_phrase and entity_phrase not in raw_phrase:
+                        score += 0.20
             fact["fts_rank"] = f_rank
             fact["exact_id_hits"] = exact_hits
             fact["score"] = score
