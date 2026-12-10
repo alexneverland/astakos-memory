@@ -18,7 +18,7 @@ If your threat model requires **zero cloud egress**, set `curator_provider` in `
 - **Fail-closed missing identity**: When `ctx.user_id` is empty, caller queries are blocked from accessing any fact or relationship carrying a non-empty `owner_user_id`.
 - **SQL and Python parity**: Pre-filtering (`sql_read_filter`) and row validation (`can_read_fact`) apply identical visibility, session, owner, and expiry rules.
 - **No scope widening on mutation**: `UPDATE` and `SPLIT_UPDATE` preserve `visibility="session"` / `"user_private"` and `applicable_channel` unless explicitly authorized in trusted code.
-- **Channel vs. provenance**: `origin_channel` logs where a fact was discussed; `applicable_channel` restricts where a channel-specific rule applies (`deictic_only` for ambiguous *"here"* queries).
+- **Channel vs. provenance**: `origin_channel` records where a fact was discussed. `applicable_channel` limits retrieval, including explicit recall and history, to the matching verified transport. Text in a query never grants channel access.
 
 ## Pinned Provider Routing (`allow_fallback: false`)
 
