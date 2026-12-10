@@ -571,17 +571,18 @@ class AstakosCurator:
 
             replaces_id = op.get("replaces_id")
             slot_key = str(op.get("slot_key") or "").strip()
-            if action == "ADD" and replaces_id is None and looks_like_memory_correction(op["content"]) and slot_key:
-                # Promote ONLY when shortlist resolves unambiguously to 1 canonical single-value fact
-                matching = [
-                    f["id"] for f in candidates
-                    if f.get("slot_key") == slot_key
-                    and f.get("memory_type") not in _MULTI_VALUE_TYPES
-                    and f.get("relation_type") not in _EPISODIC_RELATION_TYPES
-                ]
-                if len(matching) == 1:
-                    action = "UPDATE"
-                    replaces_id = matching[0]
+            op_rel = str(op.get("relation_type") or "").strip().lower()
+            if (
+                action == "ADD"
+                and replaces_id is None
+                and slot_key
+                and looks_like_memory_correction(op["content"])
+                and op["memory_type"] not in _MULTI_VALUE_TYPES
+                and op_rel not in _EPISODIC_RELATION_TYPES
+            ):
+                # Delegate slot-only correction resolution to the store write transaction so all active
+                # compatible canonical records are checked beyond any retrieval shortlist truncation.
+                action = "UPDATE"
 
             if action == "UPDATE":
                 res = self.store.update_fact(
@@ -595,7 +596,7 @@ class AstakosCurator:
                     domain=str(op.get("domain") or "").strip(),
                     structured_value=op.get("structured_value") if isinstance(op.get("structured_value"), dict) else None,
                     memory_type=op["memory_type"],
-                    visibility=vis if replaces_id is None else (op.get("visibility") or op.get("scope")),
+                    visibility=(op.get("visibility") or op.get("scope")),
                     applicable_channel=app_ch if "applicable_channel" in op else None,
                     origin_channel=eff_ctx.origin_channel or origin_channel,
                     importance=importance,
@@ -615,6 +616,8 @@ class AstakosCurator:
                     had_stale = True
                 elif "denied" in str(res.get("reason")) or "unauthorized" in str(res.get("reason")):
                     had_auth_reject = True
+                elif st == "rejected":
+                    had_invalid_op = True
                 results.append({"action": "UPDATE", **res})
                 continue
 

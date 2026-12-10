@@ -673,3 +673,8 @@ class AstakosMemoryProvider(MemoryProvider):
 def canonical_entity_id_safe(raw: str) -> str:
     import hashlib
     return hashlib.sha256((raw or "").encode("utf-8")).hexdigest()[:12]
+
+
+def register(ctx: Any) -> None:
+    """Register a fresh per-load Astakos MemoryProvider instance with Hermes."""
+    ctx.register_memory_provider(AstakosMemoryProvider())

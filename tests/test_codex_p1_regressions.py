@@ -14,6 +14,7 @@ import unittest
 PKG_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PKG_ROOT))
 
+import astakos_memory  # noqa: E402
 from astakos_memory import AstakosMemoryProvider  # noqa: E402
 from astakos_memory.authz import AccessContext, canonical_profile_id  # noqa: E402
 from astakos_memory.curator import AstakosCurator, CuratorConfig  # noqa: E402
@@ -504,7 +505,8 @@ class CodexP1RegressionTests(unittest.TestCase):
             bot_active_before = [f for f in store.list_active(ctx=ctx) if f.get("slot_key") == "bot.model"]
             self.assertEqual(len(bot_active_before), 2)
 
-            # Curator ADD->UPDATE promotion MUST NOT auto-promote when shortlist has >1 matching canonical facts
+            # Curator ADD correction with >1 matching canonical facts promotes to slot-only UPDATE
+            # and is rejected atomically in the store (no silent fallback to ADD)
             curator_multi = AstakosCurator(
                 store,
                 llm_fn=lambda _s, _u: json.dumps({
@@ -519,10 +521,12 @@ class CodexP1RegressionTests(unittest.TestCase):
                 config=CuratorConfig(provider="mock", model="mock"),
             )
             cur_res = curator_multi.curate_turn("Actually Bot changed to model omega.", "Ok.", ctx=ctx)
-            self.assertEqual(cur_res["results"][0]["action"], "ADD")
+            self.assertEqual(cur_res["status"], "rejected")
+            self.assertEqual(cur_res["ops_applied"], 0)
+            self.assertEqual(cur_res["results"][0]["action"], "UPDATE")
+            self.assertEqual(cur_res["results"][0]["reason"], "ambiguous_slot_target")
             bot_active_ids = {f["id"] for f in store.list_active(ctx=ctx) if f.get("slot_key") == "bot.model"}
-            self.assertIn(exp_upd["id"], bot_active_ids)
-            self.assertIn(r_wa["id"], bot_active_ids)
+            self.assertEqual(bot_active_ids, {exp_upd["id"], r_wa["id"]})
         finally:
             store.close()
 
@@ -904,6 +908,187 @@ class CodexP1RegressionTests(unittest.TestCase):
                 self.assertNotIn("7777", miss_bob_alias)
             finally:
                 pv_alice.shutdown()
+        finally:
+            store.close()
+
+    # ------------------------------------------------------------------
+    # PR #2 Review Finding 1: Restore register(ctx) plugin registration hook
+    # ------------------------------------------------------------------
+
+    def test_pr2_1_register_hook_registers_single_provider_without_hermes_workspace(self) -> None:
+        registered: list[object] = []
+
+        class _FakeRegisterCtx:
+            def register_memory_provider(self, provider: object) -> None:
+                registered.append(provider)
+
+        self.assertTrue(callable(getattr(astakos_memory, "register", None)))
+        astakos_memory.register(_FakeRegisterCtx())
+        self.assertEqual(len(registered), 1)
+        self.assertIsInstance(registered[0], AstakosMemoryProvider)
+
+        # Repeated registration calls produce fresh isolated instances (one per call)
+        astakos_memory.register(_FakeRegisterCtx())
+        self.assertEqual(len(registered), 2)
+        self.assertIsInstance(registered[1], AstakosMemoryProvider)
+        self.assertIsNot(registered[0], registered[1])
+
+    # ------------------------------------------------------------------
+    # PR #2 Review Finding 2: Resolve implicit slot corrections in the store
+    # ------------------------------------------------------------------
+
+    def test_pr2_2_implicit_slot_correction_resolves_in_store_beyond_shortlist(self) -> None:
+        store = AstakosStore(self.db_path, self.embedder, profile_id=self.prof_id)
+        try:
+            ctx_alice = AccessContext(profile_id=self.prof_id, session_id="s-slot-store", user_id="alice")
+            ctx_bob = AccessContext(profile_id=self.prof_id, session_id="s-slot-store", user_id="bob")
+
+            # Seed two compatible active canonical facts sharing the same slot_key (telegram + whatsapp)
+            r_ep_tg = store.add_fact(
+                "Gateway switched to port 8999 on zeta for telegram.",
+                ctx=ctx_alice,
+                slot_key="gateway.endpoint",
+                entity="Gateway",
+                visibility="global",
+                applicable_channel="telegram",
+                importance=0.98,
+            )
+            r_ep_wa = store.add_fact(
+                "Unrelated channel note for archival reference gamma.",
+                ctx=ctx_alice,
+                slot_key="gateway.endpoint",
+                entity="Gateway",
+                visibility="global",
+                applicable_channel="whatsapp",
+                importance=0.20,
+            )
+            self.assertEqual(r_ep_tg["status"], "added")
+            self.assertEqual(r_ep_wa["status"], "added")
+
+            # Push r_ep_wa completely out of curator's top-10 shortlist while keeping r_ep_tg inside top-10
+            query_text = "Actually Gateway switched to port 8999 on zeta."
+            for idx in range(10):
+                fill_res = store.add_fact(
+                    f"Gateway switched to zeta shard note {idx} backup.",
+                    ctx=ctx_alice,
+                    slot_key=f"gateway.filler.{idx}",
+                    entity="Filler",
+                    visibility="global",
+                    importance=0.85,
+                )
+                self.assertEqual(fill_res["status"], "added")
+
+            shortlist, _ = store.search_active(query_text, ctx=ctx_alice, top_k=10)
+            shortlist_slot_hits = [f["id"] for f in shortlist if f.get("slot_key") == "gateway.endpoint"]
+            self.assertEqual(len(shortlist_slot_hits), 1)
+            self.assertIn(r_ep_tg["id"], shortlist_slot_hits)
+            self.assertNotIn(r_ep_wa["id"], shortlist_slot_hits)
+
+            count_before = len(store.list_active(ctx=ctx_alice))
+
+            # Implicit ADD correction omitting replaces_id MUST still be rejected in store (not tricked by top-10 shortlist)
+            cur_amb = AstakosCurator(
+                store,
+                llm_fn=lambda _s, _u: json.dumps({
+                    "ops": [{
+                        "action": "ADD",
+                        "content": "Actually Gateway switched to port 8999 on zeta.",
+                        "slot_key": "gateway.endpoint",
+                        "entity": "Gateway",
+                    }]
+                }),
+                config=CuratorConfig(provider="mock", model="mock"),
+            )
+            res_amb = cur_amb.curate_turn(query_text, "Noted.", ctx=ctx_alice)
+            self.assertEqual(res_amb["status"], "rejected")
+            self.assertEqual(res_amb["ops_applied"], 0)
+            self.assertEqual(res_amb["results"][0]["action"], "UPDATE")
+            self.assertEqual(res_amb["results"][0]["reason"], "ambiguous_slot_target")
+
+            active_after_amb = {f["id"]: f for f in store.list_active(ctx=ctx_alice)}
+            self.assertEqual(len(active_after_amb), count_before)
+            self.assertIn(r_ep_tg["id"], active_after_amb)
+            self.assertIn(r_ep_wa["id"], active_after_amb)
+
+            # Zero compatible targets -> implicit correction rejects without silently adding a new fact
+            cur_zero = AstakosCurator(
+                store,
+                llm_fn=lambda _s, _u: json.dumps({
+                    "ops": [{
+                        "action": "ADD",
+                        "content": "Actually MissingService switched to port 7000.",
+                        "slot_key": "missing.service.port",
+                        "entity": "MissingService",
+                    }]
+                }),
+                config=CuratorConfig(provider="mock", model="mock"),
+            )
+            res_zero = cur_zero.curate_turn("Actually MissingService switched to port 7000.", "Noted.", ctx=ctx_alice)
+            self.assertEqual(res_zero["status"], "rejected")
+            self.assertEqual(res_zero["ops_applied"], 0)
+            self.assertEqual(res_zero["results"][0]["action"], "UPDATE")
+            self.assertEqual(res_zero["results"][0]["reason"], "target_not_found_or_unauthorized")
+            self.assertEqual(len(store.list_active(ctx=ctx_alice)), count_before)
+
+            # Exactly one compatible active canonical fact for Alice (even with Bob owning same slot_key) succeeds
+            r_alice_single = store.add_fact(
+                "Service port is 9444.",
+                ctx=ctx_alice,
+                slot_key="service.port",
+                entity="Service",
+                visibility="global",
+            )
+            r_bob_same_slot = store.add_fact(
+                "Bob service port is 9111.",
+                ctx=ctx_bob,
+                slot_key="service.port",
+                entity="Service",
+                visibility="global",
+            )
+            self.assertEqual(r_alice_single["status"], "added")
+            self.assertEqual(r_bob_same_slot["status"], "added")
+
+            cur_single = AstakosCurator(
+                store,
+                llm_fn=lambda _s, _u: json.dumps({
+                    "ops": [{
+                        "action": "ADD",
+                        "content": "Actually Service port changed to 9555.",
+                        "slot_key": "service.port",
+                        "entity": "Service",
+                    }]
+                }),
+                config=CuratorConfig(provider="mock", model="mock"),
+            )
+            res_single = cur_single.curate_turn("Actually Service port changed to 9555.", "Updated.", ctx=ctx_alice)
+            self.assertEqual(res_single["status"], "curated")
+            self.assertEqual(res_single["ops_applied"], 1)
+            self.assertEqual(res_single["results"][0]["action"], "UPDATE")
+            self.assertEqual(res_single["results"][0]["status"], "updated")
+            new_single_id = res_single["results"][0]["id"]
+
+            alice_hist = store.history(ctx=ctx_alice, slot_key="service.port")
+            by_id = {h["id"]: h for h in alice_hist}
+            self.assertEqual(by_id[new_single_id]["status"], "active")
+            self.assertIn("9555", by_id[new_single_id]["content"])
+            self.assertEqual(by_id[r_alice_single["id"]]["status"], "superseded")
+            self.assertEqual(by_id[r_alice_single["id"]]["superseded_by"], new_single_id)
+
+            # Bob's distinct-owner slot remains untouched and active
+            bob_active = {f["id"]: f for f in store.list_active(ctx=ctx_bob)}
+            self.assertIn(r_bob_same_slot["id"], bob_active)
+
+            # Explicit-ID update on r_ep_tg still succeeds cleanly without disturbing r_ep_wa
+            exp_tg = store.update_fact(
+                "Gateway endpoint on telegram now uses port 8200.",
+                ctx=ctx_alice,
+                replaces_id=r_ep_tg["id"],
+            )
+            self.assertEqual(exp_tg["status"], "updated")
+            active_final = {f["id"] for f in store.list_active(ctx=ctx_alice)}
+            self.assertIn(exp_tg["id"], active_final)
+            self.assertIn(r_ep_wa["id"], active_final)
+            self.assertNotIn(r_ep_tg["id"], active_final)
         finally:
             store.close()
 
