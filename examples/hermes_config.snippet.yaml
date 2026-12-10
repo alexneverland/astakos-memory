@@ -1,0 +1,5 @@
+# Snippet for $HERMES_HOME/config.yaml
+memory:
+  provider: astakos-memory
+  memory_enabled: false
+  user_profile_enabled: false

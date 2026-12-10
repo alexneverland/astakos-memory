@@ -1,0 +1,8 @@
+{
+  "curator_provider": "openai-codex",
+  "curator_model": "gpt-6.2-sol",
+  "allow_fallback": false,
+  "model_name": "sentence-transformers/paraphrase-multilingual-mpnet-base-v2",
+  "local_files_only": true,
+  "use_sqlite_vec": false
+}

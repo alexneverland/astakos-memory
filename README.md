@@ -1,2 +1,291 @@
-# astakos-memory
-Multilingual, privacy-aware long-term memory for Hermes Agent. Curated atomic knowledge, temporal facts, structured relationships and local hybrid retrieval.
+# Astakos Memory
+
+**Remember knowledge, not conversations.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB.svg)](pyproject.toml)
+[![Status: Beta](https://img.shields.io/badge/status-0.2.0--beta.1-orange.svg)](CHANGELOG.md)
+[![Hermes Plugin](https://img.shields.io/badge/Hermes_Agent-Community_Plugin-6f42c1.svg)](docs/INSTALLATION.md)
+
+A multilingual, privacy-aware long-term `MemoryProvider` plugin for **Hermes Agent**. Astakos Memory replaces raw conversation dumps with **curated atomic knowledge**, **temporal version chains**, **structured one-hop entity relationships**, and **local hybrid lexical + semantic retrieval** tuned for Greek, Greeklish, English, and mixed-language workflows.
+
+> **Independent Community Project**: Astakos Memory is an independent open-source community plugin (originating from the `Astakos v2` write-side curation model) and is **not** an official Hermes or Nous Research product.
+
+---
+
+## Table of Contents
+
+- [Why Astakos Memory Exists](#why-astakos-memory-exists)
+- [Key Features](#key-features)
+- [Architecture](#architecture)
+- [How the Curator Extracts Knowledge](#how-the-curator-extracts-knowledge)
+- [How Hybrid Retrieval Works](#how-hybrid-retrieval-works)
+- [Examples: Greek, Greeklish, Temporal & 1-Hop Recall](#examples-greek-greeklish-temporal--1-hop-recall)
+- [Compatibility & System Requirements](#compatibility--system-requirements)
+- [Quick Installation](#quick-installation)
+- [Provider & Model Configuration](#provider--model-configuration)
+- [Memory Tools](#memory-tools)
+- [Reproducible Benchmarks & Vector Backend Comparison](#reproducible-benchmarks--vector-backend-comparison)
+- [Privacy Model & Cloud Egress Limitations](#privacy-model--cloud-egress-limitations)
+- [Backup & Rollback](#backup--rollback)
+- [Known Limitations](#known-limitations)
+- [Documentation Index](#documentation-index)
+- [Contributing & License](#contributing--license)
+
+---
+
+## Why Astakos Memory Exists
+
+Conversation-dump memory plugins often save raw user messages verbatim into working memory. Over time, that causes three practical problems:
+
+1. **Contradictions accumulate**: updating a server port, schedule, or TTL appends another chunk instead of superseding the old one, causing stale values to leak back into prompt context.
+2. **Compound edits corrupt untouched facts**: changing one detail inside a multi-clause note can overwrite unrelated configuration stored in the same record.
+3. **Multilingual inflection and transliteration gaps**: queries in Greek inflections (e.g., *Νικολάου* vs stored *Νικόλαος*) or mixed Greeklish (*"poia thira exei o Atlas?"*) frequently miss strict English tokenizers and narrow lexical gates.
+
+Astakos Memory separates **write-side LLM curation** from **fast, deterministic, authorization-enforced local retrieval** inside a single SQLite WAL database.
+
+---
+
+## Key Features
+
+- **Curated Atomic Storage (`AstakosCurator`)**: Distills completed turns into `ADD`, `UPDATE`, partial `SPLIT_UPDATE`, `MERGE`, `FORGET`, or `NOOP` operations instead of storing raw chat logs.
+- **Temporal History & Supersession**: Replaced single-value slots retain `status='superseded'` chains with `valid_from` / `valid_until`, queryable on demand via `astakos_history`.
+- **Structured 1-Hop Entity Relationships**: Maintains an explicit `entity_relationships` graph (positive and negated links) so queries about a project resolve facts on its host server without unsafe substring guessing.
+- **Multilingual Greek / Greeklish / English Support**:
+  - Local 768-dimensional ONNX embeddings via `sentence-transformers/paraphrase-multilingual-mpnet-base-v2` (`fastembed`).
+  - NFKD accent/final-sigma folding (`ς -> σ`), conservative inflection stemming (`greek_stem`), and token-level Greeklish normalization (`text_norm.py`).
+- **Mandatory Authorization & Fail-Closed Design**:
+  - Immutable per-turn `AccessContext` separates `profile_id`, `agent_identity`, `user_id`, `session_id`, `gateway_session_key`, `origin_channel`, `applicable_channel`, and `visibility` (`global`, `session`, `user_private`).
+  - Missing caller identity fails closed for owner-restricted records.
+  - Strict JSON schema validation and untrusted-data prompt fencing against prompt injection.
+  - Regex secret scrubbing (`API_KEY`, OAuth/Bearer, JWT, SSH/WireGuard private keys, credential URLs, passwords/PINs) before persistence, logging, and LLM calls.
+- **Sub-40 ms Local Prefetch**: Cached exact NumPy cosine similarity + FTS5/BM25 hybrid ranking with no mandatory LLM call on the read path.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    T["Completed Turn (User + Assistant)"] --> SF["Secret & Noise Prefilter (text_norm.py)"]
+    SF -->|"Blocked / Trivial"| SKIP["NOOP (0 LLM calls)"]
+    SF -->|"Candidate Turn"| SC["Authorized Shortlist (store.search_active)"]
+    SC --> CUR["Write-Side Curator (Pinned LLM Provider, allow_fallback=false)"]
+    CUR --> VAL["Deterministic Validator (JSON schema, allowed IDs, authz, secret check)"]
+    VAL -->|"ADD / UPDATE / SPLIT_UPDATE / MERGE / FORGET"| DB[("SQLite WAL: facts + FTS5 + entity_relationships + audit_log")]
+
+    Q["Incoming Turn Query + AccessContext"] --> QF["Secret & Small-Talk Skipper"]
+    QF --> RET["Hybrid Search (FTS5/BM25 + Local 768-dim MPNet + NumPy Cosine)"]
+    RET --> AUTH["Fail-Closed Authz Filter (profile, user, session, visibility)"]
+    AUTH --> GATES["Channel (deictic_only) + Precision + 1-Hop Bridge Gates"]
+    GATES --> CTX["First-Turn <memory-context> (max 5 lines)"]
+```
+
+---
+
+## How the Curator Extracts Knowledge
+
+On completed turns (queued sequentially through Hermes's memory worker):
+
+1. **Deterministic Pre-Filter**: Trivial greetings/acknowledgments and turns containing detectable secrets are blocked locally (`0` LLM calls).
+2. **Scoped Shortlist Retrieval**: Up to 10 currently active, **authorized** facts matching the turn are serialized inside `<untrusted_existing_memories>` tags.
+3. **Pinned Fail-Closed LLM Probe**: `AstakosCurator` verifies that the configured provider/model matches before sending turn text (`allow_fallback=false` by default).
+4. **Prompt Isolation & Deterministic Validation**:
+   - The LLM returns JSON `{"ops": [...]}` with strictly allowlisted keys.
+   - Any unexpected key, invalid `replaces_id` / `source_ids` outside the caller's authorized shortlist, unauthorized visibility expansion, or secret payload is rejected in Python before touching SQLite.
+   - Partial edits to multi-clause facts use `SPLIT_UPDATE`, preserving unaffected clauses as active atomic rows while linking the parent as `superseded`.
+
+---
+
+## How Hybrid Retrieval Works
+
+First-turn memory injection runs **entirely locally** with zero LLM calls:
+
+1. **Query Normalization**: `normalize_greeklish_query()` transliterates ordinary Greeklish tokens while preserving technical identifiers (`ssh`, `nginx`, `D:\Builds\...`, `PRO-142`, URLs). Both original and normalized queries are embedded using cached MPNet ONNX vectors (`query: ...` prefix handling is automatic).
+2. **Candidate Scoring**: SQLite applies `sql_read_filter` first (never letting forbidden rows compete), computes normalized FTS5/BM25 rank + NumPy exact cosine similarity over authorized active rows, and merges entity/alias boosts.
+3. **Safety & Precision Gates (`gates.py`)**:
+   - **Channel compatibility (`deictic_only`)**: Deictic queries (*"εδώ"*, *"in this channel"*) require a verified matching `applicable_channel`; neutral queries still see explicitly labeled channel-specific facts.
+   - **Property/entity precision**: Drops false-positive entity overlaps where the requested attribute is absent or belongs to an incompatible domain, while supporting Greek inflection stems.
+   - **1-Hop Bridge**: Uses authorized positive rows in `entity_relationships` (up to `1` bridged line within the `5`-line cap).
+
+---
+
+## Examples: Greek, Greeklish, Temporal & 1-Hop Recall
+
+*(All examples below use strictly fictional systems and personas.)*
+
+### 1. Temporal Supersession & Explicit History
+
+- **Turn 1**: `"Ο server Meridian έχει timeout όριο 15 δευτερόλεπτα."` -> `ADD` (`slot_key="meridian.timeout"`, `status="active"`).
+- **Turn 2**: `"Τελικά ο Meridian έχει πλέον timeout όριο 45 δευτερόλεπτα, όχι 15."` -> `UPDATE` replaces old row (`status="superseded"`) and stores `"45 δευτερόλεπτα"`.
+- **Automatic prefetch for `"Τι timeout έχει ο Meridian;"`** returns only `45`.
+- **Explicit `astakos_history(entity="Meridian")`** returns both `[ΕΝΕΡΓΟ] 45` and `[ΙΣΤΟΡΙΚΟ] 15`.
+
+### 2. Partial `SPLIT_UPDATE` Preservation
+
+- **Stored**: `"Για το Cedar NAS το backup τρέχει με Borg στις 02:30, αποθηκεύει στο /mnt/vault και κρατάει retention 30 ημέρες."`
+- **User correction**: `"Άλλαξε μόνο η ώρα του backup του Cedar NAS σε 03:45 — όλα τα υπόλοιπα μένουν ίδια."`
+- **Result**: Parent is `superseded`; atomic child records keep `Borg`, `/mnt/vault`, `30 ημέρες`, and the updated `03:45` schedule intact.
+
+### 3. Greek Inflection & Mixed Greeklish
+
+- **Stored fact**: `"Ο Νικόλαος έχει προπόνηση ποδοσφαίρου κάθε Τετάρτη στις 18:00."`
+- **Greek inflected query**: `"Πότε είναι η προπόνηση ποδοσφαίρου του Νικολάου;"` -> recalled cleanly via `greek_stem` + MPNet cosine.
+- **Mixed Greeklish query**: `"pote exei o nikolaos podosfairo?"` -> normalized locally to `"ποτε εχει ο νικολαοσ ποδοσφαιρο?"` while retaining verbatim IDs (`SSH`, `TLS`, paths) untouched.
+
+### 4. Structured 1-Hop Entity Relationship
+
+- **Fact A**: `"Το project Vortex φιλοξενείται στον server Atlas."` (`relationship: Vortex -> hosted_on -> Atlas [positive]`)
+- **Fact B**: `"Ο server Atlas έχει SSH στη θύρα 2222."`
+- **Query**: `"Σε ποια θύρα συνδέομαι με SSH για το project Vortex;"`
+- **Result**: 1-hop relationship bridge connects `Vortex -> Atlas` and recalls port `2222`. If a relationship is marked `negated` or `superseded`, traversal stops automatically.
+
+---
+
+## Compatibility & System Requirements
+
+- **Python**: `>=3.11, <3.15` (tested on Python 3.11–3.14)
+- **Hermes Agent**: External `MemoryProvider` contract (`plugins/memory`, `agent/memory_provider.py`, `agent/memory_manager.py`, `agent/auxiliary_client.py`); compatible with Hermes workspaces exposing `MemoryProvider` and `MemoryManager`.
+- **Dependencies**: `numpy>=1.26.0`, `fastembed>=0.5.0`; optional `sqlite-vec>=0.1.6`.
+- **Disk & RAM**: ~1.1 GB disk space for the cached `paraphrase-multilingual-mpnet-base-v2` ONNX model; ~600–900 MB RSS when ONNX Runtime loads the 768-dim encoder.
+- **Offline Usage**: Works completely offline on reads once the ONNX model is cached (`local_files_only: true`).
+
+---
+
+## Quick Installation
+
+1. Copy the plugin package into your Hermes plugins directory:
+   ```bash
+   python scripts/install_plugin.py --hermes-home ~/.hermes
+   ```
+   *(Or use [`scripts/install_plugin.ps1`](scripts/install_plugin.ps1) on Windows / [`scripts/install_plugin.sh`](scripts/install_plugin.sh) on Linux/macOS. Use `--dry-run` to inspect first.)*
+2. Configure your curator provider/model in `$HERMES_HOME/astakos_memory/config.json` (see [examples/config.example.json](examples/config.example.json)).
+3. Enable `memory.provider: astakos-memory` in Hermes `config.yaml` (see [docs/INSTALLATION.md](docs/INSTALLATION.md)).
+
+To run standalone tests locally without Hermes installed:
+
+```bash
+pip install -e ".[dev]"
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+---
+
+## Provider & Model Configuration
+
+Astakos Memory lets you configure any auxiliary LLM provider and model supported by your Hermes setup via `$HERMES_HOME/astakos_memory/config.json`:
+
+```json
+{
+  "curator_provider": "openai-codex",
+  "curator_model": "gpt-6.2-sol",
+  "allow_fallback": false,
+  "model_name": "sentence-transformers/paraphrase-multilingual-mpnet-base-v2",
+  "local_files_only": true,
+  "use_sqlite_vec": false
+}
+```
+
+- Set `curator_provider` and `curator_model` to your preferred provider (e.g., `openai-codex`, `openrouter`, `anthropic`, or a local OpenAI-compatible server).
+- Keeping `"allow_fallback": false` ensures failed provider probes or quota/auth errors fail closed instead of silently routing your turn text to a different fallback provider.
+
+See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for full details.
+
+---
+
+## Memory Tools
+
+Astakos Memory exposes 7 tools to Hermes Agent:
+
+| Tool | Purpose |
+| --- | --- |
+| `astakos_remember` | Store or update an authorized structured atomic fact (`slot_key`, `entity`, `visibility`, `applicable_channel`). |
+| `astakos_recall` | Explicit top-K active fact search respecting caller visibility and owner rules. |
+| `astakos_forget` | Soft-mark a specific authorized fact as `forgotten` with audit trail (`forget_reason`). |
+| `astakos_history` | Inspect active, `superseded`, and `archived` timeline chains for a slot, entity, or query. |
+| `astakos_merge` | Consolidate compatible active facts into one canonical record with compatibility checks. |
+| `astakos_archive_stale` | Scoped archival of low-importance, stale, non-recalled facts (`dry_run` supported). |
+| `astakos_stats` | Scoped diagnostics: fact counts by status, relationship count, and curator telemetry. |
+
+See [docs/MEMORY-TOOLS.md](docs/MEMORY-TOOLS.md) for parameters and examples.
+
+---
+
+## Reproducible Benchmarks & Vector Backend Comparison
+
+All measurements below were collected **after the final security hardening changes** on synthetic test corpora using cached `sentence-transformers/paraphrase-multilingual-mpnet-base-v2` (768-dim) embeddings. They demonstrate behavior on controlled synthetic cases and **do not guarantee 100% recall or security on arbitrary real-world workloads**.
+
+### Multilingual Retrieval & Everyday Evaluation (`scripts/benchmark_multilingual.py`, `scripts/benchmark_vectors.py`)
+
+| Suite | Scope | Positive Recall | Negative / Leak Rate | Median (`p50`) | `p95` |
+| --- | --- | --- | --- | --- | --- |
+| **Multilingual MPNet (29 cases)** | 17 positive (Greek, Greeklish, EN, 1-hop, channel) + 12 negative/private/expired | **17 / 17** | **0** forbidden leaks, **0** irrelevant in negatives | **32.2 ms** | **67.11 ms** |
+| **Everyday Retrieval Eval** | 8 positive (inflections, aliases, mixed Greeklish) + negative abstentions | **8 / 8 (1.0)** | **0** false positives, **0** leaks | **28.13 ms** | **60.09 ms** |
+| **Post-Hardening Live Curator Smoke** | Pinned `openai-codex` / `gpt-6.2-sol`, `allow_fallback=false` (4 live LLM calls) | **7 / 7 checks** | Secret/noise prefilter: **0 LLM calls** | — | — |
+
+### NumPy Exact Cosine vs. Optional `sqlite-vec` (`scripts/benchmark_vectors.py`)
+
+Measured with 768-dim normalized vectors and `top_k=5`:
+
+| Corpus Size | NumPy `p50` | NumPy `p95` | `sqlite-vec` `p50` | `sqlite-vec` `p95` | Top-5 Agreement |
+| --- | --- | --- | --- | --- | --- |
+| **200 facts** | `0.121 ms` | `0.222 ms` | `4.020 ms` | `6.328 ms` | `1.0` |
+| **1,000 facts** | `0.653 ms` | `0.824 ms` | `8.863 ms` | `14.598 ms` | `1.0` |
+| **3,000 facts** | `1.418 ms` | `1.812 ms` | `18.376 ms` | `29.291 ms` | `1.0` |
+
+**Recommendation**: Keep `use_sqlite_vec: false` (default NumPy backend). Exact Top-5 ordering matches `1.0` while avoiding per-query SQLite extension overhead.
+
+---
+
+## Privacy Model & Cloud Egress Limitations
+
+Be explicit about what stays local and what leaves your machine:
+
+- **Runs 100% Locally**: SQLite WAL storage, FTS5 indexing, `AccessContext` filtering, ONNX MPNet embedding generation (`local_files_only: true`), vector scoring, precision/channel gates, and audit logs.
+- **External LLM Egress During Write Curation**: Whenever `AstakosCurator` runs on a non-skipped turn, redacted user/assistant text and the authorized active shortlist are transmitted to your **configured LLM provider** (which may be a cloud API such as Codex, OpenAI, Anthropic, or OpenRouter).
+- **Mitigations & Honest Limits**: Regex scrubbing blocks recognized secrets before egress, and `allow_fallback: false` prevents unapproved provider switching on errors. However, regex filtering cannot detect every possible secret format, and this project has not undergone a formal third-party security certification. For sensitive air-gapped environments, point `curator_provider` at a local endpoint.
+
+See [docs/PRIVACY-AND-SECURITY.md](docs/PRIVACY-AND-SECURITY.md).
+
+---
+
+## Backup & Rollback
+
+- Astakos Memory stores all state under `$HERMES_HOME/astakos_memory/` (`astakos_memory.db` + `embeddings_cache.db` + `config.json`).
+- Back up safely online using Python's `sqlite3.Connection.backup()` API (never naive `cp` while SQLite WAL writes are active).
+- Rolling back to Hermes's previous provider is a single change in `config.yaml` (`memory.provider: mnemosyne` or built-in) plus restarting Hermes — existing databases remain untouched.
+
+See [docs/BACKUP-AND-ROLLBACK.md](docs/BACKUP-AND-ROLLBACK.md).
+
+---
+
+## Known Limitations
+
+- First-run cold startup of the 768-dim ONNX encoder takes ~3–4 s on CPU and requires ~1.1 GB disk space for cached model weights.
+- `AstakosCurator` extraction quality depends on your chosen LLM provider's JSON compliance and multilingual reasoning accuracy.
+- Built-in NumPy exact cosine search is benchmarked up to ~3,000 active facts per profile; tens of thousands of facts per profile will increase read scan latency linearly.
+- Regex-based secret protection is defense-in-depth, not infallible DLP.
+- Selective migration from external legacy stores imports records conservatively as `inferred` / `pending_review` and flags compound records for manual split review rather than treating imports as blindly verified.
+
+---
+
+## Documentation Index
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [Installation](docs/INSTALLATION.md)
+- [Configuration](docs/CONFIGURATION.md)
+- [Memory Tools](docs/MEMORY-TOOLS.md)
+- [Migration](docs/MIGRATION.md)
+- [Benchmarks](docs/BENCHMARKS.md)
+- [Privacy & Security](docs/PRIVACY-AND-SECURITY.md)
+- [Troubleshooting](docs/TROUBLESHOOTING.md)
+- [Backup & Rollback](docs/BACKUP-AND-ROLLBACK.md)
+- [Agent Guide (`AGENTS.md`)](AGENTS.md)
+
+---
+
+## Contributing & License
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) before opening a pull request.
+
+Released under the [MIT License](LICENSE). Copyright (c) 2026 Lazaros Avramidis (`alexneverland`).

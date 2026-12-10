@@ -1,0 +1,94 @@
+# Agent Guide (`AGENTS.md`) — Astakos Memory
+
+This file provides self-contained architectural, security, and testing instructions for coding agents working on `astakos-memory`.
+
+## 1. Repository Structure
+
+```text
+astakos-memory/
+├── astakos_memory/
+│   ├── __init__.py        # AstakosMemoryProvider, Hermes register(ctx), sync queue, 7 tools
+│   ├── authz.py           # AccessContext, sql_read_filter, read/write/mutate/rel checks
+│   ├── store.py           # SQLite WAL v2 store, FTS5, relationships, maintenance, cache keys
+│   ├── curator.py         # Write-side LLM curator, prompt fencing, strict JSON validation
+│   ├── gates.py           # Channel compatibility (deictic_only), precision, 1-hop bridge gates
+│   ├── text_norm.py       # Greek folding/stemming, Greeklish normalization, secret scrubbing
+│   ├── embedder.py        # Shared thread-safe ONNX MPNet pool + bounded L1/L2 caches
+│   ├── vector_backend.py  # VectorSearchBackend (NumPy default, optional sqlite-vec)
+│   ├── migration.py       # Portable selective migration CLI (--dry-run / --apply / --rollback)
+│   └── plugin.yaml        # Hermes plugin manifest (name: astakos-memory)
+├── tests/                 # Offline unit & security hardening suite (fictional data only)
+├── scripts/               # Plugin installer & reproducible benchmark runners
+├── docs/                  # Architecture, installation, configuration, security, rollback guides
+├── examples/              # Example plugin config & standalone Python usage
+└── .github/workflows/     # CI test workflow
+```
+
+## 2. Architectural Invariants
+
+1. **Curated Atomic Memory, Not Raw Transcripts**: Never ingest raw conversation turns as durable facts without LLM curation or explicit structured tool calls (`astakos_remember`).
+2. **Preserve Relative Package Imports**: Modules inside `astakos_memory/` must use relative imports (`from .authz import ...`) so Hermes Agent's synthetic user-plugin namespace loads cleanly without manipulating `sys.path`.
+3. **Fail-Closed Hermes Host Contract**: Import `agent.memory_provider` strictly when `agent` is present; only fall back to the local shim when `agent` is absent (standalone unit tests).
+4. **Vector Backend Parity**: `NumpyExactCosineBackend` is the default (`use_sqlite_vec: false`). Never compare embeddings across differing `embed_model` values.
+5. **Single Authoritative SQLite WAL File**: Keep all persistent profile state under `$HERMES_HOME/astakos_memory/` (`astakos_memory.db` + `embeddings_cache.db` + `config.json`). Never hold SQLite write transactions open across LLM inference or embedding calls.
+
+## 3. Security & Authorization Model
+
+Every read, prefetch, history lookup, curator candidate query, relationship expansion, archive, purge, and diagnostics path MUST enforce `AccessContext`:
+
+- **Separate Identity Dimensions**: Keep `profile_id`, `agent_identity`, `user_id`, `session_id`, `gateway_session_key`, `origin_channel`, `verified_channel`, and `is_profile_admin` strictly distinct. Never treat `gateway_session_key` as a substitute for `session_id`.
+- **Fail-Closed Missing Identity**: When `ctx.user_id` is empty, both `sql_read_filter` and `can_read_fact` / `can_expand_relationship` MUST deny facts/relationships with a non-empty `owner_user_id`. SQL and Python authorization must remain identical.
+- **No Silent Scope Expansion or Downgrade**:
+  - `UPDATE` / `SPLIT_UPDATE` / `MERGE` must never promote `session` or `user_private` visibility to `global` without explicit authorization (`allow_visibility_expansion=True`).
+  - Failed `UPDATE` operations must return `"rejected"` — never silently fall back to `ADD`.
+- **Verified Fail-Closed Curator Routing**: When `allow_fallback=False`, resolve and verify the pinned provider client BEFORE transmitting personal text (`invoke_hermes_aux_llm`), and reject mismatches or provider errors before calling `chat.completions.create()`.
+- **Untrusted Data Fencing & Schema Validation**: Treat user messages, assistant replies, and retrieved facts strictly as untrusted data. Enforce `_ALLOWED_OP_KEYS` on top-level ops and `SPLIT_UPDATE` `replacement_facts`.
+- **Zero Persisted Secrets**: `contains_secret` / `payload_contains_secret` must block credentials before outbound curator prompts, embeddings, audit logs, and database writes — even under `visibility="session"` or `"user_private"`.
+- **Identity-Aware Caches**: Include `(mutation_seq, durable_version, profile_id, session_id, user_id)` in cache keys so private vocabulary/aliases never cross boundary contexts.
+
+## 4. Database Schema & Migration Conventions
+
+- Current schema version is `2` (`meta.schema_version = '2'`).
+- Any schema upgrade must run inside an atomic transaction (`BEGIN IMMEDIATE`), preserve legacy `scope='session'` records conservatively (`visibility='session'`), keep original `observed_at` and provenance, and resolve conflicting active `canonical_single_slot` duplicates before creating `idx_facts_canonical_single_slot`.
+- Maintenance (`archive_stale_facts`, `purge_forgotten_facts`, `get_diagnostics`) must apply caller authorization filters unless explicitly called with `allow_profile_wide=True` and `ctx.is_profile_admin=True`.
+
+## 5. Atomic Memory Semantics
+
+- Support `memory_type` values: `fact`, `preference`, `decision`, `event`, `procedure`, `relationship`, `temporary_state`.
+- Multi-value and episodic types (`preference`, `event`, `temporary_state`, `follow_up`, `milestone`) must not be collapsed into single-value slots.
+- Contradictory numeric/port/time/polarity updates (`_signals_conflict`) must never deduplicate as `noop_duplicate`.
+- Only positive, active, authorized rows in `entity_relationships` may participate in 1-hop bridge retrieval.
+
+## 6. Testing Commands & Regression Expectations
+
+Run the offline unit and security suite before any commit:
+
+```bash
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+Optional local Hermes integration checks (requires a Hermes workspace checkout):
+
+```bash
+HERMES_WORKSPACE=/path/to/hermes/workspace python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+Optional benchmark scripts (require `paraphrase-multilingual-mpnet-base-v2` cached locally or network download):
+
+```bash
+python scripts/benchmark_vectors.py --skip-mpnet   # fast deterministic vector backend latency parity
+python scripts/benchmark_multilingual.py           # full 29-case 768-dim multilingual MPNet eval
+```
+
+Rules when editing tests:
+- Use **only synthetic/fictional data**. Never embed real user profiles, machine paths, or credentials.
+- Close `AstakosStore` and `FastEmbedMultilingualEmbedder` cleanly in `tearDown` / `finally` so SQLite WAL files unlock on Windows.
+- Any security or regression fix requires a targeted unit test covering both allow and fail-closed deny cases.
+
+## 7. Dependencies & Release Workflow
+
+- Runtime dependencies: `numpy>=1.26.0`, `fastembed>=0.5.0` (plus `sqlite-vec>=0.1.6` optional extra). Do not add heavy external services or runtime daemons.
+- When preparing a release:
+  1. Update version in `pyproject.toml` and `astakos_memory/plugin.yaml`, plus `CHANGELOG.md`.
+  2. Run full test suite + privacy/secret grep checks (ensure zero `.db`, `.onnx`, `.env`, or local path artifacts).
+  3. Verify clean install into an isolated temporary `$HERMES_HOME` via `scripts/install_plugin.py --dry-run`.
