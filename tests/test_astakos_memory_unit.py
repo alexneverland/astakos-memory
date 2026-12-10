@@ -195,15 +195,55 @@ class AstakosMemoryUnitTests(unittest.TestCase):
         end = "2026-12-10T18:00:00+00:00"
         original = self.store.add_fact("Ο συνθετικός κόμβος Atlas είναι offline.",
                                        memory_type="temporary_state", valid_until=end, now=now)
-        corrected = self.store.update_fact("Ο κόμβος Atlas είναι εκτός λειτουργίας.", replaces_id=original["id"], now=now)
+        corrected = self.store.update_fact(
+            "Ο κόμβος Atlas είναι εκτός λειτουργίας.", replaces_id=original["id"],
+            valid_until="2026-12-11T00:00:00+00:00", now=now,
+        )
         self.assertEqual(corrected["status"], "updated")
         rejected = self.store.split_update_fact(corrected["id"], [{"content": "Μη έγκυρο.", "valid_until": "later"}], now=now)
         self.assertEqual(rejected["reason"], "invalid_valid_until")
         self.assertEqual(self.store.list_active(now=now)[0]["id"], corrected["id"])
-        split = self.store.split_update_fact(corrected["id"], [{"content": "Ο κόμβος Atlas είναι offline."}], now=now)
+        split = self.store.split_update_fact(
+            corrected["id"], [{"content": "Ο κόμβος Atlas είναι offline.", "valid_until": None}], now=now,
+        )
         self.assertEqual(split["status"], "split_updated")
         self.assertEqual(self.store.list_active(now=now)[0]["valid_until"], end)
         self.assertEqual(self.store.list_active(now=datetime.fromisoformat(end)), [])
+
+    def test_expiry_tightens_exact_match_and_dated_retry_is_idempotent(self) -> None:
+        now = datetime(2026, 12, 10, 15, tzinfo=timezone.utc)
+        content = "Ο κόμβος Atlas είναι offline."
+        original = self.store.add_fact(content, now=now)
+        cutoff = "2026-12-10T18:00:00+00:00"
+        result = self.store.add_fact(content, memory_type="temporary_state", valid_until=cutoff, now=now)
+        self.assertEqual(result, {"status": "updated", "id": original["id"]})
+        self.assertEqual(self.store.list_active(now=now)[0]["memory_type"], "temporary_state")
+        ctx = self.store._ctx()
+        retry = self.store.add_fact(content, valid_until=cutoff, now=now + timedelta(days=1), ctx=ctx)
+        self.assertEqual(retry, {"status": "noop_duplicate", "id": original["id"]})
+        self.assertEqual(len(self.store.history(ctx=ctx)), 1)
+
+    def test_legacy_offset_expiry_excluded_from_current_recall_and_diagnostics(self) -> None:
+        fact = self.store.add_fact("Συνθετικό σημείωμα Atlas για έλεγχο λήξης.")
+        with self.store._conn:
+            self.store._conn.execute(
+                "UPDATE facts SET valid_until = ? WHERE id = ?", ("2020-12-10T18:00:00+02:00", fact["id"]),
+            )
+        cutoff = datetime(2020, 12, 10, 16, tzinfo=timezone.utc)
+        self.assertEqual(len(self.store.list_active(now=cutoff - timedelta(microseconds=1))), 1)
+        self.assertEqual(self.store.list_active(now=cutoff), [])
+        self.assertEqual(self.store.get_diagnostics()["fact_counts_by_status"], {"expired": 1})
+        self.assertEqual(self.store.get_diagnostics()["active_facts_by_type"], {})
+
+    def test_merge_cannot_create_permanent_memory_from_day_bound_output(self) -> None:
+        now = datetime(2026, 12, 10, 15, tzinfo=timezone.utc)
+        first = self.store.add_fact("Ο κόμβος Atlas χρησιμοποιεί SSD.", now=now)
+        second = self.store.add_fact("Ο κόμβος Atlas έχει 16 GB RAM.", now=now)
+        result = self.store.merge_facts(
+            [first["id"], second["id"]], "Σήμερα το εργαστήριο είναι κλειστό.", now=now,
+        )
+        self.assertEqual(result["reason"], "cannot_merge_into_time_limited_fact")
+        self.assertEqual(len(self.store.list_active(now=now)), 2)
 
     def test_expired_state_stays_in_history_and_out_of_first_turn_prefetch(self) -> None:
         provider = AstakosMemoryProvider()
@@ -213,7 +253,7 @@ class AstakosMemoryUnitTests(unittest.TestCase):
             record = json.loads(provider.handle_tool_call("astakos_remember", {
                 "content": "Στις 2020-12-10 ο συνθετικός κόμβος Atlas ήταν offline.",
                 "entity": "Atlas", "slot_key": "atlas.offline", "memory_type": "event",
-                "visibility": "user_private", "valid_until": "2020-12-10T18:00:00+02:00",
+                "visibility": "user_private", "valid_until": "2020-12-10T10:00:00+02:00",
             }))
             self.assertEqual(record["status"], "added")
             query = "Ο συνθετικός κόμβος Atlas ήταν offline;"
@@ -224,7 +264,7 @@ class AstakosMemoryUnitTests(unittest.TestCase):
             self.assertEqual(history[0]["id"], record["id"])
             self.assertEqual(history[0]["status"], "expired")
             self.assertEqual(history[0]["label"], "[ΙΣΤΟΡΙΚΟ]")
-            self.assertEqual(history[0]["valid_until"], "2020-12-10T16:00:00+00:00")
+            self.assertEqual(history[0]["valid_until"], "2020-12-10T08:00:00+00:00")
         finally:
             provider.shutdown()
 

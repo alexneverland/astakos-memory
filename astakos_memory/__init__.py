@@ -22,7 +22,7 @@ from .authz import (
 from .curator import AstakosCurator, CuratorConfig, LLMCallable
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
 from .gates import select_prefetch_facts
-from .store import AstakosStore, _utc_now
+from .store import AstakosStore, _expiry_is_current, _utc_now
 from .text_norm import contains_secret, memory_validity, redact_secrets, should_skip_prefetch
 
 logger = logging.getLogger(__name__)
@@ -127,7 +127,7 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
     ),
     _schema(
         "astakos_history",
-        "Inspect historical (superseded & archived) and active authorized versions of a fact or slot.",
+        "Inspect expired, superseded, archived and active authorized versions of a fact or slot.",
         {
             "query": _prop("Topic, keywords, or question."),
             "slot_key": _prop("Optional canonical slot_key."),
@@ -442,7 +442,7 @@ class AstakosMemoryProvider(MemoryProvider):
             "Structured long-term memory storing curated atomic facts (never raw chat transcripts or secrets). "
             "Use `astakos_recall` for active facts, `astakos_remember` for durable facts/updates, "
             "`astakos_merge` to combine fragments safely, `astakos_forget` to retire wrong memories, "
-            "and `astakos_history` for superseded or archived history."
+            "and `astakos_history` for expired, superseded or archived memories."
         )
 
     def recall_status(self) -> Optional[RecallStatus]:
@@ -764,7 +764,7 @@ class AstakosMemoryProvider(MemoryProvider):
             out = []
             for r in items:
                 status = r["status"]
-                if status == "active" and r["valid_until"] and r["valid_until"] <= now_iso:
+                if status == "active" and not _expiry_is_current(r["valid_until"], now_iso):
                     status = "expired"
                 out.append({
                     "id": r["id"],

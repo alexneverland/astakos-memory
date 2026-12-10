@@ -67,6 +67,22 @@ def _utc_now(now: Optional[datetime] = None) -> str:
     return dt.astimezone(timezone.utc).isoformat()
 
 
+def _expiry_instant(value: str) -> datetime:
+    instant = datetime.fromisoformat(value)
+    return instant if instant.tzinfo is not None else instant.replace(tzinfo=timezone.utc)
+
+
+def _expiry_is_current(expiry: Optional[str], now_iso: str) -> bool:
+    try:
+        return expiry is None or _expiry_instant(expiry) > _expiry_instant(now_iso)
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def _earliest_expiry(*values: Optional[str]) -> Optional[str]:
+    return min((value for value in values if value is not None), key=_expiry_instant, default=None)
+
+
 def canonical_entity_id(name: str) -> str:
     folded = re.sub(r"\s+", " ", fold_greek(name or "")).strip()
     if not folded:
@@ -192,6 +208,7 @@ class AstakosStore:
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
+        self._conn.create_function("expiry_is_current", 2, _expiry_is_current, deterministic=True)
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
@@ -888,13 +905,17 @@ class AstakosStore:
                     old["memory_type"] not in _MULTI_VALUE_TYPES
                     and old["relation_type"] not in _EPISODIC_RELATION_TYPES
                 )
-                if old["valid_until"] and old["valid_until"] <= now_iso:
+                is_exact = old["content_folded"] == folded
+                if not _expiry_is_current(old["valid_until"], now_iso):
+                    same_write = provenance_ref and provenance_ref == old["provenance_ref"]
+                    same_deadline = valid_until is not None and not _expiry_is_current(valid_until, old["valid_until"])
+                    if is_exact and (same_write or same_deadline):
+                        return {"status": "noop_duplicate", "id": old["id"]}
                     if canonical_slot and same_slot and old_is_canonical:
                         if not can_mutate_target(eff_ctx, old)[0]:
                             return {"status": "rejected", "reason": "expired_slot_mutation_denied"}
                         expired_slot_ids.append(old["id"])
                     continue
-                is_exact = old["content_folded"] == folded
                 same_model = str(old.get("embed_model") or "") == emb_model
                 sim = (
                     float(vec @ old["_vec"])
@@ -902,6 +923,24 @@ class AstakosStore:
                     else 0.0
                 )
                 if is_exact:
+                    same_target = not slot_key or not old["slot_key"] or same_slot
+                    if same_target and valid_until is not None and _expiry_is_current(old["valid_until"], valid_until):
+                        ok, reason = can_mutate_target(eff_ctx, old)
+                        if not ok:
+                            return {"status": "rejected", "reason": reason}
+                        if vstate == "assistant_inferred" and old["verification_state"] == "user_confirmed":
+                            return {"status": "rejected", "reason": "inferred_cannot_overwrite_user_confirmed"}
+                        conn.execute(
+                            "UPDATE facts SET memory_type = ?, valid_until = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+                            (mtype if mtype in {"temporary_state", "event"} else old["memory_type"], valid_until, now_iso, old["id"]),
+                        )
+                        conn.execute(
+                            "UPDATE entity_relationships SET valid_until = ?, updated_at = ? WHERE source_fact_id = ? AND status = 'active' AND expiry_is_current(valid_until, ?)",
+                            (valid_until, now_iso, old["id"], valid_until),
+                        )
+                        self._log(conn, "UPDATE", profile_id=eff_ctx.profile_id, session_id=eff_sid,
+                                  target_id=old["id"], reason="tightened_expiry", source=source, ts=now_iso)
+                        return {"status": "updated", "id": old["id"]}
                     self._log(conn, "NOOP_DEDUP", profile_id=eff_ctx.profile_id, session_id=eff_sid, target_id=old["id"], slot_key=slot_key or old["slot_key"], reason="exact_match", source=source, ts=now_iso)
                     return {"status": "noop_duplicate", "id": old["id"]}
 
@@ -979,7 +1018,7 @@ class AstakosStore:
             self._ensure_open()
             rows = self._conn.execute(
                 f"SELECT id, revision FROM facts WHERE status = 'active' AND slot_key != '' "
-                f"AND (valid_until IS NULL OR valid_until > ?) AND (? IS NULL OR slot_key = ?) AND {clause}",
+                f"AND expiry_is_current(valid_until, ?) AND (? IS NULL OR slot_key = ?) AND {clause}",
                 (_utc_now(now), slot_key, slot_key, *params),
             ).fetchall()
         return {row["id"]: int(row["revision"] or 1) for row in rows}
@@ -1060,7 +1099,7 @@ class AstakosStore:
 
                 clause, params = sql_read_filter(eff_ctx, alias="")
                 rows = conn.execute(
-                    f"SELECT * FROM facts WHERE status = 'active' AND (valid_until IS NULL OR valid_until > ?) AND slot_key = ? AND {clause}",
+                    f"SELECT * FROM facts WHERE status = 'active' AND expiry_is_current(valid_until, ?) AND slot_key = ? AND {clause}",
                     (now_iso, slot_key, *params),
                 ).fetchall()
                 cand_dicts = [self._row_to_dict(r) for r in rows]
@@ -1151,12 +1190,13 @@ class AstakosStore:
                 eff_mtype = "fact"
             try:
                 eff_mtype, eff_until = memory_validity(
-                    clean, eff_mtype, valid_until if valid_until is not None else primary["valid_until"], now=now, relation_type=relation_type,
+                    clean, eff_mtype, valid_until, now=now, relation_type=relation_type,
                     host_local_time=host_local_time,
                 )
+                eff_until = _earliest_expiry(eff_until, primary["valid_until"])
             except (ValueError, TypeError, OverflowError):
                 return {"status": "rejected", "reason": "invalid_valid_until"}
-            if primary["content_folded"] == folded and primary["valid_until"] == eff_until:
+            if primary["content_folded"] == folded and primary["valid_until"] == eff_until and primary["memory_type"] == eff_mtype:
                 self._log(conn, "NOOP_UNCHANGED", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=primary["id"], slot_key=slot_key or primary["slot_key"], reason="identical_content", source=source, ts=now_iso)
                 return {"status": "unchanged", "id": primary["id"], "revision": primary["revision"]}
 
@@ -1309,11 +1349,12 @@ class AstakosStore:
                 if requested_type not in MEMORY_TYPES:
                     requested_type = "fact"
                 try:
-                    term_limits.append(memory_validity(
-                        clean, requested_type, item.get("valid_until", parent["valid_until"]),
+                    child_type, child_until = memory_validity(
+                        clean, requested_type, item.get("valid_until"),
                         now=now, relation_type=str(item.get("relation_type") or ""),
                         host_local_time=host_local_time,
-                    ))
+                    )
+                    term_limits.append((child_type, _earliest_expiry(child_until, parent["valid_until"])))
                 except (ValueError, TypeError, OverflowError):
                     return {"status": "rejected", "reason": "invalid_valid_until"}
 
@@ -1419,6 +1460,7 @@ class AstakosStore:
         relationships: Sequence[Dict[str, Any]] = (),
         source: str = "curator",
         now: Optional[datetime] = None,
+        host_local_time: bool = False,
     ) -> Dict[str, Any]:
         """Safely merge >=2 compatible active facts (rejects partial sources, mixed visibility, conflicting channels/dates)."""
         eff_ctx = ctx or self._ctx(session_id=session_id, origin_channel=origin_channel)
@@ -1435,6 +1477,10 @@ class AstakosStore:
         distinct_ids = list(dict.fromkeys(str(fid).strip() for fid in source_ids if str(fid).strip()))
         if len(distinct_ids) < 2:
             return {"status": "rejected", "reason": "need_at_least_two_sources"}
+
+        _, expiry = memory_validity(clean, "fact", None, now=now, host_local_time=host_local_time)
+        if expiry is not None:
+            return {"status": "rejected", "reason": "cannot_merge_into_time_limited_fact"}
 
         now_iso = _utc_now(now)
         folded = fold_greek(clean)
@@ -1773,7 +1819,7 @@ class AstakosStore:
                 f"""
                 SELECT * FROM facts
                 WHERE status = 'active'
-                  AND (valid_until IS NULL OR valid_until > ?)
+                  AND expiry_is_current(valid_until, ?)
                   AND {clause}
                 ORDER BY importance DESC, updated_at DESC
                 """,
@@ -1993,7 +2039,7 @@ class AstakosStore:
                       AND subject_entity_id = ?
                       AND status = 'active'
                       AND polarity = 'positive'
-                      AND (valid_until IS NULL OR valid_until > ?)
+                      AND expiry_is_current(valid_until, ?)
                     """,
                     (eff_ctx.profile_id, subj_id, now_iso),
                 ).fetchall()
@@ -2095,21 +2141,25 @@ class AstakosStore:
     def get_diagnostics(self, *, ctx: Optional[AccessContext] = None) -> Dict[str, Any]:
         """P2 safe diagnostics scoped strictly to authorized records unless is_profile_admin=True (zero PII)."""
         eff_ctx = ctx or self._ctx()
+        now_iso = _utc_now()
         with self._lock:
             self._ensure_open()
+            where, args = (
+                ("profile_id = ?", (eff_ctx.profile_id,)) if eff_ctx.is_profile_admin
+                else sql_retrieval_filter(eff_ctx, alias="")
+            )
+            status_counts = dict(self._conn.execute(
+                f"""SELECT CASE WHEN status = 'active' AND NOT expiry_is_current(valid_until, ?)
+                           THEN 'expired' ELSE status END AS effective_status, COUNT(*)
+                    FROM facts WHERE {where} GROUP BY effective_status""",
+                (now_iso, *args),
+            ).fetchall())
+            type_counts = dict(self._conn.execute(
+                f"""SELECT memory_type, COUNT(*) FROM facts WHERE {where}
+                    AND status = 'active' AND expiry_is_current(valid_until, ?) GROUP BY memory_type""",
+                (*args, now_iso),
+            ).fetchall())
             if eff_ctx.is_profile_admin:
-                status_counts = dict(
-                    self._conn.execute(
-                        "SELECT status, COUNT(*) FROM facts WHERE profile_id = ? GROUP BY status",
-                        (eff_ctx.profile_id,),
-                    ).fetchall()
-                )
-                type_counts = dict(
-                    self._conn.execute(
-                        "SELECT memory_type, COUNT(*) FROM facts WHERE profile_id = ? AND status = 'active' GROUP BY memory_type",
-                        (eff_ctx.profile_id,),
-                    ).fetchall()
-                )
                 ent_count = int(
                     self._conn.execute(
                         "SELECT COUNT(*) FROM entities WHERE profile_id = ?",
@@ -2123,23 +2173,10 @@ class AstakosStore:
                     ).fetchall()
                 )
             else:
-                clause, params = sql_retrieval_filter(eff_ctx, alias="")
-                status_counts = dict(
-                    self._conn.execute(
-                        f"SELECT status, COUNT(*) FROM facts WHERE {clause} GROUP BY status",
-                        params,
-                    ).fetchall()
-                )
-                type_counts = dict(
-                    self._conn.execute(
-                        f"SELECT memory_type, COUNT(*) FROM facts WHERE {clause} AND status = 'active' GROUP BY memory_type",
-                        params,
-                    ).fetchall()
-                )
                 ent_count = int(
                     self._conn.execute(
-                        f"SELECT COUNT(DISTINCT entity_id) FROM facts WHERE {clause} AND status = 'active' AND entity_id != ''",
-                        params,
+                        f"SELECT COUNT(DISTINCT entity_id) FROM facts WHERE {where} AND status = 'active' AND entity_id != '' AND expiry_is_current(valid_until, ?)",
+                        (*args, now_iso),
                     ).fetchone()[0]
                 )
                 rel_clause, rel_params = sql_retrieval_filter(eff_ctx, alias="")

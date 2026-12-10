@@ -573,6 +573,10 @@ class AstakosCurator:
                 continue
 
             if action == "MERGE":
+                if op.get("valid_until") is not None or op.get("memory_type") in {"event", "temporary_state"}:
+                    had_invalid_op = True
+                    results.append({"action": "MERGE", "status": "rejected", "reason": "cannot_merge_into_time_limited_fact"})
+                    continue
                 res = self.store.merge_facts(
                     op["source_ids"],
                     op["content"],
@@ -588,6 +592,7 @@ class AstakosCurator:
                     importance=importance,
                     relationships=op.get("relationships") if isinstance(op.get("relationships"), list) else (),
                     now=now,
+                    host_local_time=host_local_time,
                 )
                 if res.get("status") == "merged":
                     wrote_count += 1
@@ -675,7 +680,7 @@ class AstakosCurator:
                     host_local_time=host_local_time,
                 )
                 st = res.get("status")
-                if st == "added":
+                if st in {"added", "updated"}:
                     wrote_count += 1
                 elif st == "noop_duplicate":
                     dup_count += 1

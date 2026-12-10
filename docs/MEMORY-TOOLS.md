@@ -13,6 +13,8 @@ Store or update an explicit structured atomic fact.
   - `visibility`: `global` (default), `session`, or `user_private`
   - `applicable_channel`: `telegram|whatsapp|desktop|discord|slack|signal` (or omit for channel-neutral)
   - `replaces_id`, `importance`
+  - `valid_until` *(optional)* uses an ISO 8601 timestamp with an explicit UTC offset, e.g. `2026-12-10T18:00:00+02:00`.
+- Use `temporary_state` for a short-lived observation and `event` for a dated one-off event. Include its date in the content. Day-bound memories default to local midnight unless an earlier cutoff applies.
 - **Guarantees**: Never promotes `session` or `user_private` targets to `global` silently; rejects detected secrets.
 
 ## 2. `astakos_recall`

@@ -172,7 +172,9 @@ _DAY_WORDS = (
 )
 _DATE_ANCHOR = re.compile(r"(?<![\w/.-])(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})(?![\w/.-])")
 _TRANSIENT_STATE = re.compile(
-    r"\b(?:στο σπιτι|sto spiti|at home|εκτοσ γραφειου|out of office|offline|ακυρωθ\w*|cancelled|canceled)\b"
+    r"\b(?:στο σπιτι|sto spiti|at home|εκτοσ γραφειου|out of office|offline|"
+    r"ακυρωθ\w*|cancelled|canceled|ειναι κλειστ\w*|einai kleist\w*|is closed|are closed|"
+    r"λειπει|leipei|εφημερευ\w*|on call)\b"
 )
 
 

@@ -2,6 +2,12 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-beta.2] — 2026-12-10
+
+- Expire day-bound temporary states and events at local midnight or an earlier cutoff. Resolve the host UTC offset on the expiry date.
+- Keep expired memories available in authorized history and exclude them from current recall and active diagnostics.
+- Preserve earlier deadlines during corrections and splits. Reject merges that would discard a deadline or create a day-bound canonical fact.
+
 ## [0.2.0-beta.1] — 2026-12-10
 
 ### Security & Authorization Hardening
