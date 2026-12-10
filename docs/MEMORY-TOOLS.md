@@ -36,7 +36,7 @@ Inspect version history (`[ΕΝΕΡΓΟ]` active vs `[ΙΣΤΟΡΙΚΟ]` superse
 
 ## 5. `astakos_merge`
 
-Consolidate two or more compatible active facts (`source_ids`) into one canonical record while marking sources `superseded` (`status='superseded'` with `superseded_by` and `merged_from` lineage).
+Consolidate two or more compatible active facts (`source_ids`) into one canonical record while marking sources `superseded` (`status='superseded'` with `superseded_by` on source rows and `merged_from` on the new canonical record).
 
 - **Guardrails**: Rejects mixed visibilities, incompatible applicable channels, missing source authorization, or distinct dated events.
 
