@@ -10,7 +10,14 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
-from .store import AstakosStore, MEMORY_TYPES, VERIFICATION_STATES, looks_like_memory_correction
+from .store import (
+    AstakosStore,
+    MEMORY_TYPES,
+    VERIFICATION_STATES,
+    _EPISODIC_RELATION_TYPES,
+    _MULTI_VALUE_TYPES,
+    looks_like_memory_correction,
+)
 from .text_norm import (
     contains_secret,
     looks_like_forget_request,
@@ -403,19 +410,27 @@ class AstakosCurator:
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         eff_ctx = ctx or self.store._ctx(session_id=session_id, origin_channel=origin_channel)
+        raw_prev = str(previous_assistant_text or "")
 
         if contains_secret(user_text) or contains_secret(assistant_text):
             self.store.record_curator_metric("blocked_secret", profile_id=eff_ctx.profile_id, provider="local", model="scrubber")
             return {"status": "blocked_secret", "outcome": "blocked_secret", "ops_applied": 0, "results": []}
 
-        if should_skip_curate(user_text, assistant_text=assistant_text or previous_assistant_text):
+        # Screen COMPLETE previous_assistant_text BEFORE truncation, retrieval embeddings, or LLM egress
+        if raw_prev and contains_secret(raw_prev):
+            if looks_like_short_confirmation(user_text):
+                self.store.record_curator_metric("blocked_secret", profile_id=eff_ctx.profile_id, provider="local", model="scrubber")
+                return {"status": "blocked_secret", "outcome": "blocked_secret", "ops_applied": 0, "results": []}
+            raw_prev = ""
+
+        if should_skip_curate(user_text, assistant_text=assistant_text or raw_prev):
             self.store.record_curator_metric("skipped", profile_id=eff_ctx.profile_id, provider="local", model="filter")
             return {"status": "skipped", "outcome": "skipped", "ops_applied": 0, "results": []}
 
         # Gather ONLY authorized active candidates for shortlist
         search_q = user_text
-        if looks_like_short_confirmation(user_text) and previous_assistant_text:
-            search_q = f"{previous_assistant_text[:400]}\n{user_text}"
+        if looks_like_short_confirmation(user_text) and raw_prev:
+            search_q = f"{raw_prev[:400]}\n{user_text}"
         candidates, _ = self.store.search_active(search_q, ctx=eff_ctx, top_k=10, now=now)
         allowed_ids = {f["id"] for f in candidates}
 
@@ -433,9 +448,9 @@ class AstakosCurator:
             for f in candidates
         ]
 
-        safe_user = redact_secrets((user_text or "")[: self.config.max_user_chars])
-        safe_asst = redact_secrets((assistant_text or "")[: self.config.max_assistant_chars])
-        safe_prev = redact_secrets((previous_assistant_text or "")[:600])
+        safe_user = redact_secrets(user_text or "")[: self.config.max_user_chars]
+        safe_asst = redact_secrets(assistant_text or "")[: self.config.max_assistant_chars]
+        safe_prev = redact_secrets(raw_prev)[:600]
         now_iso = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M UTC")
         def_vis = default_scope if default_scope in VISIBILITIES else "global"
 
@@ -557,9 +572,14 @@ class AstakosCurator:
             replaces_id = op.get("replaces_id")
             slot_key = str(op.get("slot_key") or "").strip()
             if action == "ADD" and replaces_id is None and looks_like_memory_correction(op["content"]) and slot_key:
-                # Only promote if slot actually exists in authorized shortlist
-                matching = [f["id"] for f in candidates if f.get("slot_key") == slot_key]
-                if matching:
+                # Promote ONLY when shortlist resolves unambiguously to 1 canonical single-value fact
+                matching = [
+                    f["id"] for f in candidates
+                    if f.get("slot_key") == slot_key
+                    and f.get("memory_type") not in _MULTI_VALUE_TYPES
+                    and f.get("relation_type") not in _EPISODIC_RELATION_TYPES
+                ]
+                if len(matching) == 1:
                     action = "UPDATE"
                     replaces_id = matching[0]
 
