@@ -2,6 +2,15 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [Unreleased] — Phase 1 memory reliability
+
+- Version structured-only corrections and preserve omitted nested JSON fields. Reject invalid JSON shapes and make whole-object replacement explicit.
+- Add optional structured payloads and an expected revision guard to `astakos_remember`; keep structured values in scoped history and preserve omitted visibility/type on explicit correction.
+- Reject explicit updates outside the target's verified channel and stop exact deduplication from hiding a differing structured value.
+- Preserve independent episodes, require explicit lineage for episode corrections, and permit a confirmed, bounded reschedule without reusing the old expiry. Recall checks both ends of the validity window.
+- Validate split field coverage and merge compatibility before retiring sources; preserve authorized structure, provenance and lineage. Scope lifecycle maintenance and relationship recall more tightly.
+- Improve Greeklish matching for authorized entities, aliases and attribute cues; preserve technical IDs and do not resolve ambiguous homophones by fiat.
+
 ## [0.2.0-beta.2] — 2026-12-10
 
 - Expire day-bound temporary states and events at local midnight or an earlier cutoff. Resolve the host UTC offset on the expiry date.

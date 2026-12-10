@@ -104,6 +104,9 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "applicable_channel": _prop("Optional channel where this fact applies (telegram|whatsapp|desktop|discord|slack|signal)."),
             "importance": _prop("Importance 0.0-1.0 (default 0.8).", "number"),
             "replaces_id": _prop("Optional ID of an older active fact superseded by this update."),
+            "expected_revision": _prop("Optional positive revision guard for an explicit replaces_id.", "integer", minimum=1),
+            "structured_value": _prop("Optional JSON object. UPDATE recursively patches object fields; arrays are replaced as a whole.", "object"),
+            "replace_structured_value": _prop("For explicit UPDATE only: replace the entire structured_value object instead of patching it.", "boolean"),
         },
         ("content",),
     ),
@@ -675,6 +678,11 @@ class AstakosMemoryProvider(MemoryProvider):
             content = str(args.get("content") or "").strip()
             slot_key = str(args.get("slot_key") or "").strip()
             replaces_id = args.get("replaces_id")
+            explicit_update = "replaces_id" in args
+            if explicit_update and replaces_id is None:
+                return json.dumps({"status": "rejected", "reason": "invalid_replaces_id"})
+            if not explicit_update and ("expected_revision" in args or "replace_structured_value" in args):
+                return json.dumps({"status": "rejected", "reason": "update_requires_replaces_id"})
             req_vis = normalize_visibility(args.get("visibility"), args.get("scope") or self._default_visibility)
             mtype = str(args.get("memory_type") or "fact").strip().lower()
             try:
@@ -687,6 +695,7 @@ class AstakosMemoryProvider(MemoryProvider):
                 entity=str(args.get("entity") or ""),
                 attribute=str(args.get("attribute") or ""),
                 domain=str(args.get("domain") or ""),
+                structured_value=args.get("structured_value"),
                 memory_type=mtype,
                 valid_until=until,
                 visibility=req_vis,
@@ -696,8 +705,18 @@ class AstakosMemoryProvider(MemoryProvider):
                 source="tool",
             )
             with self._write_lock:
-                if replaces_id or (slot_key and args.get("replaces_id") is not None):
-                    res = self._store.update_fact(content, replaces_id=replaces_id, **common)
+                if explicit_update:
+                    # Options absent from the write must not reset protected or temporal metadata.
+                    if not args.get("visibility") and not args.get("scope"):
+                        common["visibility"] = None
+                    if not args.get("memory_type"):
+                        common["memory_type"] = None
+                    if "importance" not in args:
+                        common["importance"] = None
+                    common["valid_until"] = args.get("valid_until")
+                    res = self._store.update_fact(content, replaces_id=replaces_id,
+                        expected_revision=args.get("expected_revision"),
+                        replace_structured_value=args.get("replace_structured_value", False), **common)
                 elif slot_key and self._store.history(ctx=tctx, slot_key=slot_key, limit=1):
                     req_ch = args.get("applicable_channel")
                     ch_clean = str(req_ch).strip().lower() if isinstance(req_ch, str) and req_ch.strip() else None
@@ -710,9 +729,7 @@ class AstakosMemoryProvider(MemoryProvider):
                         and normalize_visibility(f.get("visibility"), f.get("scope")) == req_vis
                         and (ch_clean is None or (f.get("applicable_channel") or None) == ch_clean)
                     ]
-                    if len(active_slot) == 1 and mtype not in {"event", "preference", "temporary_state", "relationship"}:
-                        res = self._store.update_fact(content, replaces_id=active_slot[0]["id"], **common)
-                    elif active_slot and mtype not in {"event", "preference", "temporary_state", "relationship"}:
+                    if active_slot and mtype not in {"event", "preference", "temporary_state", "relationship"}:
                         res = self._store.update_fact(content, **common)
                     else:
                         res = self._store.add_fact(content, **common)
@@ -774,6 +791,7 @@ class AstakosMemoryProvider(MemoryProvider):
                     "visibility": r.get("visibility") or "global",
                     "slot_key": r["slot_key"],
                     "content": r["content"],
+                    "structured_value": r.get("structured_value", {}),
                     "superseded_by": r["superseded_by"],
                     "superseded_by_ids": r.get("superseded_by_ids", []),
                     "merged_from": r.get("merged_from", []),

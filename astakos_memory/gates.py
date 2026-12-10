@@ -257,10 +257,6 @@ def _entity_variants(entity: str, alias_map: Optional[Dict[str, Set[str]]] = Non
     out = {fe}
     if alias_map and fe in alias_map:
         out.update(alias_map[fe])
-    # Add stem variants for multi-character Greek tokens (Νικόλαος <-> Νικολάου)
-    st = " ".join(greek_stem(t) for t in folded_tokens(fe) if t)
-    if len(st) >= 3:
-        out.add(st)
     return out
 
 
@@ -275,10 +271,8 @@ def _entities_match(
     f_stems = greek_stems(f_ent) | greek_stems(f_content)
     variants = _entity_variants(query_entity, alias_map=alias_map)
     for cand in variants:
-        if not cand:
-            continue
-        if cand in f_ent or cand in f_content:
-            return True
+        # Compare whole words/stems, not substrings: the stem of Νικόλαος
+        # is also a prefix of the unrelated name Νικολάτος.
         c_toks = folded_tokens(cand)
         if c_toks and all((greek_stem(t) in f_stems or t in f_stems) for t in c_toks):
             return True
@@ -333,6 +327,9 @@ def check_precision(
     """Verify exact strong IDs, entity/inflection/alias, requested attribute/domain, and historical polarity."""
     q_ref = normalized_query or normalize_greeklish_query(query)
     q_folded = " ".join(folded_tokens(q_ref))
+    # Some cues (e.g. "zoni oras") are recognized in Greeklish but can be
+    # only partially transliterated by the normalization heuristics.
+    q_raw_folded = " ".join(folded_tokens(query))
     c_folded = fact.get("content_folded") or fold_greek(fact.get("content") or "")
     c_toks = " ".join(folded_tokens(c_folded))
 
@@ -360,14 +357,14 @@ def check_precision(
     # 4. Requested attribute family check
     f_attr = fold_greek(fact.get("attribute") or "")
     for fam_name, q_pat, c_pat, structured_names in ATTRIBUTE_FAMILIES:
-        if q_pat.search(q_folded):
+        if q_pat.search(q_folded) or q_pat.search(q_raw_folded):
             if not (c_pat.search(c_toks) or f_attr in structured_names):
                 return False, f"missing_requested_attribute:{fam_name}"
 
     # 5. Closed functional domain check
     f_dom = fold_greek(fact.get("domain") or "")
     for dom_name, q_pat, c_pat in DOMAIN_USE_CASES:
-        if q_pat.search(q_folded):
+        if q_pat.search(q_folded) or q_pat.search(q_raw_folded):
             if not (c_pat.search(c_toks) or dom_name in f_dom):
                 return False, f"missing_requested_domain:{dom_name}"
 
@@ -445,7 +442,9 @@ def select_prefetch_facts(
         kept_ids.add(fact["id"])
 
     # Structured 1-hop relationship bridges
-    has_attr_or_dom = _query_requests_attribute_or_domain(q_folded)
+    has_attr_or_dom = _query_requests_attribute_or_domain(q_folded) or _query_requests_attribute_or_domain(
+        " ".join(folded_tokens(query))
+    )
     if bridge_cands and not HISTORICAL_QUERY_RE.search(q_folded):
         # Rank valid bridges by (rel_confidence + bridge target dense_score)
         ranked_bridges = sorted(

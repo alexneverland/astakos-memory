@@ -199,7 +199,7 @@ Astakos Memory exposes 7 tools to Hermes Agent:
 
 | Tool | Purpose |
 | --- | --- |
-| `astakos_remember` | Store or update an authorized structured atomic fact (`slot_key`, `entity`, `visibility`, `applicable_channel`). |
+| `astakos_remember` | Store or update an authorized atomic fact. Pass `replaces_id` and optionally `expected_revision` for a targeted correction; `structured_value` supports nested JSON patches without discarding omitted fields. |
 | `astakos_recall` | Explicit top-K active fact search respecting caller visibility and owner rules. |
 | `astakos_forget` | Soft-mark a specific authorized fact as `forgotten` with audit trail (`forget_reason`). |
 | `astakos_history` | Inspect active, `superseded`, and `archived` timeline chains for a slot, entity, or query. |
@@ -250,6 +250,8 @@ See [docs/PRIVACY-AND-SECURITY.md](docs/PRIVACY-AND-SECURITY.md).
 ---
 
 ## Backup & Rollback
+
+Phase 1 changes are schema-v3 compatible: no schema migration, data backfill, backend change or installer change is required. Review the [Phase 1 verification and rollback notes](docs/PHASE-1-RELIABILITY.md) before deploying any candidate.
 
 - Astakos Memory stores all state under `$HERMES_HOME/astakos_memory/` (`astakos_memory.db` + `embeddings_cache.db` + `config.json`, plus optional `owner-links.json`).
 - Back up safely online using Python's `sqlite3.Connection.backup()` API (never naive `cp` while SQLite WAL writes are active).

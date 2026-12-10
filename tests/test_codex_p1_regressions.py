@@ -436,7 +436,7 @@ class CodexP1RegressionTests(unittest.TestCase):
             # Explicit target update supersedes ONLY r_tg, preserves history, and leaves r_wa current
             exp_upd = store.update_fact(
                 "Bot uses model gamma on Telegram.",
-                ctx=ctx,
+                ctx=ctx.with_turn(origin_channel="telegram", caller_gsk="agent:main:telegram:dm:fixture"),
                 replaces_id=r_tg["id"],
                 entity="Bot",
             )
@@ -759,7 +759,7 @@ class CodexP1RegressionTests(unittest.TestCase):
             ctx_alice = AccessContext(profile_id=self.prof_id, session_id="s-alice", user_id="alice")
             ctx_bob = AccessContext(profile_id=self.prof_id, session_id="s-alice", user_id="bob")
             ctx_foreign = AccessContext(profile_id=self.prof_id, session_id="s-foreign", user_id="alice")
-            now_dt = datetime.now(timezone.utc)
+            now_dt = datetime.now(timezone.utc) - timedelta(seconds=10)
 
             # Both Alice and Bob use shared entity name "Atlas"
             r_alice = store.add_fact(
