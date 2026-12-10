@@ -72,6 +72,7 @@ class _TurnSlot:
     """Immutable per-turn AccessContext paired with isolated recall status."""
     ctx: AccessContext
     recall_status: Optional[RecallStatus] = None
+    has_author: bool = False
 
 
 def _schema(name: str, description: str, properties: Dict[str, Any], required: tuple = ()) -> Dict[str, Any]:
@@ -179,6 +180,8 @@ class AstakosMemoryProvider(MemoryProvider):
         self._owns_embedder = False
         self._ctx: Optional[AccessContext] = None
         self._init_user_id: str = ""
+        self._owner_links: Dict[str, Dict[str, str]] = {}
+        self._linked_owners: set[str] = set()
         self._default_visibility: str = "global"
         self._last_recall_status: Optional[RecallStatus] = None
         self._turn_slot_var: contextvars.ContextVar[Optional[_TurnSlot]] = contextvars.ContextVar(
@@ -243,6 +246,20 @@ class AstakosMemoryProvider(MemoryProvider):
                 file_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
             except Exception:
                 file_cfg = {}
+
+        owner_links = file_cfg.get("owner_links", {})
+        if not isinstance(owner_links, dict):
+            raise ValueError("owner_links must be a mapping")
+        self._owner_links = {}
+        for channel, links in owner_links.items():
+            if channel not in {"local", "desktop", "telegram", "whatsapp"} or not isinstance(links, dict):
+                raise ValueError("Invalid owner_links transport")
+            for actor, owner in links.items():
+                if (not actor or actor != actor.strip() or actor.startswith("bot:")
+                    or not isinstance(owner, str) or not owner or owner != owner.strip()):
+                    raise ValueError("Invalid owner_links identity")
+            self._owner_links[channel] = dict(links)
+        self._linked_owners = {owner for links in self._owner_links.values() for owner in links.values()}
 
         db_path = Path(kwargs["db_path"]) if kwargs.get("db_path") else (home_path / "astakos_memory" / "astakos_memory.db")
         cache_dir = Path(kwargs["cache_dir"]) if kwargs.get("cache_dir") else (home_path / "cache" / "fastembed")
@@ -330,6 +347,27 @@ class AstakosMemoryProvider(MemoryProvider):
         else:
             uid = "" if base.is_multiplexed else init_uid
 
+        if self._linked_owners:
+            # Map only trusted per-turn authors in an attested direct transport session.
+            # Preserve the session ID and channel so that links cannot broaden session scope.
+            if (gsk != origin.gateway_session_key or plat != origin.origin_channel
+                    or (slot_ctx is not None and sid != slot_ctx.session_id)):
+                uid = ""
+            elif (isinstance(turn_author, dict) and turn_author.get("is_bot")) or uid.startswith("bot:"):
+                uid = ""
+            else:
+                explicit_actor = (isinstance(turn_author, dict) and bool(str(turn_author.get("id") or "").strip())) or (
+                    turn_author is _UNSET and author_id is not _UNSET and bool(str(author_id or "").strip())
+                )
+                bound_actor = turn_author is _UNSET and author_id is _UNSET and slot is not None and slot.has_author
+                parts = gsk.split(":", 4)
+                if ((explicit_actor or bound_actor) and len(parts) == 5
+                        and parts[0] == "agent" and parts[1] and parts[2] == plat
+                        and parts[3] == "dm" and parts[4]):
+                    uid = self._owner_links.get(plat, {}).get(uid, "" if uid in self._linked_owners else uid)
+                elif uid in self._linked_owners:
+                    uid = ""
+
         return origin.with_turn(session_id=sid, user_id=uid, caller_gsk=gsk, origin_channel=plat)
 
     def _clear_session_prev_assistant(self, profile_id: str, session_id: str) -> None:
@@ -363,6 +401,10 @@ class AstakosMemoryProvider(MemoryProvider):
         target.parent.mkdir(parents=True, exist_ok=True)
         allowed = {f["key"] for f in self.get_config_schema()}
         clean = {k: values[k] for k in values if k in allowed and not contains_secret(str(values[k]))}
+        if target.is_file():
+            current = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(current, dict) and "owner_links" in current:
+                clean["owner_links"] = current["owner_links"]
         target.write_text(json.dumps(clean, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def read_config_fields(self, hermes_home: str) -> Dict[str, Any]:
@@ -373,6 +415,7 @@ class AstakosMemoryProvider(MemoryProvider):
                 vals = json.loads(target.read_text(encoding="utf-8"))
             except Exception:
                 vals = {}
+        vals.pop("owner_links", None)
         placeholders = {f["key"]: str(f["default"]) for f in self.get_config_schema()}
         return {"values": vals, "placeholders": placeholders}
 
@@ -407,7 +450,10 @@ class AstakosMemoryProvider(MemoryProvider):
         plat = str(kwargs.get("platform") or base.origin_channel or "").strip().lower()
         aid = kwargs.get("author_id")
         clean_aid = str(aid).strip() if aid is not None else ""
-        if clean_aid:
+        is_bot = bool(kwargs.get("author_is_bot"))
+        if self._linked_owners and is_bot:
+            uid = ""
+        elif clean_aid:
             uid = clean_aid
         elif base.is_multiplexed or not init_uid:
             uid = ""
@@ -418,7 +464,7 @@ class AstakosMemoryProvider(MemoryProvider):
 
         turn_ctx = base.with_turn(session_id=sid, user_id=uid, caller_gsk=gsk, origin_channel=plat)
         prev_slot = self._turn_slot_var.get()
-        self._turn_slot_var.set(_TurnSlot(ctx=turn_ctx))
+        self._turn_slot_var.set(_TurnSlot(ctx=turn_ctx, has_author=bool(clean_aid) and not is_bot))
 
         if not uid or (
             prev_slot is not None

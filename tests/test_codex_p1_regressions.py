@@ -1660,5 +1660,53 @@ class CodexP1RegressionTests(unittest.TestCase):
         self.assertEqual(seen, ["", "successful reply", ""])
 
 
+    def test_owner_links_share_private_facts_only_for_attested_direct_accounts(self) -> None:
+        config = self.hermes_home / "astakos_memory" / "config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        links = {"local": {"local-actor": "owner-a"}, "telegram": {"tg-actor": "owner-a"},
+                 "whatsapp": {"wa-actor": "owner-a"}}
+        config.write_text(json.dumps({"owner_links": links}), encoding="utf-8")
+
+        def start(platform, actor, mode="dm", *, bot=False):
+            provider = AstakosMemoryProvider()
+            self.addCleanup(provider.shutdown)
+            key = f"agent:main:{platform}:{mode}:example"
+            provider.initialize(f"{platform}-{mode}", hermes_home=str(self.hermes_home),
+                                platform=platform, gateway_session_key=key, embedder=self.embedder,
+                                is_multiplexed=True)
+            provider.on_turn_start(1, "synthetic test", author_id=actor, author_is_bot=bot)
+            return provider
+
+        fact = "Ο συνθετικός server Orion ακούει στη θύρα 7443."
+        desktop = start("local", "local-actor")
+        self.assertEqual(desktop._turn_ctx().user_id, "owner-a")
+        written = json.loads(desktop.handle_tool_call("astakos_remember", {
+            "content": fact, "visibility": "user_private", "entity": "Orion",
+        }))
+        self.assertEqual(written["status"], "added")
+        scoped = json.loads(desktop.handle_tool_call("astakos_remember", {
+            "content": "Μόνο στη δοκιμαστική συνεδρία Orion ισχύει η θύρα 8443.",
+            "visibility": "session", "entity": "Orion",
+        }))
+        self.assertEqual(scoped["status"], "added")
+        for channel, actor in (("telegram", "tg-actor"), ("whatsapp", "wa-actor")):
+            with self.subTest(channel=channel):
+                provider = start(channel, actor)
+                result = provider.prefetch("Ποια θύρα χρησιμοποιεί ο server Orion;")
+                self.assertIn("7443", result)
+                self.assertNotIn("8443", result)
+                self.assertEqual(provider._turn_ctx(turn_author={"id": actor}).user_id, "owner-a")
+
+        for provider in (start("telegram", "owner-a"), start("telegram", "wrong-actor"),
+                         start("telegram", "tg-actor", "group"), start("telegram", None),
+                         start("telegram", "tg-actor", bot=True), start("whatsapp", "tg-actor")):
+            self.assertNotIn("7443", provider.prefetch("Ποια θύρα χρησιμοποιεί ο server Orion;"))
+        self.assertEqual(desktop._turn_ctx(caller_gsk="agent:main:telegram:dm:foreign").user_id, "")
+        self.assertEqual(desktop._turn_ctx(turn_author={"id": "local-actor", "is_bot": True}).user_id, "")
+        self.assertNotIn("owner_links", desktop.read_config_fields(str(self.hermes_home))["values"])
+        desktop.save_config({"local_files_only": True}, str(self.hermes_home))
+        self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["owner_links"], links)
+
+
 if __name__ == "__main__":
     unittest.main()

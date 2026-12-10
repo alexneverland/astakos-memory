@@ -480,12 +480,15 @@ class AstakosHardeningTests(unittest.TestCase):
             SourceRecord("legacy_chroma_long_term", "c:1", "Ο Κώστας έχει συνάντηση κάθε Τετάρτη; επίσης το workshop τρέχει στο Node-A.", category="work", entity="Κώστας"),
             SourceRecord("legacy_chroma_long_term", "c:2", "[USER] γεια σου τι κανεις", category="work"),
             SourceRecord("legacy_chroma_long_term", "c:3", "API_KEY=" + "sk-" + "proj-secretvalue1234567890", category="tech"),
+            SourceRecord("legacy_profile_facts", "p:2", "Ο server Delta χρησιμοποιεί τη θύρα 7443.",
+                         category="tech", entity="Delta", confidence=0.99, verification_state="verified"),
         ]
         ctx = AccessContext(profile_id=self.store.profile_id, session_id="mig")
         dry = run_migration(recs, excluded_prefilter=5, target_store=self.store, ctx=ctx, dry_run=True)
         self.assertEqual(dry.accepted_candidates, 1)
         self.assertEqual(dry.inserted_count, 0)
         self.assertEqual(dry.compound_candidates, 1)
+        self.assertEqual(dry.requires_manual_review, 1)
         self.assertEqual(dry.duplicate, 1)
         self.assertEqual(dry.rejected_noise_or_transcript, 1)
         self.assertEqual(dry.rejected_secret, 1)
@@ -497,12 +500,15 @@ class AstakosHardeningTests(unittest.TestCase):
         stored = self.store.list_active(ctx=ctx)
         self.assertEqual(len(stored), 1)
         # Original stable source ID preserved separately from batch_id
-        self.assertEqual(stored[0]["provenance_ref"], "p:1")
+        self.assertEqual(stored[0]["provenance_ref"], "p:2")
+        self.assertEqual(stored[0]["verification_state"], "uncertain")
+        self.assertEqual(applied.compound_candidates, 1)
         self.assertEqual(stored[0]["structured_value"]["migration_batch_id"], applied.batch_id)
 
         # Idempotent second run with new batch_id -> 0 new accepted / inserted
         re_run = run_migration(recs, target_store=self.store, ctx=ctx, dry_run=False)
         self.assertEqual(re_run.accepted_candidates, 0)
+        self.assertEqual(re_run.compound_candidates, 1)
         self.assertEqual(re_run.inserted_count, 0)
         self.assertEqual(len(self.store.list_active(ctx=ctx)), 1)
 
