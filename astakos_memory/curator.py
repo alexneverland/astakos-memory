@@ -431,6 +431,7 @@ class AstakosCurator:
         search_q = user_text
         if looks_like_short_confirmation(user_text) and raw_prev:
             search_q = f"{raw_prev[:400]}\n{user_text}"
+        slot_versions = self.store._active_slot_versions(eff_ctx, now=now)
         candidates, _ = self.store.search_active(search_q, ctx=eff_ctx, top_k=10, now=now)
         allowed_ids = {f["id"] for f in candidates}
 
@@ -590,6 +591,7 @@ class AstakosCurator:
                     ctx=eff_ctx,
                     replaces_id=replaces_id,
                     slot_key=slot_key,
+                    expected_slot_versions=slot_versions if not replaces_id else None,
                     entity=str(op.get("entity") or "").strip(),
                     aliases=op.get("aliases") if isinstance(op.get("aliases"), list) else (),
                     attribute=str(op.get("attribute") or "").strip(),
@@ -612,7 +614,7 @@ class AstakosCurator:
                     wrote_count += 1
                 elif st == "unchanged":
                     dup_count += 1
-                elif res.get("reason") == "stale_revision":
+                elif res.get("reason") in {"stale_revision", "stale_slot_target"}:
                     had_stale = True
                 elif "denied" in str(res.get("reason")) or "unauthorized" in str(res.get("reason")):
                     had_auth_reject = True

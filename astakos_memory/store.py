@@ -853,6 +853,9 @@ class AstakosStore:
         rel_list = _normalize_relationships(relationships, fallback_subject=entity)
         vec_bytes, emb_model = self._embed_text(clean)
         vec = np.frombuffer(vec_bytes, dtype=np.float32)
+        slot_key = slot_key.strip()
+        canonical_slot = bool(slot_key and mtype not in _MULTI_VALUE_TYPES
+                              and relation_type.strip() not in _EPISODIC_RELATION_TYPES)
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
             clause, params = sql_read_filter(eff_ctx, alias="")
@@ -860,6 +863,7 @@ class AstakosStore:
                 f"SELECT * FROM facts WHERE status = 'active' AND {clause}",
                 params,
             ).fetchall()
+            expired_slot_ids = []
             for row in rows:
                 old = self._row_to_dict(row)
                 if normalize_visibility(old.get("visibility"), old.get("scope")) != vis:
@@ -870,6 +874,17 @@ class AstakosStore:
                     continue
                 if vis == "session" and str(old.get("session_id") or "") != eff_sid:
                     continue
+                same_slot = bool(slot_key and old["slot_key"] == slot_key)
+                old_is_canonical = (
+                    old["memory_type"] not in _MULTI_VALUE_TYPES
+                    and old["relation_type"] not in _EPISODIC_RELATION_TYPES
+                )
+                if old["valid_until"] and old["valid_until"] <= now_iso:
+                    if canonical_slot and same_slot and old_is_canonical:
+                        if not can_mutate_target(eff_ctx, old)[0]:
+                            return {"status": "rejected", "reason": "expired_slot_mutation_denied"}
+                        expired_slot_ids.append(old["id"])
+                    continue
                 is_exact = old["content_folded"] == folded
                 same_model = str(old.get("embed_model") or "") == emb_model
                 sim = (
@@ -877,14 +892,13 @@ class AstakosStore:
                     if same_model and old["_vec"] is not None and old["_vec"].shape == vec.shape
                     else 0.0
                 )
-                same_slot = bool(slot_key and old["slot_key"] == slot_key)
                 if is_exact:
                     self._log(conn, "NOOP_DEDUP", profile_id=eff_ctx.profile_id, session_id=eff_sid, target_id=old["id"], slot_key=slot_key or old["slot_key"], reason="exact_match", source=source, ts=now_iso)
                     return {"status": "noop_duplicate", "id": old["id"]}
 
                 # Guard against collapsing numbers/ports/times/dates/polarity changes!
                 conflict = _signals_conflict(clean, old["content"], struct_val, old.get("structured_value") or {})
-                if same_slot and mtype not in _MULTI_VALUE_TYPES and str(relation_type or "") not in _EPISODIC_RELATION_TYPES:
+                if canonical_slot and same_slot and old_is_canonical:
                     return {"status": "conflict_active_slot", "existing_id": old["id"], "existing_revision": old["revision"], "reason": "canonical_single_slot_already_active"}
                 if not conflict and sim >= 0.96 and not memory_looks_episodic(
                     clean, old["content"], new_memory_type=mtype, new_relation_type=relation_type, new_state_markers=state_markers
@@ -892,6 +906,14 @@ class AstakosStore:
                     self._log(conn, "NOOP_DEDUP", profile_id=eff_ctx.profile_id, session_id=eff_sid, target_id=old["id"], slot_key=slot_key or old["slot_key"], reason=f"semantic_dup(sim={sim:.3f})", source=source, ts=now_iso)
                     return {"status": "noop_duplicate", "id": old["id"]}
 
+            for expired_id in expired_slot_ids:
+                conn.execute(
+                    "UPDATE facts SET status = 'archived', updated_at = ? WHERE id = ?",
+                    (now_iso, expired_id),
+                )
+                self._log(conn, "ARCHIVE_EXPIRED_SLOT", profile_id=eff_ctx.profile_id, session_id=eff_sid,
+                          target_id=expired_id, slot_key=slot_key, reason="expired", source=source, ts=now_iso)
+            self._retire_relationships_for_sources(conn, expired_slot_ids, new_status="archived", now_iso=now_iso)
             fid = uuid4().hex
             eid = canonical_entity_id(entity)
             leg_scope = "global" if vis == "global" else "session"
@@ -940,6 +962,19 @@ class AstakosStore:
 
         return self._write_tx("add_fact", _tx)
 
+    def _active_slot_versions(
+        self, ctx: AccessContext, *, now: Optional[datetime] = None, slot_key: Optional[str] = None
+    ) -> Dict[str, int]:
+        clause, params = sql_read_filter(ctx, alias="")
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                f"SELECT id, revision FROM facts WHERE status = 'active' AND slot_key != '' "
+                f"AND (valid_until IS NULL OR valid_until > ?) AND (? IS NULL OR slot_key = ?) AND {clause}",
+                (_utc_now(now), slot_key, slot_key, *params),
+            ).fetchall()
+        return {row["id"]: int(row["revision"] or 1) for row in rows}
+
     def update_fact(
         self,
         content: str,
@@ -961,6 +996,7 @@ class AstakosStore:
         session_id: str = "",
         applicable_channel: Optional[str] = None,
         origin_channel: str = "",
+        expected_slot_versions: Optional[Dict[str, int]] = None,
         importance: Optional[float] = None,
         confidence: Optional[float] = None,
         verification_state: str = "user_confirmed",
@@ -992,6 +1028,9 @@ class AstakosStore:
         if vstate not in VERIFICATION_STATES:
             vstate = "user_confirmed"
         rel_list = _normalize_relationships(relationships, fallback_subject=entity)
+        slot_versions = expected_slot_versions
+        if not replaces_id and slot_key and slot_versions is None:
+            slot_versions = self._active_slot_versions(eff_ctx, now=now, slot_key=slot_key)
         vec_bytes, emb_model = self._embed_text(clean)
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
@@ -1074,7 +1113,10 @@ class AstakosStore:
                     }
                 if not mutable:
                     return {"status": "rejected", "reason": last_deny_reason or "target_not_found_or_unauthorized"}
-                targets.append(mutable[0])
+                target = mutable[0]
+                if slot_versions is not None and slot_versions.get(target["id"]) != int(target["revision"] or 1):
+                    return {"status": "rejected", "reason": "stale_slot_target"}
+                targets.append(target)
 
             if not targets:
                 # NEVER silently turn a failed UPDATE into ADD

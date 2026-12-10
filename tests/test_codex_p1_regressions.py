@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 PKG_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PKG_ROOT))
@@ -123,7 +124,7 @@ class CodexP1RegressionTests(unittest.TestCase):
 
             def _capturing_curate(_u, _a, **kw):
                 seen_ctxs.append(kw["ctx"])
-                return {"status": "ok", "ops_applied": 0}
+                return {"status": "curated", "ops_applied": 0}
 
             pv_shared._curator.curate_turn = _capturing_curate  # type: ignore[method-assign]
             pv_shared.on_turn_start(3, "alice", author_id="alice", platform="telegram")
@@ -157,7 +158,7 @@ class CodexP1RegressionTests(unittest.TestCase):
 
                 def _single_curate(_u, _a, **kw):
                     single_ctxs.append(kw["ctx"])
-                    return {"status": "ok", "ops_applied": 0}
+                    return {"status": "curated", "ops_applied": 0}
 
                 pv_single._curator.curate_turn = _single_curate  # type: ignore[method-assign]
                 pv_single.sync_turn("yes please", "ok", session_id="shared-room", turn_author=None)
@@ -187,7 +188,7 @@ class CodexP1RegressionTests(unittest.TestCase):
 
             def _capture_curate(_u, _a, **kw):
                 captured_prev.append((kw["ctx"].user_id, kw.get("previous_assistant_text", "")))
-                return {"status": "ok", "ops_applied": 0}
+                return {"status": "curated", "ops_applied": 0}
 
             pv._curator.curate_turn = _capture_curate  # type: ignore[method-assign]
 
@@ -663,7 +664,7 @@ class CodexP1RegressionTests(unittest.TestCase):
         finally:
             up_store_2.close()
 
-    def _build_v2_database(self, path: Path) -> None:
+    def _build_v2_database(self, path: Path, *, keep_legacy_index: bool = False) -> None:
         conn = sqlite3.connect(path)
         now = datetime.now(timezone.utc).isoformat()
         older = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
@@ -712,8 +713,9 @@ class CodexP1RegressionTests(unittest.TestCase):
                 AND relation_type NOT IN ('follow_up', 'state_update', 'temporary_state');
             """
         )
-        # Drop v2 index temporarily to simulate pre-dedup duplicate same-owner rows + v2 index metadata check
-        conn.execute("DROP INDEX idx_facts_canonical_single_slot")
+        # Only the malformed duplicate/rollback fixture requires removing the index.
+        if not keep_legacy_index:
+            conn.execute("DROP INDEX idx_facts_canonical_single_slot")
         rows = [
             ("v2_alice_old", "prof_mig", "alice", "global", "global", "s1", "pref.editor", "Editor", "editor", "Alice uses nano", "alice uses nano", "active", None, older, older),
             ("v2_alice_new", "prof_mig", "alice", "global", "global", "s1", "pref.editor", "Editor", "editor", "Alice uses neovim", "alice uses neovim", "active", None, now, now),
@@ -722,6 +724,8 @@ class CodexP1RegressionTests(unittest.TestCase):
             ("v2_bob_private", "prof_mig", "bob", "user_private", "session", "s1", "secret.note", "SecretNote", "secretnote", "Bob priv note", "bob priv note", "active", None, now, now),
         ]
         for fid, pid, oid, vis, scp, sid, sk, ent, eid, c, cf, st, sb, cr, up in rows:
+            if keep_legacy_index and fid == "v2_alice_old":
+                continue
             vec = self.embedder.embed_documents([c])[0].tobytes()
             conn.execute(
                 """
@@ -738,7 +742,6 @@ class CodexP1RegressionTests(unittest.TestCase):
             "INSERT INTO entities VALUES ('atlas', 'prof_mig', 'Atlas', 'atlas', 'atlas', '', '[\"legacy-unattributed\"]', ?)",
             (now,),
         )
-        # Re-create v2 index shape without duplicates? Leave v2 schema_version='2' so needs_idx_rebuild runs on open.
         conn.commit()
         conn.close()
 
@@ -899,11 +902,17 @@ class CodexP1RegressionTests(unittest.TestCase):
                     embedder=self.embedder,
                     llm_fn=lambda _s, _u: '{"ops": []}',
                 )
-                hit_alice = pv_alice.prefetch(
-                    "Which production build python version is alice-codename using?",
-                    session_id="s-alice",
-                )
-                self.assertIn("Python 3.13", hit_alice)
+                # Supply a relevant candidate independently of retrieval scores. The live
+                # precision gate must use the authorized alias to identify its entity.
+                candidate = next(f for f in store.list_active(ctx=ctx_alice) if "Python 3.13" in f["content"])
+                candidate["dense_score"] = 0.9
+                query = "alice-codename?"
+                provider_store = pv_alice._store
+                with patch.object(provider_store, "search_active", return_value=([candidate], query)):
+                    self.assertIn("Python 3.13", pv_alice.prefetch(query, session_id="s-alice"))
+                    entities, _ = provider_store.active_entities_and_aliases(ctx=ctx_alice)
+                    with patch.object(provider_store, "active_entities_and_aliases", return_value=(entities, {})):
+                        self.assertEqual(pv_alice.prefetch(query, session_id="s-alice"), "")
                 miss_bob_alias = pv_alice.prefetch(
                     "Which staging port is bob-secret-alias running?",
                     session_id="s-alice",
@@ -1186,7 +1195,7 @@ class CodexP1RegressionTests(unittest.TestCase):
             def _capturing_curate(u_msg, _a_msg, **kw):
                 with writes_lock:
                     queued_writes.append((u_msg, kw["ctx"].user_id, kw["ctx"].session_id))
-                return {"status": "ok", "ops_applied": 0}
+                return {"status": "curated", "ops_applied": 0}
 
             pv_mux._curator.curate_turn = _capturing_curate  # type: ignore[method-assign]
 
@@ -1435,7 +1444,7 @@ class CodexP1RegressionTests(unittest.TestCase):
                     llm_fn=lambda _s, _u: '{"ops": []}',
                 )
                 single_writes: list[str] = []
-                pv_single._curator.curate_turn = lambda _u, _a, **kw: single_writes.append(kw["ctx"].user_id) or {"status": "ok"}  # type: ignore[method-assign]
+                pv_single._curator.curate_turn = lambda _u, _a, **kw: single_writes.append(kw["ctx"].user_id) or {"status": "curated"}  # type: ignore[method-assign]
                 single_box: dict[str, Any] = {}
 
                 def _single_worker() -> None:
@@ -1577,6 +1586,78 @@ class CodexP1RegressionTests(unittest.TestCase):
             self.assertEqual(row_v1["created_at"], v1_created)
         finally:
             st_v1.close()
+
+
+    def test_v2_upgrade_replaces_legacy_index_that_is_still_installed(self) -> None:
+        db = self.tmp / "indexed_v2.db"
+        self._build_v2_database(db, keep_legacy_index=True)
+        with sqlite3.connect(db) as raw:
+            sql = raw.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'idx_facts_canonical_single_slot'"
+            ).fetchone()[0]
+            self.assertIn("THEN owner_user_id", sql)
+        raw.close()
+        store = AstakosStore(db, self.embedder, profile_id="prof_mig")
+        self.addCleanup(store.close)
+        bob = AccessContext(profile_id="prof_mig", user_id="bob", session_id="s1")
+        result = store.add_fact("Bob's editor is Helix.", slot_key="pref.editor", entity="Editor", ctx=bob)
+        self.assertEqual(result["status"], "added")
+
+    def test_expired_canonical_slot_can_be_reused_without_changing_history(self) -> None:
+        store = AstakosStore(self.db_path, embedder=self.embedder, profile_id=self.prof_id)
+        self.addCleanup(store.close)
+        ctx = AccessContext(profile_id=self.prof_id, user_id="alice")
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        expires = start + timedelta(days=1)
+        slot = "widget.endpoint"
+        old = store.add_fact("Widget port is 7001", slot_key=slot, ctx=ctx, now=start,
+                             valid_until=expires.isoformat())
+        self.assertEqual(old["status"], "added")
+        self.assertEqual(store.add_fact("Widget port is 7002", slot_key=slot, ctx=ctx, now=start)["status"],
+                         "conflict_active_slot")
+        new = store.add_fact("Widget port is 7002", slot_key=slot, ctx=ctx, now=expires)
+        self.assertEqual(new["status"], "added")
+        self.assertEqual([row["id"] for row in store.list_active(ctx=ctx, now=expires)], [new["id"]])
+        prior = next(row for row in store.history(ctx=ctx, slot_key=slot) if row["id"] == old["id"])
+        self.assertEqual((prior["status"], prior["valid_until"]), ("archived", expires.isoformat()))
+
+    def test_curator_slot_update_rejects_replacement_committed_during_inference(self) -> None:
+        store = AstakosStore(self.db_path, embedder=self.embedder, profile_id=self.prof_id)
+        self.addCleanup(store.close)
+        ctx = AccessContext(profile_id=self.prof_id, user_id="alice")
+        slot = "widget.port"
+        first = store.add_fact("Widget port is 7001", slot_key=slot, ctx=ctx)
+
+        def decide(_system, _prompt):
+            new = store.update_fact("Widget port is 7002", replaces_id=first["id"], ctx=ctx)
+            self.assertEqual(new["status"], "updated")
+            return json.dumps({"ops": [{"action": "ADD", "slot_key": slot,
+                                        "content": "Actually Widget port changed to 7003."}]})
+
+        res = AstakosCurator(store, llm_fn=decide).curate_turn(
+            "Actually Widget port changed to 7003.", "Noted.", ctx=ctx
+        )
+        self.assertEqual(res["results"][0]["reason"], "stale_slot_target")
+        self.assertEqual([row["content"] for row in store.list_active(ctx=ctx)], ["Widget port is 7002"])
+
+    def test_failed_curation_does_not_publish_reply_as_confirmation_context(self) -> None:
+        provider = AstakosMemoryProvider()
+        self.addCleanup(provider.shutdown)
+        provider.initialize("s-alice", hermes_home=str(self.hermes_home), db_path=str(self.db_path),
+                            user_id="alice", embedder=self.embedder)
+        seen = []
+
+        def curate(_user, assistant, **kw):
+            seen.append(kw["previous_assistant_text"])
+            if assistant == "reply from failed curation":
+                raise RuntimeError("synthetic test failure")
+            return {"status": "curated"}
+
+        with patch.object(provider._curator, "curate_turn", side_effect=curate):
+            provider.sync_turn("First", "successful reply")
+            provider.sync_turn("Second", "reply from failed curation")
+            provider.sync_turn("Yes", "confirmation")
+        self.assertEqual(seen, ["", "successful reply", ""])
 
 
 if __name__ == "__main__":

@@ -496,37 +496,23 @@ class AstakosMemoryProvider(MemoryProvider):
         raw_user = str(user_content or "")
         raw_asst = str(assistant_content or "")
         turn_has_secret = contains_secret(raw_user) or contains_secret(raw_asst)
-        with self._lock:
-            if self._closed or not self._curator or not self._ctx or not self._ctx.is_primary_context:
-                return
-            tctx = self._turn_ctx(session_id=session_id, turn_author=turn_author)
-            sess_key = (tctx.profile_id, tctx.session_id)
-            ident_key = (tctx.profile_id, tctx.session_id, tctx.user_id)
-            if not tctx.user_id:
-                self._clear_session_prev_assistant(tctx.profile_id, tctx.session_id)
-                prev_asst = ""
-            else:
-                last_uid = self._last_session_user.get(sess_key, "")
-                if last_uid and last_uid != tctx.user_id:
-                    self._clear_session_prev_assistant(tctx.profile_id, tctx.session_id)
-                    prev_asst = ""
-                else:
-                    prev_asst = self._previous_assistant_by_identity.get(ident_key, "")
-                if prev_asst and contains_secret(prev_asst):
-                    self._previous_assistant_by_identity.pop(ident_key, None)
-                    prev_asst = ""
-                self._last_session_user[sess_key] = tctx.user_id
-                if turn_has_secret:
-                    self._previous_assistant_by_identity.pop(ident_key, None)
-                else:
-                    self._previous_assistant_by_identity[ident_key] = raw_asst[:800]
-
         with self._write_lock:
             with self._lock:
-                if self._closed or self._curator is None:
+                if self._closed or not self._curator or not self._ctx or not self._ctx.is_primary_context:
                     return
+                tctx = self._turn_ctx(session_id=session_id, turn_author=turn_author)
+                sess_key = (tctx.profile_id, tctx.session_id)
+                ident_key = (*sess_key, tctx.user_id)
+                if not tctx.user_id or self._last_session_user.get(sess_key) != tctx.user_id:
+                    self._clear_session_prev_assistant(*sess_key)
+                prev_asst = self._previous_assistant_by_identity.pop(ident_key, "")
+                if contains_secret(prev_asst):
+                    prev_asst = ""
+                if tctx.user_id:
+                    self._last_session_user[sess_key] = tctx.user_id
+                curator = self._curator
             try:
-                self._curator.curate_turn(
+                result = curator.curate_turn(
                     user_content,
                     assistant_content,
                     ctx=tctx,
@@ -536,6 +522,11 @@ class AstakosMemoryProvider(MemoryProvider):
                 )
             except Exception as exc:
                 logger.warning("Astakos sync_turn error: %s", type(exc).__name__)
+                return
+            if tctx.user_id and not turn_has_secret and result.get("status") in {"curated", "skipped"}:
+                with self._lock:
+                    if self._last_session_user.get(sess_key) == tctx.user_id:
+                        self._previous_assistant_by_identity[ident_key] = raw_asst[:800]
 
     def on_session_switch(
         self,
