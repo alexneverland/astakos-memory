@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -40,7 +41,7 @@ from .text_norm import (
 )
 from .vector_backend import NumpyExactCosineBackend, SqliteVecBackend, VectorSearchBackend
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 MEMORY_TYPES = frozenset(
     {"fact", "preference", "decision", "event", "procedure", "relationship", "temporary_state"}
@@ -387,18 +388,29 @@ class AstakosStore:
                 """
             )
 
-            # Detect & resolve duplicate active canonical slots before adding unique partial index
+            # Detect & resolve duplicate active canonical slots before adding unique partial index.
+            # Grouping includes owner_user_id for ALL visibilities so different owners hold independent
+            # canonical slots while genuine profile-shared records (owner_user_id='') remain distinct.
+            idx_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_facts_canonical_single_slot'"
+            ).fetchone()
+            needs_idx_rebuild = prev_version < SCHEMA_VERSION or (
+                idx_row is not None and "CASE WHEN visibility = 'user_private' THEN owner_user_id" in str(idx_row["sql"] or "")
+            )
+            if needs_idx_rebuild:
+                conn.execute("DROP INDEX IF EXISTS idx_facts_canonical_single_slot")
+
             dup_groups = conn.execute(
                 """
                 SELECT profile_id, visibility,
                        CASE WHEN visibility = 'session' THEN session_id ELSE '' END AS sid_k,
-                       CASE WHEN visibility = 'user_private' THEN owner_user_id ELSE '' END AS uid_k,
+                       owner_user_id AS uid_k,
                        COALESCE(applicable_channel, '') AS ch_k,
                        slot_key
                 FROM facts
                 WHERE status = 'active'
                   AND slot_key != ''
-                  AND memory_type NOT IN ('event', 'preference', 'temporary_state')
+                  AND memory_type NOT IN ('event', 'preference', 'temporary_state', 'relationship')
                   AND relation_type NOT IN ('follow_up', 'state_update', 'temporary_state')
                 GROUP BY 1, 2, 3, 4, 5, 6
                 HAVING COUNT(*) > 1
@@ -414,13 +426,17 @@ class AstakosStore:
                           AND profile_id = ?
                           AND visibility = ?
                           AND (CASE WHEN visibility = 'session' THEN session_id ELSE '' END) = ?
-                          AND (CASE WHEN visibility = 'user_private' THEN owner_user_id ELSE '' END) = ?
+                          AND owner_user_id = ?
                           AND COALESCE(applicable_channel, '') = ?
                           AND slot_key = ?
+                          AND memory_type NOT IN ('event', 'preference', 'temporary_state', 'relationship')
+                          AND relation_type NOT IN ('follow_up', 'state_update', 'temporary_state')
                         ORDER BY updated_at DESC, created_at DESC, rowid DESC
                         """,
                         (dg["profile_id"], dg["visibility"], dg["sid_k"], dg["uid_k"], dg["ch_k"], dg["slot_key"]),
                     ).fetchall()
+                    if len(cands) <= 1:
+                        continue
                     keep_id = cands[0]["id"]
                     for stale in cands[1:]:
                         conn.execute(
@@ -450,13 +466,13 @@ class AstakosStore:
                     profile_id,
                     visibility,
                     CASE WHEN visibility = 'session' THEN session_id ELSE '' END,
-                    CASE WHEN visibility = 'user_private' THEN owner_user_id ELSE '' END,
+                    owner_user_id,
                     COALESCE(applicable_channel, ''),
                     slot_key
                 )
                 WHERE status = 'active'
                   AND slot_key != ''
-                  AND memory_type NOT IN ('event', 'preference', 'temporary_state')
+                  AND memory_type NOT IN ('event', 'preference', 'temporary_state', 'relationship')
                   AND relation_type NOT IN ('follow_up', 'state_update', 'temporary_state')
                 """
             )
@@ -508,6 +524,23 @@ class AstakosStore:
                     PRIMARY KEY (profile_id, entity_id)
                 )
                 """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fact_entity_aliases (
+                    fact_id       TEXT NOT NULL,
+                    profile_id    TEXT NOT NULL,
+                    entity_id     TEXT NOT NULL,
+                    entity_folded TEXT NOT NULL,
+                    alias_raw     TEXT NOT NULL,
+                    alias_folded  TEXT NOT NULL,
+                    created_at    TEXT NOT NULL,
+                    PRIMARY KEY (fact_id, entity_id, alias_folded)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_fact_aliases_lookup ON fact_entity_aliases(profile_id, fact_id)"
             )
             conn.execute(
                 """
@@ -645,41 +678,43 @@ class AstakosStore:
     ) -> str:
         eid = canonical_entity_id(entity)
         if eid:
-            existing = conn.execute(
-                "SELECT aliases_json FROM entities WHERE profile_id = ? AND entity_id = ?",
-                (profile_id, eid),
-            ).fetchone()
-            merged_aliases: List[str] = []
-            if existing:
-                try:
-                    merged_aliases.extend(json.loads(existing["aliases_json"] or "[]"))
-                except Exception:
-                    pass
-            for a in aliases:
-                clean_a = " ".join(str(a or "").split())
-                if clean_a and not contains_secret(clean_a) and clean_a not in merged_aliases:
-                    merged_aliases.append(clean_a)
+            e_folded = fold_greek(entity)
             conn.execute(
                 """
                 INSERT INTO entities (entity_id, profile_id, canonical_name, folded_name, stem_name, aliases_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, '[]', ?)
                 ON CONFLICT(profile_id, entity_id) DO UPDATE SET
                     canonical_name = excluded.canonical_name,
                     folded_name = excluded.folded_name,
                     stem_name = excluded.stem_name,
-                    aliases_json = excluded.aliases_json,
                     updated_at = excluded.updated_at
                 """,
                 (
                     eid,
                     profile_id,
                     entity.strip(),
-                    fold_greek(entity),
+                    e_folded,
                     " ".join(greek_stem(t) for t in folded_tokens(entity)),
-                    json.dumps(merged_aliases[:16], ensure_ascii=False),
                     now_iso,
                 ),
             )
+            written_aliases = 0
+            for a in aliases:
+                clean_a = " ".join(str(a or "").split())
+                fa = fold_greek(clean_a).strip()
+                if not clean_a or len(fa) < 3 or fa in APPLICABLE_CHANNELS or contains_secret(clean_a):
+                    continue
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO fact_entity_aliases (
+                        fact_id, profile_id, entity_id, entity_folded, alias_raw, alias_folded, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (fact_id, profile_id, eid, e_folded, clean_a, fa, now_iso),
+                )
+                written_aliases += 1
+                if written_aliases >= 16:
+                    break
         for rel in relationships:
             # Ensure target object entity exists in entities directory
             obj_id = rel["object_entity_id"]
@@ -827,6 +862,10 @@ class AstakosStore:
                     continue
                 if (old.get("applicable_channel") or None) != app_ch:
                     continue
+                if str(old.get("owner_user_id") or "") != eff_owner:
+                    continue
+                if vis == "session" and str(old.get("session_id") or "") != eff_sid:
+                    continue
                 is_exact = old["content_folded"] == folded
                 same_model = str(old.get("embed_model") or "") == emb_model
                 sim = (
@@ -961,12 +1000,44 @@ class AstakosStore:
                     return {"status": "rejected", "reason": f"target_not_active:{row['status']}"}
                 targets.append(self._row_to_dict(row))
             elif slot_key:
+                req_mtype = (memory_type or "").strip().lower()
+                req_rel = (relation_type or "").strip().lower()
+                if req_mtype in _MULTI_VALUE_TYPES or req_rel in _EPISODIC_RELATION_TYPES:
+                    return {"status": "rejected", "reason": "non_canonical_slot_requires_replaces_id"}
+
                 clause, params = sql_read_filter(eff_ctx, alias="")
                 rows = conn.execute(
-                    f"SELECT * FROM facts WHERE status = 'active' AND slot_key = ? AND {clause}",
-                    (slot_key, *params),
+                    f"SELECT * FROM facts WHERE status = 'active' AND (valid_until IS NULL OR valid_until > ?) AND slot_key = ? AND {clause}",
+                    (now_iso, slot_key, *params),
                 ).fetchall()
-                targets.extend(self._row_to_dict(r) for r in rows)
+                cand_dicts = [self._row_to_dict(r) for r in rows]
+                if cand_dicts:
+                    compatible = cand_dicts
+                    if applicable_channel is not None and not allow_channel_change:
+                        req_ch = applicable_channel.strip().lower() or None
+                        ch_matched = [c for c in compatible if (c.get("applicable_channel") or None) == req_ch]
+                        if ch_matched:
+                            compatible = ch_matched
+                    if (visibility is not None or scope is not None) and not allow_visibility_expansion:
+                        req_vis_filter = normalize_visibility(visibility, scope)
+                        vis_matched = [
+                            c for c in compatible
+                            if normalize_visibility(c.get("visibility"), c.get("scope")) == req_vis_filter
+                        ]
+                        if vis_matched:
+                            compatible = vis_matched
+                    if len(compatible) > 1:
+                        return {
+                            "status": "rejected",
+                            "reason": "ambiguous_slot_target",
+                            "candidate_count": len(compatible),
+                        }
+                    only_t = compatible[0]
+                    only_mtype = str(only_t.get("memory_type") or "fact").strip().lower()
+                    only_rel = str(only_t.get("relation_type") or "").strip().lower()
+                    if only_mtype in _MULTI_VALUE_TYPES or only_rel in _EPISODIC_RELATION_TYPES:
+                        return {"status": "rejected", "reason": "non_canonical_slot_requires_replaces_id"}
+                    targets.append(only_t)
 
             if not targets:
                 # NEVER silently turn a failed UPDATE into ADD
@@ -1051,11 +1122,19 @@ class AstakosStore:
                 ),
             )
             eff_rels = rel_list or _normalize_relationships(relationships, fallback_subject=eff_entity)
+            inherited_aliases: List[str] = list(aliases)
+            eff_eid = canonical_entity_id(eff_entity)
+            if not inherited_aliases and eff_eid and eff_eid == str(primary.get("entity_id") or ""):
+                alias_rows = conn.execute(
+                    "SELECT alias_raw FROM fact_entity_aliases WHERE profile_id = ? AND fact_id = ? AND entity_id = ?",
+                    (eff_ctx.profile_id, primary["id"], eff_eid),
+                ).fetchall()
+                inherited_aliases = [str(r["alias_raw"]) for r in alias_rows if r["alias_raw"]]
             self._upsert_entity_and_rels(
                 conn,
                 profile_id=eff_ctx.profile_id,
                 entity=eff_entity,
-                aliases=aliases,
+                aliases=inherited_aliases,
                 fact_id=new_id,
                 relationships=eff_rels,
                 visibility=eff_vis,
@@ -1357,11 +1436,20 @@ class AstakosStore:
                     now_iso, now_iso, vec_bytes, emb_model, now_iso, now_iso,
                 ),
             )
+            inherited_merge_aliases: List[str] = list(aliases)
+            eff_merge_eid = canonical_entity_id(eff_entity)
+            if not inherited_merge_aliases and eff_merge_eid and valid_ids:
+                ph_m = ",".join("?" for _ in valid_ids)
+                m_alias_rows = conn.execute(
+                    f"SELECT DISTINCT alias_raw FROM fact_entity_aliases WHERE profile_id = ? AND entity_id = ? AND fact_id IN ({ph_m})",
+                    (eff_ctx.profile_id, eff_merge_eid, *valid_ids),
+                ).fetchall()
+                inherited_merge_aliases = [str(r["alias_raw"]) for r in m_alias_rows if r["alias_raw"]]
             self._upsert_entity_and_rels(
                 conn,
                 profile_id=eff_ctx.profile_id,
                 entity=eff_entity,
-                aliases=aliases,
+                aliases=inherited_merge_aliases,
                 fact_id=new_id,
                 relationships=rel_list,
                 visibility=src_vis,
@@ -1508,6 +1596,7 @@ class AstakosStore:
             if ids:
                 ph = ",".join("?" for _ in ids)
                 conn.execute(f"DELETE FROM entity_relationships WHERE source_fact_id IN ({ph})", tuple(ids))
+                conn.execute(f"DELETE FROM fact_entity_aliases WHERE fact_id IN ({ph})", tuple(ids))
                 conn.execute(f"DELETE FROM facts WHERE id IN ({ph})", tuple(ids))
                 if isinstance(self.vector_backend, SqliteVecBackend):
                     self.vector_backend.sync_delete(conn, ids)
@@ -1584,17 +1673,22 @@ class AstakosStore:
             ).fetchall()
             return [self._row_to_dict(r) for r in rows]
 
-    def _current_cache_token(self, ctx: AccessContext) -> Tuple[int, int, str, str, str]:
+    def _current_cache_token(self, ctx: AccessContext, active_ids: Sequence[str] = ()) -> Tuple[int, int, str, str, str, str]:
         with self._lock:
             self._ensure_open()
             mseq_row = self._conn.execute("SELECT value FROM schema_meta WHERE key = 'mutation_seq'").fetchone()
             dver_row = self._conn.execute("PRAGMA data_version").fetchone()
             mseq = int(mseq_row[0]) if mseq_row else 0
             dver = int(dver_row[0]) if dver_row else 0
-            return (mseq, dver, ctx.profile_id, ctx.session_id, ctx.user_id)
+            active_sig = hashlib.blake2b(
+                "|".join(sorted(str(fid) for fid in active_ids if fid)).encode("utf-8"),
+                digest_size=8,
+            ).hexdigest()
+            return (mseq, dver, ctx.profile_id, ctx.session_id, ctx.user_id, active_sig)
 
     def _ensure_vocab_and_entities(self, ctx: AccessContext, active: List[Dict[str, Any]]) -> Tuple[Dict[str, str], Set[str], Dict[str, Set[str]]]:
-        tok = self._current_cache_token(ctx)
+        active_ids = [str(r["id"]) for r in active if r.get("id")]
+        tok = self._current_cache_token(ctx, active_ids)
         cached = self._identity_cache.get(tok)
         if cached is not None:
             self._identity_cache.move_to_end(tok)
@@ -1604,32 +1698,48 @@ class AstakosStore:
         channels = APPLICABLE_CHANNELS
         ents: Set[str] = set()
         alias_map: Dict[str, Set[str]] = {}
+        active_ent_by_fid: Dict[str, Tuple[str, str]] = {}
 
-        with self._lock:
-            ent_rows = self._conn.execute(
-                "SELECT canonical_name, folded_name, aliases_json FROM entities WHERE profile_id = ?",
-                (ctx.profile_id,),
-            ).fetchall()
         for f in active:
             e = fold_greek(f.get("entity") or "").strip()
+            eid = canonical_entity_id(f.get("entity") or "")
+            if f.get("id") and eid:
+                active_ent_by_fid[str(f["id"])] = (e, eid)
             if len(e) >= 3 and e not in channels:
                 ents.add(e)
                 alias_map.setdefault(e, {e})
-        for er in ent_rows:
-            fn = str(er["folded_name"] or "").strip()
-            if len(fn) >= 3 and fn not in channels and fn in ents:
-                try:
-                    als = json.loads(er["aliases_json"] or "[]")
-                except Exception:
-                    als = []
-                group = {fn}
-                for a in als:
-                    fa = fold_greek(str(a or "")).strip()
-                    if len(fa) >= 3 and fa not in channels:
-                        group.add(fa)
-                        ents.add(fa)
-                for name in group:
-                    alias_map.setdefault(name, set()).update(group)
+
+        # Load aliases ONLY from active, authorized source facts in caller's scope.
+        # Unattributed legacy aliases in entities.aliases_json are ignored conservatively.
+        alias_rows: List[sqlite3.Row] = []
+        if active_ids:
+            with self._lock:
+                self._ensure_open()
+                for i in range(0, len(active_ids), 400):
+                    chunk = active_ids[i : i + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    alias_rows.extend(
+                        self._conn.execute(
+                            f"SELECT fact_id, entity_id, entity_folded, alias_folded "
+                            f"FROM fact_entity_aliases WHERE profile_id = ? AND fact_id IN ({ph})",
+                            (ctx.profile_id, *chunk),
+                        ).fetchall()
+                    )
+
+        for ar in alias_rows:
+            fid = str(ar["fact_id"] or "")
+            ent_info = active_ent_by_fid.get(fid)
+            if not ent_info:
+                continue
+            fn, active_eid = ent_info
+            if str(ar["entity_id"] or "") != active_eid:
+                continue
+            fa = str(ar["alias_folded"] or "").strip()
+            if len(fn) < 3 or fn in channels or len(fa) < 3 or fa in channels:
+                continue
+            ents.add(fa)
+            alias_map.setdefault(fn, {fn}).add(fa)
+            alias_map.setdefault(fa, {fa}).add(fn)
 
         entry = (vocab, ents, alias_map)
         self._identity_cache[tok] = entry
@@ -1664,7 +1774,7 @@ class AstakosStore:
         if norm_query != query:
             q_vecs.append(self.embedder.embed_query(norm_query))
 
-        cache_token = self._current_cache_token(eff_ctx)
+        cache_token = self._current_cache_token(eff_ctx, [str(r["id"]) for r in active if r.get("id")])
         with self._lock:
             dense_scores = self.vector_backend.score_query(
                 q_vecs,
