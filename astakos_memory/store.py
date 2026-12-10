@@ -817,6 +817,7 @@ class AstakosStore:
         relationships: Sequence[Dict[str, Any]] = (),
         source: str = "curator",
         now: Optional[datetime] = None,
+        host_local_time: bool = False,
     ) -> Dict[str, Any]:
         """Insert a durable fact with secret scrubbing, authz enforcement, conflict-safe dedup, and relationships."""
         eff_ctx = ctx or self._ctx(session_id=session_id, user_id=owner_user_id or "", origin_channel=origin_channel)
@@ -846,7 +847,9 @@ class AstakosStore:
         if mtype not in MEMORY_TYPES:
             mtype = "fact"
         try:
-            mtype, valid_until = memory_validity(clean, mtype, valid_until, now=now, relation_type=relation_type)
+            mtype, valid_until = memory_validity(
+                clean, mtype, valid_until, now=now, relation_type=relation_type, host_local_time=host_local_time,
+            )
         except (ValueError, TypeError, OverflowError):
             return {"status": "rejected", "reason": "invalid_valid_until"}
         vstate = str(verification_state or "user_confirmed").strip().lower()
@@ -1014,6 +1017,7 @@ class AstakosStore:
         relationships: Sequence[Dict[str, Any]] = (),
         source: str = "curator",
         now: Optional[datetime] = None,
+        host_local_time: bool = False,
     ) -> Dict[str, Any]:
         """Atomically supersede an authorized active target fact (fails closed, never expands scope silently)."""
         eff_ctx = ctx or self._ctx(session_id=session_id, origin_channel=origin_channel)
@@ -1148,6 +1152,7 @@ class AstakosStore:
             try:
                 eff_mtype, eff_until = memory_validity(
                     clean, eff_mtype, valid_until if valid_until is not None else primary["valid_until"], now=now, relation_type=relation_type,
+                    host_local_time=host_local_time,
                 )
             except (ValueError, TypeError, OverflowError):
                 return {"status": "rejected", "reason": "invalid_valid_until"}
@@ -1256,6 +1261,7 @@ class AstakosStore:
         origin_channel: str = "",
         source: str = "curator",
         now: Optional[datetime] = None,
+        host_local_time: bool = False,
     ) -> Dict[str, Any]:
         """Atomically supersede a compound fact into atomic facts inheriting parent visibility/channel."""
         eff_ctx = ctx or self._ctx(session_id=session_id, origin_channel=origin_channel)
@@ -1306,6 +1312,7 @@ class AstakosStore:
                     term_limits.append(memory_validity(
                         clean, requested_type, item.get("valid_until", parent["valid_until"]),
                         now=now, relation_type=str(item.get("relation_type") or ""),
+                        host_local_time=host_local_time,
                     ))
                 except (ValueError, TypeError, OverflowError):
                     return {"status": "rejected", "reason": "invalid_valid_until"}

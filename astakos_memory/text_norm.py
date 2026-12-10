@@ -192,12 +192,14 @@ def _memory_day(text: str, today: date) -> Optional[date]:
 def memory_validity(
     content: str, memory_type: str, valid_until: Optional[str], *,
     now: Optional[datetime] = None, source_text: str = "", relation_type: str = "",
+    host_local_time: bool = False,
 ) -> Tuple[str, Optional[str]]:
     """Return a write type and UTC expiry for a day-bound observation or temporary state."""
     local = now if now is not None else datetime.now()
     if now is not None and now.tzinfo is None:
         local = now.replace(tzinfo=timezone.utc)
-    tz = local.tzinfo
+    # A naive boundary lets astimezone resolve the host offset on that date.
+    tz = None if host_local_time else local.tzinfo
     body = fold_greek(content)
     state = bool(_TRANSIENT_STATE.search(body))
     day = _memory_day(body, local.date())

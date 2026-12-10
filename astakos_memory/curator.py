@@ -415,6 +415,7 @@ class AstakosCurator:
     ) -> Dict[str, Any]:
         eff_ctx = ctx or self.store._ctx(session_id=session_id, origin_channel=origin_channel)
         raw_prev = str(previous_assistant_text or "")
+        host_local_time = now is None
         now = now or datetime.now().astimezone()
 
         if contains_secret(user_text) or contains_secret(assistant_text):
@@ -532,6 +533,7 @@ class AstakosCurator:
                         memory_type, until = memory_validity(
                             entry["content"], prior_type, entry.get("valid_until"), now=now,
                             source_text=user_text, relation_type=str(entry.get("relation_type") or ""),
+                            host_local_time=host_local_time,
                         )
                         if memory_type != prior_type:
                             entry["memory_type"] = memory_type
@@ -559,6 +561,7 @@ class AstakosCurator:
                     ctx=eff_ctx,
                     origin_channel=eff_ctx.origin_channel or origin_channel,
                     now=now,
+                    host_local_time=host_local_time,
                 )
                 if res.get("status") == "split_updated":
                     wrote_count += 1
@@ -631,6 +634,7 @@ class AstakosCurator:
                     state_markers=[str(m) for m in (op.get("state_markers") or []) if isinstance(m, str)],
                     relationships=op.get("relationships") if isinstance(op.get("relationships"), list) else (),
                     now=now,
+                    host_local_time=host_local_time,
                 )
                 st = res.get("status")
                 if st == "updated":
@@ -668,6 +672,7 @@ class AstakosCurator:
                     state_markers=[str(m) for m in (op.get("state_markers") or []) if isinstance(m, str)],
                     relationships=op.get("relationships") if isinstance(op.get("relationships"), list) else (),
                     now=now,
+                    host_local_time=host_local_time,
                 )
                 st = res.get("status")
                 if st == "added":

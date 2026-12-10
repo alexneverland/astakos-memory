@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -145,6 +146,34 @@ class AstakosMemoryUnitTests(unittest.TestCase):
         history = {r["id"]: r for r in self.store.history(ctx=ctx)}
         self.assertEqual(history[rows[state]["id"]]["valid_until"], cutoff.isoformat())
         self.assertIn(rows[preference]["id"], {r["id"] for r in current})
+
+    def test_curator_resolves_host_offset_at_expiry_on_dst_transition_days(self) -> None:
+        cases = ((3, 29, 2, 3), (10, 25, 3, 2))
+        ctx = self.store._ctx(user_id="synthetic-owner")
+        for month, day, observation_offset, boundary_offset in cases:
+            with self.subTest(month=month):
+                observed = datetime(2026, month, day, 0, 30, tzinfo=timezone(timedelta(hours=observation_offset)))
+                boundary = datetime(2026, month, day + 1, tzinfo=timezone(timedelta(hours=boundary_offset)))
+                expiry = boundary.astimezone(timezone.utc)
+                content = f"Σήμερα ο κόμβος Atlas{month} είναι offline."
+                ops = [{"action": "ADD", "content": content}]
+                curator = AstakosCurator(self.store, llm_fn=lambda *_: json.dumps({"ops": ops}))
+
+                class HostDatetime(datetime):
+                    def astimezone(self, tz=None):
+                        if self.tzinfo is None:
+                            return self.replace(tzinfo=boundary.tzinfo).astimezone(tz)
+                        return super().astimezone(tz)
+
+                with patch("astakos_memory.curator.datetime", wraps=datetime) as clock, \
+                     patch("astakos_memory.text_norm.datetime", HostDatetime):
+                    clock.now.return_value = SimpleNamespace(astimezone=lambda: observed)
+                    result = curator.curate_turn(content, ctx=ctx)
+                self.assertEqual(result["ops_applied"], 1)
+                row = next(r for r in self.store.history(ctx=ctx) if r["content"] == content)
+                self.assertEqual(row["valid_until"], expiry.isoformat())
+                self.assertIn(row["id"], {r["id"] for r in self.store.list_active(ctx=ctx, now=expiry - timedelta(seconds=1))})
+                self.assertNotIn(row["id"], {r["id"] for r in self.store.list_active(ctx=ctx, now=expiry)})
 
     def test_greeklish_early_cutoff_and_dated_past_event(self) -> None:
         from astakos_memory.text_norm import memory_validity
