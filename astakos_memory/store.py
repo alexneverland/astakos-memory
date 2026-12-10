@@ -1,0 +1,1955 @@
+"""Atomic SQLite WAL + FTS5 + VectorSearchBackend + structured entity/relationship store."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+import sqlite3
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from uuid import uuid4
+
+import numpy as np
+
+from .authz import (
+    APPLICABLE_CHANNELS,
+    AccessContext,
+    can_expand_relationship,
+    can_mutate_target,
+    can_read_fact,
+    can_write_fact,
+    canonical_profile_id,
+    normalize_visibility,
+    sql_read_filter,
+)
+from .embedder import Embedder
+from .text_norm import (
+    build_phonetic_vocab_from_texts,
+    contains_secret,
+    extract_comparison_signals,
+    extract_strong_ids,
+    fold_greek,
+    folded_tokens,
+    greek_stem,
+    normalize_greeklish_query,
+    payload_contains_secret,
+)
+from .vector_backend import NumpyExactCosineBackend, SqliteVecBackend, VectorSearchBackend
+
+SCHEMA_VERSION = 2
+
+MEMORY_TYPES = frozenset(
+    {"fact", "preference", "decision", "event", "procedure", "relationship", "temporary_state"}
+)
+VERIFICATION_STATES = frozenset(
+    {"user_confirmed", "verified", "assistant_inferred", "uncertain"}
+)
+_MULTI_VALUE_TYPES = frozenset({"event", "preference", "temporary_state", "relationship"})
+_EPISODIC_RELATION_TYPES = frozenset({"follow_up", "state_update", "temporary_state"})
+_LITERAL_DATE_RE = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b")
+_CORRECTION_RE = re.compile(
+    r"\b(?:πλεον|αλλαξε|αντι\s+για|δεν\s+ειναι\s+πια|μεταφερθηκε|σταματησε|"
+    r"changed\s+to|now\s+uses|switched\s+to|instead\s+of|no\s+longer|replaced\s+with)\b"
+)
+
+
+def _utc_now(now: Optional[datetime] = None) -> str:
+    dt = now or datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
+def canonical_entity_id(name: str) -> str:
+    folded = re.sub(r"\s+", " ", fold_greek(name or "")).strip()
+    if not folded:
+        return ""
+    return re.sub(r"[^a-z0-9α-ω]+", "_", folded).strip("_")
+
+
+def looks_like_memory_correction(text: str) -> bool:
+    return bool(_CORRECTION_RE.search(" ".join(folded_tokens(text))))
+
+
+def memory_looks_episodic(
+    new_fact: str,
+    old_content: str,
+    *,
+    new_memory_type: str = "",
+    new_relation_type: str = "",
+    new_state_markers: Sequence[str] = (),
+) -> bool:
+    if str(new_memory_type or "").strip().lower() == "event":
+        return True
+    if str(new_relation_type or "").strip().lower() in _EPISODIC_RELATION_TYPES:
+        return True
+    if new_state_markers:
+        return True
+    m_new = _LITERAL_DATE_RE.search(new_fact or "")
+    m_old = _LITERAL_DATE_RE.search(old_content or "")
+    if m_new and m_old and m_new.group(0) != m_old.group(0):
+        return True
+    return False
+
+
+def _signals_conflict(a_text: str, b_text: str, a_struct: Dict[str, Any], b_struct: Dict[str, Any]) -> bool:
+    sa = extract_comparison_signals(a_text)
+    sb = extract_comparison_signals(b_text)
+    if sa["negated"] != sb["negated"]:
+        return True
+    if sa["numbers"] != sb["numbers"]:
+        return True
+    if sa["weekdays"] != sb["weekdays"]:
+        return True
+    if a_struct and b_struct and a_struct != b_struct:
+        return True
+    return False
+
+
+def _normalize_relationships(
+    raw_rels: Optional[Sequence[Dict[str, Any]]],
+    *,
+    fallback_subject: str = "",
+) -> List[Dict[str, Any]]:
+    if not raw_rels:
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in raw_rels:
+        if not isinstance(item, dict):
+            continue
+        subj = " ".join(str(item.get("subject") or item.get("subject_name") or fallback_subject or "").split())
+        pred = re.sub(r"[^a-z0-9_]+", "_", fold_greek(str(item.get("predicate") or "")).replace(" ", "_")).strip("_")
+        obj = " ".join(str(item.get("object") or item.get("object_name") or "").split())
+        pol = str(item.get("polarity") or "positive").strip().lower()
+        if pol not in {"positive", "negated"}:
+            pol = "positive"
+        if not subj or not pred or not obj:
+            continue
+        if canonical_entity_id(subj) == canonical_entity_id(obj):
+            continue
+        if contains_secret(subj) or contains_secret(obj):
+            continue
+        conf = max(0.0, min(1.0, float(item.get("confidence", 0.9))))
+        out.append({
+            "subject_name": subj[:120],
+            "subject_entity_id": canonical_entity_id(subj),
+            "predicate": pred[:64],
+            "object_name": obj[:120],
+            "object_entity_id": canonical_entity_id(obj),
+            "polarity": pol,
+            "confidence": conf,
+        })
+    return out
+
+
+class AstakosStore:
+    """Single-file SQLite WAL durable store for curated facts, entities, relationships, FTS5, and audit."""
+
+    def __init__(
+        self,
+        db_path: Path,
+        embedder: Embedder,
+        *,
+        profile_id: Optional[str] = None,
+        vector_backend: Optional[VectorSearchBackend] = None,
+        use_sqlite_vec: bool = False,
+        busy_timeout_ms: int = 5000,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.embedder = embedder
+        self.profile_id = profile_id or canonical_profile_id(self.db_path.parent.parent)
+        self.busy_timeout_ms = max(500, int(busy_timeout_ms))
+        self._lock = threading.RLock()
+        self._closed = False
+        self._fault_hook: Optional[Callable[[str], None]] = None
+        self._numpy_backend = NumpyExactCosineBackend()
+        if vector_backend is not None:
+            self.vector_backend: VectorSearchBackend = vector_backend
+        elif use_sqlite_vec:
+            self.vector_backend = SqliteVecBackend(fallback=self._numpy_backend)
+        else:
+            self.vector_backend = self._numpy_backend
+
+        # Identity-aware vocab + entity cache keyed by (mseq, dver, profile_id, session_id, user_id)
+        self._identity_cache: OrderedDict[
+            Tuple[int, int, str, str, str],
+            Tuple[Dict[str, str], Set[str], Dict[str, Set[str]]],
+        ] = OrderedDict()
+        self._max_identity_caches = 32
+
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=max(5.0, self.busy_timeout_ms / 1000.0),
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._init_schema()
+            if isinstance(self.vector_backend, SqliteVecBackend):
+                self._write_tx("init_vec", lambda c: self.vector_backend.ensure_schema(c, self.embedder.dim, self.embedder.model_name))
+
+    def _ctx(self, session_id: str = "", *, user_id: str = "", origin_channel: str = "") -> AccessContext:
+        return AccessContext(
+            profile_id=self.profile_id,
+            session_id=session_id,
+            user_id=user_id,
+            origin_channel=origin_channel,
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._numpy_backend.invalidate()
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("AstakosStore is closed")
+
+    def _write_tx(self, op_name: str, fn: Callable[[sqlite3.Connection], Any], *, max_retries: int = 5) -> Any:
+        """Execute mutating work inside an atomic BEGIN IMMEDIATE transaction with busy retry/backoff."""
+        self._ensure_open()
+        for attempt in range(max_retries):
+            with self._lock:
+                self._ensure_open()
+                try:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    res = fn(self._conn)
+                    if self._fault_hook is not None:
+                        self._fault_hook(op_name)
+                    self._conn.execute(
+                        "UPDATE schema_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'mutation_seq'"
+                    )
+                    self._conn.execute("COMMIT")
+                    self._identity_cache.clear()
+                    return res
+                except sqlite3.OperationalError as exc:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    msg = str(exc).lower()
+                    if ("locked" in msg or "busy" in msg) and attempt + 1 < max_retries:
+                        delay = 0.015 * (2 ** attempt)
+                    else:
+                        raise
+                except Exception:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+            time.sleep(delay)
+        raise RuntimeError(f"Transaction {op_name} exhausted SQLITE_BUSY retries")
+
+    def _init_schema(self) -> None:
+        def _migrate(conn: sqlite3.Connection) -> None:
+            had_facts = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='facts'"
+            ).fetchone() is not None
+            had_meta = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'"
+            ).fetchone() is not None
+            prev_version = 1
+            if had_meta:
+                vr = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
+                if vr is not None:
+                    try:
+                        prev_version = int(vr["value"])
+                    except Exception:
+                        prev_version = 1
+            elif not had_facts:
+                prev_version = SCHEMA_VERSION
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_meta (
+                    key   TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', ?)", (str(prev_version),))
+            conn.execute("INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('mutation_seq', '0')")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS facts (
+                    id                    TEXT PRIMARY KEY,
+                    profile_id            TEXT NOT NULL DEFAULT '',
+                    owner_user_id         TEXT NOT NULL DEFAULT '',
+                    visibility            TEXT NOT NULL DEFAULT 'global',
+                    scope                 TEXT NOT NULL DEFAULT 'global',
+                    session_id            TEXT NOT NULL DEFAULT '',
+                    applicable_channel    TEXT,
+                    origin_channel        TEXT NOT NULL DEFAULT '',
+                    memory_type           TEXT NOT NULL DEFAULT 'fact',
+                    slot_key              TEXT NOT NULL DEFAULT '',
+                    entity                TEXT NOT NULL DEFAULT '',
+                    entity_id             TEXT NOT NULL DEFAULT '',
+                    attribute             TEXT NOT NULL DEFAULT '',
+                    domain                TEXT NOT NULL DEFAULT '',
+                    structured_value_json TEXT NOT NULL DEFAULT '{}',
+                    content               TEXT NOT NULL,
+                    content_folded        TEXT NOT NULL,
+                    provenance_source     TEXT NOT NULL DEFAULT 'curator',
+                    provenance_ref        TEXT NOT NULL DEFAULT '',
+                    verification_state    TEXT NOT NULL DEFAULT 'user_confirmed',
+                    confidence            REAL NOT NULL DEFAULT 0.9,
+                    importance            REAL NOT NULL DEFAULT 0.7,
+                    status                TEXT NOT NULL DEFAULT 'active',
+                    superseded_by         TEXT,
+                    superseded_by_ids_json TEXT NOT NULL DEFAULT '[]',
+                    merged_from_json      TEXT NOT NULL DEFAULT '[]',
+                    revision              INTEGER NOT NULL DEFAULT 1,
+                    observed_at           TEXT NOT NULL DEFAULT '',
+                    valid_from            TEXT NOT NULL,
+                    valid_until           TEXT,
+                    relation_type         TEXT NOT NULL DEFAULT '',
+                    state_markers_json    TEXT NOT NULL DEFAULT '[]',
+                    embedding             BLOB,
+                    embed_model           TEXT NOT NULL DEFAULT '',
+                    recall_count          INTEGER NOT NULL DEFAULT 0,
+                    last_recalled_at      TEXT,
+                    created_at            TEXT NOT NULL,
+                    updated_at            TEXT NOT NULL
+                )
+                """
+            )
+            # Upgrade any v1 DB columns safely before creating v2 indexes
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(facts)").fetchall()}
+            added_visibility = "visibility" not in cols
+            alter_defs = {
+                "profile_id": "TEXT NOT NULL DEFAULT ''",
+                "owner_user_id": "TEXT NOT NULL DEFAULT ''",
+                "visibility": "TEXT NOT NULL DEFAULT 'session'",
+                "memory_type": "TEXT NOT NULL DEFAULT 'fact'",
+                "entity_id": "TEXT NOT NULL DEFAULT ''",
+                "structured_value_json": "TEXT NOT NULL DEFAULT '{}'",
+                "provenance_source": "TEXT NOT NULL DEFAULT 'legacy_v1'",
+                "provenance_ref": "TEXT NOT NULL DEFAULT ''",
+                "verification_state": "TEXT NOT NULL DEFAULT 'user_confirmed'",
+                "confidence": "REAL NOT NULL DEFAULT 0.9",
+                "superseded_by_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+                "merged_from_json": "TEXT NOT NULL DEFAULT '[]'",
+                "revision": "INTEGER NOT NULL DEFAULT 1",
+                "observed_at": "TEXT NOT NULL DEFAULT ''",
+            }
+            for col_name, col_def in alter_defs.items():
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE facts ADD COLUMN {col_name} {col_def}")
+
+            if had_facts and (added_visibility or prev_version < SCHEMA_VERSION):
+                # Conservative backfill: legacy scope='session' MUST stay visibility='session'!
+                conn.execute(
+                    "UPDATE facts SET profile_id = ? WHERE profile_id = ''",
+                    (self.profile_id,),
+                )
+                conn.execute(
+                    "UPDATE facts SET visibility = CASE WHEN scope = 'session' THEN 'session' ELSE 'global' END "
+                    "WHERE visibility NOT IN ('global', 'session', 'user_private') OR ? = 1",
+                    (1 if added_visibility else 0,),
+                )
+                conn.execute(
+                    "UPDATE facts SET observed_at = created_at WHERE observed_at = '' AND created_at != ''"
+                )
+                conn.execute(
+                    "UPDATE facts SET entity_id = LOWER(REPLACE(TRIM(entity), ' ', '_')) WHERE entity_id = '' AND entity != ''"
+                )
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS curator_log (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts         TEXT NOT NULL,
+                    profile_id TEXT NOT NULL DEFAULT '',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    action     TEXT NOT NULL,
+                    target_id  TEXT,
+                    slot_key   TEXT,
+                    reason     TEXT NOT NULL DEFAULT '',
+                    source     TEXT NOT NULL DEFAULT 'curator'
+                )
+                """
+            )
+
+            # Detect & resolve duplicate active canonical slots before adding unique partial index
+            dup_groups = conn.execute(
+                """
+                SELECT profile_id, visibility,
+                       CASE WHEN visibility = 'session' THEN session_id ELSE '' END AS sid_k,
+                       CASE WHEN visibility = 'user_private' THEN owner_user_id ELSE '' END AS uid_k,
+                       COALESCE(applicable_channel, '') AS ch_k,
+                       slot_key
+                FROM facts
+                WHERE status = 'active'
+                  AND slot_key != ''
+                  AND memory_type NOT IN ('event', 'preference', 'temporary_state')
+                  AND relation_type NOT IN ('follow_up', 'state_update', 'temporary_state')
+                GROUP BY 1, 2, 3, 4, 5, 6
+                HAVING COUNT(*) > 1
+                """
+            ).fetchall()
+            if dup_groups:
+                now_mig = _utc_now()
+                for dg in dup_groups:
+                    cands = conn.execute(
+                        """
+                        SELECT id FROM facts
+                        WHERE status = 'active'
+                          AND profile_id = ?
+                          AND visibility = ?
+                          AND (CASE WHEN visibility = 'session' THEN session_id ELSE '' END) = ?
+                          AND (CASE WHEN visibility = 'user_private' THEN owner_user_id ELSE '' END) = ?
+                          AND COALESCE(applicable_channel, '') = ?
+                          AND slot_key = ?
+                        ORDER BY updated_at DESC, created_at DESC, rowid DESC
+                        """,
+                        (dg["profile_id"], dg["visibility"], dg["sid_k"], dg["uid_k"], dg["ch_k"], dg["slot_key"]),
+                    ).fetchall()
+                    keep_id = cands[0]["id"]
+                    for stale in cands[1:]:
+                        conn.execute(
+                            "UPDATE facts SET status = 'superseded', superseded_by = ?, valid_until = COALESCE(valid_until, ?), updated_at = ? WHERE id = ?",
+                            (keep_id, now_mig, now_mig, stale["id"]),
+                        )
+                        self._log(
+                            conn,
+                            "MIGRATION_DEDUP_SLOT",
+                            profile_id=dg["profile_id"],
+                            target_id=stale["id"],
+                            slot_key=dg["slot_key"],
+                            reason=f"superseded_by={keep_id}",
+                            source="schema_migration",
+                            ts=now_mig,
+                        )
+
+            conn.execute("UPDATE schema_meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),))
+
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_prof_status ON facts(profile_id, status, visibility, session_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_slot ON facts(profile_id, slot_key, status)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_entity ON facts(profile_id, entity_id, status)")
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_facts_canonical_single_slot
+                ON facts(
+                    profile_id,
+                    visibility,
+                    CASE WHEN visibility = 'session' THEN session_id ELSE '' END,
+                    CASE WHEN visibility = 'user_private' THEN owner_user_id ELSE '' END,
+                    COALESCE(applicable_channel, ''),
+                    slot_key
+                )
+                WHERE status = 'active'
+                  AND slot_key != ''
+                  AND memory_type NOT IN ('event', 'preference', 'temporary_state')
+                  AND relation_type NOT IN ('follow_up', 'state_update', 'temporary_state')
+                """
+            )
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
+                    content_folded, entity, attribute, slot_key,
+                    content='facts', content_rowid='rowid'
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS facts_ai AFTER INSERT ON facts BEGIN
+                    INSERT INTO facts_fts(rowid, content_folded, entity, attribute, slot_key)
+                    VALUES (new.rowid, new.content_folded, new.entity, new.attribute, new.slot_key);
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS facts_ad AFTER DELETE ON facts BEGIN
+                    INSERT INTO facts_fts(facts_fts, rowid, content_folded, entity, attribute, slot_key)
+                    VALUES ('delete', old.rowid, old.content_folded, old.entity, old.attribute, old.slot_key);
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE ON facts BEGIN
+                    INSERT INTO facts_fts(facts_fts, rowid, content_folded, entity, attribute, slot_key)
+                    VALUES ('delete', old.rowid, old.content_folded, old.entity, old.attribute, old.slot_key);
+                    INSERT INTO facts_fts(rowid, content_folded, entity, attribute, slot_key)
+                    VALUES (new.rowid, new.content_folded, new.entity, new.attribute, new.slot_key);
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS entities (
+                    entity_id      TEXT NOT NULL,
+                    profile_id     TEXT NOT NULL,
+                    canonical_name TEXT NOT NULL,
+                    folded_name    TEXT NOT NULL,
+                    stem_name      TEXT NOT NULL,
+                    entity_type    TEXT NOT NULL DEFAULT '',
+                    aliases_json   TEXT NOT NULL DEFAULT '[]',
+                    updated_at     TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, entity_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS entity_relationships (
+                    id                 TEXT PRIMARY KEY,
+                    profile_id         TEXT NOT NULL,
+                    subject_entity_id  TEXT NOT NULL,
+                    subject_name       TEXT NOT NULL,
+                    predicate          TEXT NOT NULL,
+                    object_entity_id   TEXT NOT NULL,
+                    object_name        TEXT NOT NULL,
+                    source_fact_id     TEXT NOT NULL,
+                    confidence         REAL NOT NULL DEFAULT 0.9,
+                    polarity           TEXT NOT NULL DEFAULT 'positive',
+                    status             TEXT NOT NULL DEFAULT 'active',
+                    valid_from         TEXT NOT NULL,
+                    valid_until        TEXT,
+                    visibility         TEXT NOT NULL DEFAULT 'global',
+                    session_id         TEXT NOT NULL DEFAULT '',
+                    owner_user_id      TEXT NOT NULL DEFAULT '',
+                    applicable_channel TEXT,
+                    created_at         TEXT NOT NULL,
+                    updated_at         TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rel_subj ON entity_relationships(profile_id, subject_entity_id, status)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rel_src ON entity_relationships(source_fact_id)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS curator_metrics (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts          TEXT NOT NULL,
+                    profile_id  TEXT NOT NULL DEFAULT '',
+                    outcome     TEXT NOT NULL,
+                    provider    TEXT NOT NULL DEFAULT '',
+                    model       TEXT NOT NULL DEFAULT '',
+                    latency_ms  REAL NOT NULL DEFAULT 0,
+                    ops_applied INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+
+        self._write_tx("init_schema", _migrate)
+
+    def _log(
+        self,
+        conn: sqlite3.Connection,
+        action: str,
+        *,
+        profile_id: str = "",
+        session_id: str = "",
+        target_id: Optional[str] = None,
+        slot_key: Optional[str] = None,
+        reason: str = "",
+        source: str = "curator",
+        ts: Optional[str] = None,
+    ) -> None:
+        safe_reason = str(reason or "")[:200]
+        if contains_secret(safe_reason):
+            safe_reason = "redacted_reason"
+        conn.execute(
+            "INSERT INTO curator_log (ts, profile_id, session_id, action, target_id, slot_key, reason, source) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (ts or _utc_now(), profile_id or self.profile_id, session_id, action, target_id, slot_key, safe_reason, source),
+        )
+
+    def record_curator_metric(
+        self,
+        outcome: str,
+        *,
+        profile_id: Optional[str] = None,
+        provider: str = "",
+        model: str = "",
+        latency_ms: float = 0.0,
+        ops_applied: int = 0,
+    ) -> None:
+        ts = _utc_now()
+        self._write_tx(
+            "record_curator_metric",
+            lambda conn: conn.execute(
+                "INSERT INTO curator_metrics (ts, profile_id, outcome, provider, model, latency_ms, ops_applied) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (ts, profile_id or self.profile_id, outcome, provider, model, float(latency_ms), int(ops_applied)),
+            ),
+        )
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        blob = d.pop("embedding", None)
+        d["_vec"] = np.frombuffer(blob, dtype=np.float32).copy() if blob else None
+        for jcol, key in (
+            ("state_markers_json", "state_markers"),
+            ("merged_from_json", "merged_from"),
+            ("superseded_by_ids_json", "superseded_by_ids"),
+        ):
+            try:
+                d[key] = json.loads(d.get(jcol) or "[]")
+            except Exception:
+                d[key] = []
+        try:
+            d["structured_value"] = json.loads(d.get("structured_value_json") or "{}")
+        except Exception:
+            d["structured_value"] = {}
+        return d
+
+    def _embed_text(self, content: str) -> Tuple[bytes, str]:
+        vec = self.embedder.embed_documents([content])[0]
+        arr = np.asarray(vec, dtype=np.float32)
+        if arr.shape != (self.embedder.dim,) or not np.isfinite(arr).all():
+            raise ValueError("Invalid embedding produced for store write")
+        return arr.tobytes(), self.embedder.model_name
+
+    def _upsert_entity_and_rels(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        entity: str,
+        aliases: Sequence[str],
+        fact_id: str,
+        relationships: Sequence[Dict[str, Any]],
+        visibility: str,
+        session_id: str,
+        owner_user_id: str,
+        applicable_channel: Optional[str],
+        valid_from: str,
+        valid_until: Optional[str],
+        now_iso: str,
+    ) -> str:
+        eid = canonical_entity_id(entity)
+        if eid:
+            existing = conn.execute(
+                "SELECT aliases_json FROM entities WHERE profile_id = ? AND entity_id = ?",
+                (profile_id, eid),
+            ).fetchone()
+            merged_aliases: List[str] = []
+            if existing:
+                try:
+                    merged_aliases.extend(json.loads(existing["aliases_json"] or "[]"))
+                except Exception:
+                    pass
+            for a in aliases:
+                clean_a = " ".join(str(a or "").split())
+                if clean_a and not contains_secret(clean_a) and clean_a not in merged_aliases:
+                    merged_aliases.append(clean_a)
+            conn.execute(
+                """
+                INSERT INTO entities (entity_id, profile_id, canonical_name, folded_name, stem_name, aliases_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id, entity_id) DO UPDATE SET
+                    canonical_name = excluded.canonical_name,
+                    folded_name = excluded.folded_name,
+                    stem_name = excluded.stem_name,
+                    aliases_json = excluded.aliases_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    eid,
+                    profile_id,
+                    entity.strip(),
+                    fold_greek(entity),
+                    " ".join(greek_stem(t) for t in folded_tokens(entity)),
+                    json.dumps(merged_aliases[:16], ensure_ascii=False),
+                    now_iso,
+                ),
+            )
+        for rel in relationships:
+            # Ensure target object entity exists in entities directory
+            obj_id = rel["object_entity_id"]
+            if obj_id:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO entities (entity_id, profile_id, canonical_name, folded_name, stem_name, aliases_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, '[]', ?)
+                    """,
+                    (
+                        obj_id,
+                        profile_id,
+                        rel["object_name"],
+                        fold_greek(rel["object_name"]),
+                        " ".join(greek_stem(t) for t in folded_tokens(rel["object_name"])),
+                        now_iso,
+                    ),
+                )
+            conn.execute(
+                """
+                INSERT INTO entity_relationships (
+                    id, profile_id, subject_entity_id, subject_name, predicate,
+                    object_entity_id, object_name, source_fact_id, confidence,
+                    polarity, status, valid_from, valid_until, visibility,
+                    session_id, owner_user_id, applicable_channel, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    uuid4().hex,
+                    profile_id,
+                    rel["subject_entity_id"],
+                    rel["subject_name"],
+                    rel["predicate"],
+                    rel["object_entity_id"],
+                    rel["object_name"],
+                    fact_id,
+                    rel["confidence"],
+                    rel["polarity"],
+                    valid_from,
+                    valid_until,
+                    visibility,
+                    session_id,
+                    owner_user_id,
+                    applicable_channel,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+        return eid
+
+    @staticmethod
+    def _retire_relationships_for_sources(
+        conn: sqlite3.Connection,
+        fact_ids: Sequence[str],
+        *,
+        new_status: str,
+        now_iso: str,
+    ) -> None:
+        if not fact_ids:
+            return
+        ph = ",".join("?" for _ in fact_ids)
+        conn.execute(
+            f"UPDATE entity_relationships SET status = ?, valid_until = COALESCE(valid_until, ?), updated_at = ? "
+            f"WHERE source_fact_id IN ({ph}) AND status = 'active'",
+            (new_status, now_iso, now_iso, *fact_ids),
+        )
+
+    def add_fact(
+        self,
+        content: str,
+        *,
+        ctx: Optional[AccessContext] = None,
+        slot_key: str = "",
+        entity: str = "",
+        aliases: Sequence[str] = (),
+        attribute: str = "",
+        domain: str = "",
+        structured_value: Optional[Dict[str, Any]] = None,
+        memory_type: str = "fact",
+        scope: str = "global",
+        visibility: Optional[str] = None,
+        session_id: str = "",
+        owner_user_id: Optional[str] = None,
+        applicable_channel: Optional[str] = None,
+        origin_channel: str = "",
+        importance: float = 0.7,
+        confidence: float = 0.9,
+        verification_state: str = "user_confirmed",
+        provenance_source: str = "curator",
+        provenance_ref: str = "",
+        valid_until: Optional[str] = None,
+        relation_type: str = "",
+        state_markers: Sequence[str] = (),
+        relationships: Sequence[Dict[str, Any]] = (),
+        source: str = "curator",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Insert a durable fact with secret scrubbing, authz enforcement, conflict-safe dedup, and relationships."""
+        eff_ctx = ctx or self._ctx(session_id=session_id, user_id=owner_user_id or "", origin_channel=origin_channel)
+        clean = " ".join((content or "").split())
+        if not clean:
+            return {"status": "rejected", "reason": "empty_content"}
+
+        struct_val = dict(structured_value or {})
+        if contains_secret(clean) or payload_contains_secret({"entity": entity, "attribute": attribute, "slot_key": slot_key, "struct": struct_val, "aliases": list(aliases)}):
+            self._write_tx(
+                "log_secret_add",
+                lambda c: self._log(c, "REJECT_SECRET", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, slot_key=slot_key, reason="secret_detected", source=source),
+            )
+            return {"status": "rejected", "reason": "secret_detected"}
+
+        vis = normalize_visibility(visibility, scope)
+        eff_sid = eff_ctx.session_id or session_id
+        eff_owner = eff_ctx.user_id if owner_user_id is None else str(owner_user_id).strip()
+        ok_w, w_reason = can_write_fact(eff_ctx, visibility=vis, session_id=eff_sid, owner_user_id=eff_owner)
+        if not ok_w:
+            return {"status": "rejected", "reason": w_reason}
+
+        app_ch = applicable_channel.strip().lower() if isinstance(applicable_channel, str) and applicable_channel.strip() else None
+        if app_ch and app_ch not in APPLICABLE_CHANNELS:
+            app_ch = None
+        mtype = str(memory_type or "fact").strip().lower()
+        if mtype not in MEMORY_TYPES:
+            mtype = "fact"
+        vstate = str(verification_state or "user_confirmed").strip().lower()
+        if vstate not in VERIFICATION_STATES:
+            vstate = "user_confirmed"
+        imp = max(0.0, min(1.0, float(importance)))
+        conf = max(0.0, min(1.0, float(confidence)))
+        folded = fold_greek(clean)
+        now_iso = _utc_now(now)
+        rel_list = _normalize_relationships(relationships, fallback_subject=entity)
+        vec_bytes, emb_model = self._embed_text(clean)
+        vec = np.frombuffer(vec_bytes, dtype=np.float32)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            clause, params = sql_read_filter(eff_ctx, alias="")
+            rows = conn.execute(
+                f"SELECT * FROM facts WHERE status = 'active' AND {clause}",
+                params,
+            ).fetchall()
+            for row in rows:
+                old = self._row_to_dict(row)
+                if normalize_visibility(old.get("visibility"), old.get("scope")) != vis:
+                    continue
+                if (old.get("applicable_channel") or None) != app_ch:
+                    continue
+                is_exact = old["content_folded"] == folded
+                same_model = str(old.get("embed_model") or "") == emb_model
+                sim = (
+                    float(vec @ old["_vec"])
+                    if same_model and old["_vec"] is not None and old["_vec"].shape == vec.shape
+                    else 0.0
+                )
+                same_slot = bool(slot_key and old["slot_key"] == slot_key)
+                if is_exact:
+                    self._log(conn, "NOOP_DEDUP", profile_id=eff_ctx.profile_id, session_id=eff_sid, target_id=old["id"], slot_key=slot_key or old["slot_key"], reason="exact_match", source=source, ts=now_iso)
+                    return {"status": "noop_duplicate", "id": old["id"]}
+
+                # Guard against collapsing numbers/ports/times/dates/polarity changes!
+                conflict = _signals_conflict(clean, old["content"], struct_val, old.get("structured_value") or {})
+                if same_slot and mtype not in _MULTI_VALUE_TYPES and str(relation_type or "") not in _EPISODIC_RELATION_TYPES:
+                    return {"status": "conflict_active_slot", "existing_id": old["id"], "existing_revision": old["revision"], "reason": "canonical_single_slot_already_active"}
+                if not conflict and sim >= 0.96 and not memory_looks_episodic(
+                    clean, old["content"], new_memory_type=mtype, new_relation_type=relation_type, new_state_markers=state_markers
+                ):
+                    self._log(conn, "NOOP_DEDUP", profile_id=eff_ctx.profile_id, session_id=eff_sid, target_id=old["id"], slot_key=slot_key or old["slot_key"], reason=f"semantic_dup(sim={sim:.3f})", source=source, ts=now_iso)
+                    return {"status": "noop_duplicate", "id": old["id"]}
+
+            fid = uuid4().hex
+            eid = canonical_entity_id(entity)
+            leg_scope = "global" if vis == "global" else "session"
+            conn.execute(
+                """
+                INSERT INTO facts (
+                    id, profile_id, owner_user_id, visibility, scope, session_id,
+                    applicable_channel, origin_channel, memory_type, slot_key, entity, entity_id,
+                    attribute, domain, structured_value_json, content, content_folded,
+                    provenance_source, provenance_ref, verification_state, confidence, importance,
+                    status, superseded_by, superseded_by_ids_json, merged_from_json, revision,
+                    observed_at, valid_from, valid_until, relation_type, state_markers_json,
+                    embedding, embed_model, recall_count, last_recalled_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, '[]', '[]', 1, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+                """,
+                (
+                    fid, eff_ctx.profile_id, eff_owner, vis, leg_scope, eff_sid,
+                    app_ch, (origin_channel or eff_ctx.origin_channel or "").strip().lower(), mtype,
+                    slot_key.strip(), entity.strip(), eid, attribute.strip(), domain.strip(),
+                    json.dumps(struct_val, ensure_ascii=False), clean, folded,
+                    provenance_source, provenance_ref, vstate, conf, imp,
+                    now_iso, now_iso, valid_until, relation_type.strip(),
+                    json.dumps(list(state_markers), ensure_ascii=False),
+                    vec_bytes, emb_model, now_iso, now_iso,
+                ),
+            )
+            self._upsert_entity_and_rels(
+                conn,
+                profile_id=eff_ctx.profile_id,
+                entity=entity,
+                aliases=aliases,
+                fact_id=fid,
+                relationships=rel_list,
+                visibility=vis,
+                session_id=eff_sid,
+                owner_user_id=eff_owner,
+                applicable_channel=app_ch,
+                valid_from=now_iso,
+                valid_until=valid_until,
+                now_iso=now_iso,
+            )
+            if isinstance(self.vector_backend, SqliteVecBackend):
+                self.vector_backend.sync_upsert(conn, fid, vec_bytes, self.embedder.dim, emb_model)
+            self._log(conn, "ADD", profile_id=eff_ctx.profile_id, session_id=eff_sid, target_id=fid, slot_key=slot_key, reason=mtype, source=source, ts=now_iso)
+            return {"status": "added", "id": fid, "revision": 1}
+
+        return self._write_tx("add_fact", _tx)
+
+    def update_fact(
+        self,
+        content: str,
+        *,
+        ctx: Optional[AccessContext] = None,
+        replaces_id: Optional[str] = None,
+        expected_revision: Optional[int] = None,
+        allow_visibility_expansion: bool = False,
+        allow_channel_change: bool = False,
+        slot_key: str = "",
+        entity: str = "",
+        aliases: Sequence[str] = (),
+        attribute: str = "",
+        domain: str = "",
+        structured_value: Optional[Dict[str, Any]] = None,
+        memory_type: Optional[str] = None,
+        scope: Optional[str] = None,
+        visibility: Optional[str] = None,
+        session_id: str = "",
+        applicable_channel: Optional[str] = None,
+        origin_channel: str = "",
+        importance: Optional[float] = None,
+        confidence: Optional[float] = None,
+        verification_state: str = "user_confirmed",
+        provenance_source: str = "curator",
+        provenance_ref: str = "",
+        valid_until: Optional[str] = None,
+        relation_type: str = "",
+        state_markers: Sequence[str] = (),
+        relationships: Sequence[Dict[str, Any]] = (),
+        source: str = "curator",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Atomically supersede an authorized active target fact (fails closed, never expands scope silently)."""
+        eff_ctx = ctx or self._ctx(session_id=session_id, origin_channel=origin_channel)
+        clean = " ".join((content or "").split())
+        if not clean:
+            return {"status": "rejected", "reason": "empty_content"}
+        struct_val = dict(structured_value or {})
+        if contains_secret(clean) or payload_contains_secret({"entity": entity, "attribute": attribute, "slot_key": slot_key, "struct": struct_val, "aliases": list(aliases)}):
+            self._write_tx(
+                "log_secret_upd",
+                lambda c: self._log(c, "REJECT_SECRET", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=replaces_id, slot_key=slot_key, reason="secret_detected", source=source),
+            )
+            return {"status": "rejected", "reason": "secret_detected"}
+
+        folded = fold_greek(clean)
+        now_iso = _utc_now(now)
+        vstate = str(verification_state or "user_confirmed").strip().lower()
+        if vstate not in VERIFICATION_STATES:
+            vstate = "user_confirmed"
+        rel_list = _normalize_relationships(relationships, fallback_subject=entity)
+        vec_bytes, emb_model = self._embed_text(clean)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            targets: List[Dict[str, Any]] = []
+            if replaces_id:
+                row = conn.execute("SELECT * FROM facts WHERE id = ?", (replaces_id,)).fetchone()
+                if not row:
+                    return {"status": "rejected", "reason": "target_not_found"}
+                if row["status"] != "active":
+                    return {"status": "rejected", "reason": f"target_not_active:{row['status']}"}
+                targets.append(self._row_to_dict(row))
+            elif slot_key:
+                clause, params = sql_read_filter(eff_ctx, alias="")
+                rows = conn.execute(
+                    f"SELECT * FROM facts WHERE status = 'active' AND slot_key = ? AND {clause}",
+                    (slot_key, *params),
+                ).fetchall()
+                targets.extend(self._row_to_dict(r) for r in rows)
+
+            if not targets:
+                # NEVER silently turn a failed UPDATE into ADD
+                return {"status": "rejected", "reason": "target_not_found_or_unauthorized"}
+
+            # Deterministic authz + revision + trust-level checks across every target
+            for t in targets:
+                req_vis = normalize_visibility(visibility, scope) if (visibility is not None or scope is not None) else None
+                ok_m, m_reason = can_mutate_target(
+                    eff_ctx, t, new_visibility=req_vis, allow_visibility_expansion=allow_visibility_expansion
+                )
+                if not ok_m:
+                    return {"status": "rejected", "reason": m_reason}
+                if expected_revision is not None and int(t.get("revision") or 1) != int(expected_revision):
+                    return {"status": "rejected", "reason": "stale_revision", "expected": expected_revision, "actual": t.get("revision")}
+                if vstate == "assistant_inferred" and t.get("verification_state") == "user_confirmed":
+                    return {"status": "rejected", "reason": "inferred_cannot_overwrite_user_confirmed"}
+
+            primary = targets[0]
+            if len(targets) == 1 and primary["content_folded"] == folded:
+                self._log(conn, "NOOP_UNCHANGED", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=primary["id"], slot_key=slot_key or primary["slot_key"], reason="identical_content", source=source, ts=now_iso)
+                return {"status": "unchanged", "id": primary["id"], "revision": primary["revision"]}
+
+            eff_vis = normalize_visibility(visibility, scope) if (visibility is not None or scope is not None) else normalize_visibility(primary.get("visibility"), primary.get("scope"))
+            # Inherit applicable_channel unless explicitly allowed to change
+            if applicable_channel is None:
+                eff_ch = primary.get("applicable_channel")
+            elif allow_channel_change:
+                ch_clean = applicable_channel.strip().lower()
+                eff_ch = ch_clean if ch_clean in APPLICABLE_CHANNELS else None
+            else:
+                if (primary.get("applicable_channel") or None) != (applicable_channel.strip().lower() or None):
+                    return {"status": "rejected", "reason": "applicable_channel_change_denied"}
+                eff_ch = primary.get("applicable_channel")
+
+            eff_entity = entity.strip() or primary.get("entity") or ""
+            eff_attr = attribute.strip() or primary.get("attribute") or ""
+            eff_domain = domain.strip() or primary.get("domain") or ""
+            eff_slot = slot_key.strip() or primary.get("slot_key") or ""
+            eff_mtype = (memory_type or primary.get("memory_type") or "fact").strip().lower()
+            if eff_mtype not in MEMORY_TYPES:
+                eff_mtype = "fact"
+            eff_imp = max(0.0, min(1.0, float(primary["importance"] if importance is None else importance)))
+            eff_conf = max(0.0, min(1.0, float(primary.get("confidence", 0.9) if confidence is None else confidence)))
+            eff_owner = str(primary.get("owner_user_id") or eff_ctx.user_id or "")
+            eff_sid = str(primary.get("session_id") or eff_ctx.session_id or "")
+            next_rev = max(int(t.get("revision") or 1) for t in targets) + 1
+            new_id = uuid4().hex
+            superseded_ids = [t["id"] for t in targets]
+
+            # Supersede old target(s) FIRST so unique single-slot partial index stays satisfied
+            for old_id in superseded_ids:
+                conn.execute(
+                    "UPDATE facts SET status = 'superseded', superseded_by = ?, superseded_by_ids_json = ?, valid_until = ?, updated_at = ? WHERE id = ?",
+                    (new_id, json.dumps([new_id]), now_iso, now_iso, old_id),
+                )
+            self._retire_relationships_for_sources(conn, superseded_ids, new_status="superseded", now_iso=now_iso)
+
+            leg_scope = "global" if eff_vis == "global" else "session"
+            conn.execute(
+                """
+                INSERT INTO facts (
+                    id, profile_id, owner_user_id, visibility, scope, session_id,
+                    applicable_channel, origin_channel, memory_type, slot_key, entity, entity_id,
+                    attribute, domain, structured_value_json, content, content_folded,
+                    provenance_source, provenance_ref, verification_state, confidence, importance,
+                    status, superseded_by, superseded_by_ids_json, merged_from_json, revision,
+                    observed_at, valid_from, valid_until, relation_type, state_markers_json,
+                    embedding, embed_model, recall_count, last_recalled_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+                """,
+                (
+                    new_id, eff_ctx.profile_id, eff_owner, eff_vis, leg_scope, eff_sid,
+                    eff_ch, (origin_channel or primary.get("origin_channel") or eff_ctx.origin_channel or "").strip().lower(),
+                    eff_mtype, eff_slot, eff_entity, canonical_entity_id(eff_entity), eff_attr, eff_domain,
+                    json.dumps(struct_val or (primary.get("structured_value") or {}), ensure_ascii=False),
+                    clean, folded, provenance_source, provenance_ref, vstate, eff_conf, eff_imp,
+                    json.dumps(superseded_ids), next_rev,
+                    now_iso, now_iso, valid_until, relation_type.strip(),
+                    json.dumps(list(state_markers), ensure_ascii=False),
+                    vec_bytes, emb_model, now_iso, now_iso,
+                ),
+            )
+            eff_rels = rel_list or _normalize_relationships(relationships, fallback_subject=eff_entity)
+            self._upsert_entity_and_rels(
+                conn,
+                profile_id=eff_ctx.profile_id,
+                entity=eff_entity,
+                aliases=aliases,
+                fact_id=new_id,
+                relationships=eff_rels,
+                visibility=eff_vis,
+                session_id=eff_sid,
+                owner_user_id=eff_owner,
+                applicable_channel=eff_ch,
+                valid_from=now_iso,
+                valid_until=valid_until,
+                now_iso=now_iso,
+            )
+            if isinstance(self.vector_backend, SqliteVecBackend):
+                self.vector_backend.sync_delete(conn, superseded_ids)
+                self.vector_backend.sync_upsert(conn, new_id, vec_bytes, self.embedder.dim, emb_model)
+            self._log(conn, "UPDATE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=new_id, slot_key=eff_slot, reason=f"superseded={','.join(superseded_ids)}", source=source, ts=now_iso)
+            return {"status": "updated", "id": new_id, "revision": next_rev, "superseded_ids": superseded_ids}
+
+        return self._write_tx("update_fact", _tx)
+
+    def split_update_fact(
+        self,
+        replaces_id: str,
+        replacement_facts: Sequence[Dict[str, Any]],
+        *,
+        ctx: Optional[AccessContext] = None,
+        expected_revision: Optional[int] = None,
+        allow_visibility_expansion: bool = False,
+        session_id: str = "",
+        origin_channel: str = "",
+        source: str = "curator",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Atomically supersede a compound fact into atomic facts inheriting parent visibility/channel."""
+        eff_ctx = ctx or self._ctx(session_id=session_id, origin_channel=origin_channel)
+        if not replaces_id or not replacement_facts:
+            return {"status": "rejected", "reason": "missing_parent_or_replacements"}
+
+        now_iso = _utc_now(now)
+        prepared: List[Tuple[Dict[str, Any], str, str, bytes, str, List[Dict[str, Any]]]] = []
+        for item in replacement_facts:
+            if not isinstance(item, dict):
+                return {"status": "rejected", "reason": "invalid_replacement_item"}
+            clean = " ".join(str(item.get("content") or "").split())
+            if not clean:
+                return {"status": "rejected", "reason": "empty_replacement_content"}
+            if contains_secret(clean) or payload_contains_secret(item):
+                self._write_tx(
+                    "log_secret_split",
+                    lambda c: self._log(c, "REJECT_SECRET", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=replaces_id, reason="secret_in_split", source=source, ts=now_iso),
+                )
+                return {"status": "rejected", "reason": "secret_detected"}
+            vec_bytes, emb_model = self._embed_text(clean)
+            rels = _normalize_relationships(item.get("relationships"), fallback_subject=str(item.get("entity") or ""))
+            prepared.append((dict(item), clean, fold_greek(clean), vec_bytes, emb_model, rels))
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            prow = conn.execute("SELECT * FROM facts WHERE id = ?", (replaces_id,)).fetchone()
+            if not prow or prow["status"] != "active":
+                return {"status": "rejected", "reason": "parent_not_active"}
+            parent = self._row_to_dict(prow)
+            p_vis = normalize_visibility(parent.get("visibility"), parent.get("scope"))
+            if expected_revision is not None and int(parent.get("revision") or 1) != int(expected_revision):
+                return {"status": "rejected", "reason": "stale_revision"}
+
+            # Pre-validate EVERY replacement BEFORE any mutation
+            for item, _, _, _, _, _ in prepared:
+                raw_vis = item.get("visibility") or item.get("scope")
+                child_vis = normalize_visibility(raw_vis) if raw_vis is not None else p_vis
+                ok_m, m_reason = can_mutate_target(
+                    eff_ctx, parent, new_visibility=child_vis, allow_visibility_expansion=allow_visibility_expansion
+                )
+                if not ok_m:
+                    return {"status": "rejected", "reason": m_reason}
+
+            next_rev = int(parent.get("revision") or 1) + 1
+            new_ids = [uuid4().hex for _ in prepared]
+            parent_origin = (origin_channel or parent.get("origin_channel") or eff_ctx.origin_channel or "").strip().lower()
+            merged_json = json.dumps([replaces_id])
+
+            # Supersede parent FIRST inside TX so single-slot unique index allows replacements cleanly
+            conn.execute(
+                "UPDATE facts SET status = 'superseded', superseded_by = ?, superseded_by_ids_json = ?, valid_until = ?, updated_at = ? WHERE id = ?",
+                (new_ids[0], json.dumps(new_ids), now_iso, now_iso, replaces_id),
+            )
+            self._retire_relationships_for_sources(conn, [replaces_id], new_status="superseded", now_iso=now_iso)
+
+            for new_id, (item, clean, folded, vec_bytes, emb_model, rels) in zip(new_ids, prepared):
+                raw_vis = item.get("visibility") or item.get("scope")
+                child_vis = normalize_visibility(raw_vis) if raw_vis is not None else p_vis
+                # Preserve restricted visibility and applicable_channel from parent unless missing on parent
+                if parent.get("applicable_channel"):
+                    app_ch = parent["applicable_channel"]
+                else:
+                    rch = item.get("applicable_channel")
+                    app_ch = str(rch).strip().lower() if isinstance(rch, str) and rch.strip().lower() in APPLICABLE_CHANNELS else None
+
+                eff_entity = str(item.get("entity") or parent.get("entity") or "").strip()
+                eff_domain = str(item.get("domain") or parent.get("domain") or "").strip()
+                eff_mtype = str(item.get("memory_type") or parent.get("memory_type") or "fact").strip().lower()
+                if eff_mtype not in MEMORY_TYPES:
+                    eff_mtype = "fact"
+                eff_imp = max(0.0, min(1.0, float(item.get("importance", parent["importance"] or 0.85))))
+                eff_owner = str(parent.get("owner_user_id") or eff_ctx.user_id or "")
+                eff_sid = str(parent.get("session_id") or eff_ctx.session_id or "")
+                eff_vu = item.get("valid_until") if isinstance(item.get("valid_until"), str) else parent.get("valid_until")
+                markers = item.get("state_markers") if isinstance(item.get("state_markers"), list) else []
+                leg_scope = "global" if child_vis == "global" else "session"
+
+                conn.execute(
+                    """
+                    INSERT INTO facts (
+                        id, profile_id, owner_user_id, visibility, scope, session_id,
+                        applicable_channel, origin_channel, memory_type, slot_key, entity, entity_id,
+                        attribute, domain, structured_value_json, content, content_folded,
+                        provenance_source, provenance_ref, verification_state, confidence, importance,
+                        status, superseded_by, superseded_by_ids_json, merged_from_json, revision,
+                        observed_at, valid_from, valid_until, relation_type, state_markers_json,
+                        embedding, embed_model, recall_count, last_recalled_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+                    """,
+                    (
+                        new_id, eff_ctx.profile_id, eff_owner, child_vis, leg_scope, eff_sid,
+                        app_ch, parent_origin, eff_mtype, str(item.get("slot_key") or "").strip(),
+                        eff_entity, canonical_entity_id(eff_entity), str(item.get("attribute") or "").strip(),
+                        eff_domain, json.dumps(item.get("structured_value") or {}, ensure_ascii=False),
+                        clean, folded, "curator_split", replaces_id,
+                        str(item.get("verification_state") or parent.get("verification_state") or "user_confirmed"),
+                        float(item.get("confidence", parent.get("confidence", 0.9))), eff_imp,
+                        merged_json, next_rev, now_iso, now_iso, eff_vu,
+                        str(item.get("relation_type") or "").strip(),
+                        json.dumps([str(m) for m in markers], ensure_ascii=False),
+                        vec_bytes, emb_model, now_iso, now_iso,
+                    ),
+                )
+                eff_rels = rels or _normalize_relationships(None, fallback_subject=eff_entity)
+                self._upsert_entity_and_rels(
+                    conn,
+                    profile_id=eff_ctx.profile_id,
+                    entity=eff_entity,
+                    aliases=item.get("aliases") or (),
+                    fact_id=new_id,
+                    relationships=eff_rels,
+                    visibility=child_vis,
+                    session_id=eff_sid,
+                    owner_user_id=eff_owner,
+                    applicable_channel=app_ch,
+                    valid_from=now_iso,
+                    valid_until=eff_vu,
+                    now_iso=now_iso,
+                )
+                if isinstance(self.vector_backend, SqliteVecBackend):
+                    self.vector_backend.sync_upsert(conn, new_id, vec_bytes, self.embedder.dim, emb_model)
+
+            if isinstance(self.vector_backend, SqliteVecBackend):
+                self.vector_backend.sync_delete(conn, [replaces_id])
+            self._log(conn, "SPLIT_UPDATE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=replaces_id, slot_key=parent.get("slot_key"), reason=f"replaced_by={','.join(new_ids)}", source=source, ts=now_iso)
+            return {"status": "split_updated", "replaces_id": replaces_id, "new_ids": new_ids, "revision": next_rev}
+
+        return self._write_tx("split_update_fact", _tx)
+
+    def merge_facts(
+        self,
+        source_ids: Sequence[str],
+        content: str,
+        *,
+        ctx: Optional[AccessContext] = None,
+        slot_key: str = "",
+        entity: str = "",
+        aliases: Sequence[str] = (),
+        attribute: str = "",
+        domain: str = "",
+        scope: Optional[str] = None,
+        visibility: Optional[str] = None,
+        session_id: str = "",
+        applicable_channel: Optional[str] = None,
+        origin_channel: str = "",
+        importance: float = 0.85,
+        relationships: Sequence[Dict[str, Any]] = (),
+        source: str = "curator",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Safely merge >=2 compatible active facts (rejects partial sources, mixed visibility, conflicting channels/dates)."""
+        eff_ctx = ctx or self._ctx(session_id=session_id, origin_channel=origin_channel)
+        clean = " ".join((content or "").split())
+        if not clean:
+            return {"status": "rejected", "reason": "empty_content"}
+        if contains_secret(clean) or payload_contains_secret({"entity": entity, "attribute": attribute, "slot_key": slot_key}):
+            self._write_tx(
+                "log_secret_merge",
+                lambda c: self._log(c, "REJECT_SECRET", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, slot_key=slot_key, reason="secret_in_merge", source=source),
+            )
+            return {"status": "rejected", "reason": "secret_detected"}
+
+        distinct_ids = list(dict.fromkeys(str(fid).strip() for fid in source_ids if str(fid).strip()))
+        if len(distinct_ids) < 2:
+            return {"status": "rejected", "reason": "need_at_least_two_sources"}
+
+        now_iso = _utc_now(now)
+        folded = fold_greek(clean)
+        vec_bytes, emb_model = self._embed_text(clean)
+        rel_list = _normalize_relationships(relationships, fallback_subject=entity)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            ph = ",".join("?" for _ in distinct_ids)
+            rows = conn.execute(f"SELECT * FROM facts WHERE id IN ({ph})", tuple(distinct_ids)).fetchall()
+            # Reject partial source selection: EVERY requested ID must exist, be active, and be readable
+            if len(rows) != len(distinct_ids):
+                return {"status": "rejected", "reason": "partial_or_missing_source_ids"}
+
+            sources = [self._row_to_dict(r) for r in rows]
+            for s in sources:
+                if s["status"] != "active":
+                    return {"status": "rejected", "reason": f"inactive_source_in_merge:{s['status']}"}
+                ok_r, r_reason = can_read_fact(eff_ctx, s)
+                if not ok_r:
+                    return {"status": "rejected", "reason": r_reason}
+
+            # Reject distinct dated events or conflicting negation polarity
+            dates = {_LITERAL_DATE_RE.search(s["content"]).group(0) for s in sources if _LITERAL_DATE_RE.search(s["content"])}
+            if len(dates) > 1 or any(s.get("memory_type") == "event" for s in sources):
+                return {"status": "rejected", "reason": "cannot_merge_distinct_events"}
+            neg_flags = {extract_comparison_signals(s["content"])["negated"] for s in sources}
+            if len(neg_flags) > 1:
+                return {"status": "rejected", "reason": "conflicting_polarity_in_merge"}
+
+            # Compatibility of applicable_channel, entity, visibility, owner_user_id
+            channels = {
+                s["applicable_channel"].strip().lower()
+                for s in sources
+                if isinstance(s.get("applicable_channel"), str) and s["applicable_channel"].strip()
+            }
+            if len(channels) > 1:
+                return {"status": "rejected", "reason": "conflicting_applicable_channels"}
+            inferred_ch = next(iter(channels)) if len(channels) == 1 else None
+            if applicable_channel is not None:
+                req_ch = applicable_channel.strip().lower() or None
+                if inferred_ch and req_ch != inferred_ch:
+                    return {"status": "rejected", "reason": "channel_override_mismatch"}
+                app_ch = req_ch
+            else:
+                app_ch = inferred_ch
+
+            vis_set = {normalize_visibility(s.get("visibility"), s.get("scope")) for s in sources}
+            if len(vis_set) > 1:
+                return {"status": "rejected", "reason": "mixed_visibility_in_merge"}
+            src_vis = next(iter(vis_set))
+            req_vis = normalize_visibility(visibility, scope) if (visibility is not None or scope is not None) else src_vis
+            if req_vis != src_vis:
+                return {"status": "rejected", "reason": "visibility_change_denied_in_merge"}
+
+            # Prevent private-session request from retiring global facts into non-global state
+            if src_vis == "global" and eff_ctx.session_id and scope == "session":
+                return {"status": "rejected", "reason": "session_cannot_retire_global_facts"}
+
+            owners = {str(s.get("owner_user_id") or "") for s in sources if s.get("owner_user_id")}
+            if len(owners) > 1:
+                return {"status": "rejected", "reason": "mixed_owners_in_merge"}
+            eff_owner = next(iter(owners), "") or eff_ctx.user_id
+
+            entities_in_src = {canonical_entity_id(s.get("entity") or "") for s in sources if s.get("entity")}
+            if len(entities_in_src) > 1:
+                return {"status": "rejected", "reason": "mixed_entities_in_merge"}
+
+            first = sources[0]
+            eff_entity = (entity or first.get("entity") or "").strip()
+            eff_slot = (slot_key or first.get("slot_key") or "").strip()
+            eff_attr = (attribute or first.get("attribute") or "").strip()
+            eff_domain = (domain or first.get("domain") or "").strip()
+            eff_sid = str(first.get("session_id") or eff_ctx.session_id or "")
+            new_id = uuid4().hex
+            valid_ids = [s["id"] for s in sources]
+            next_rev = max(int(s.get("revision") or 1) for s in sources) + 1
+
+            for old_id in valid_ids:
+                conn.execute(
+                    "UPDATE facts SET status = 'superseded', superseded_by = ?, superseded_by_ids_json = ?, valid_until = ?, updated_at = ? WHERE id = ?",
+                    (new_id, json.dumps([new_id]), now_iso, now_iso, old_id),
+                )
+            self._retire_relationships_for_sources(conn, valid_ids, new_status="superseded", now_iso=now_iso)
+
+            leg_scope = "global" if src_vis == "global" else "session"
+            conn.execute(
+                """
+                INSERT INTO facts (
+                    id, profile_id, owner_user_id, visibility, scope, session_id,
+                    applicable_channel, origin_channel, memory_type, slot_key, entity, entity_id,
+                    attribute, domain, structured_value_json, content, content_folded,
+                    provenance_source, provenance_ref, verification_state, confidence, importance,
+                    status, superseded_by, superseded_by_ids_json, merged_from_json, revision,
+                    observed_at, valid_from, valid_until, relation_type, state_markers_json,
+                    embedding, embed_model, recall_count, last_recalled_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, 'curator_merge', ?, 'user_confirmed', 0.92, ?, 'active', NULL, '[]', ?, ?, ?, ?, NULL, '', '[]', ?, ?, 0, NULL, ?, ?)
+                """,
+                (
+                    new_id, eff_ctx.profile_id, eff_owner, src_vis, leg_scope, eff_sid,
+                    app_ch, (origin_channel or first.get("origin_channel") or eff_ctx.origin_channel or "").strip().lower(),
+                    first.get("memory_type") or "fact", eff_slot, eff_entity, canonical_entity_id(eff_entity),
+                    eff_attr, eff_domain, clean, folded, ",".join(valid_ids),
+                    max(0.0, min(1.0, float(importance))), json.dumps(valid_ids), next_rev,
+                    now_iso, now_iso, vec_bytes, emb_model, now_iso, now_iso,
+                ),
+            )
+            self._upsert_entity_and_rels(
+                conn,
+                profile_id=eff_ctx.profile_id,
+                entity=eff_entity,
+                aliases=aliases,
+                fact_id=new_id,
+                relationships=rel_list,
+                visibility=src_vis,
+                session_id=eff_sid,
+                owner_user_id=eff_owner,
+                applicable_channel=app_ch,
+                valid_from=now_iso,
+                valid_until=None,
+                now_iso=now_iso,
+            )
+            if isinstance(self.vector_backend, SqliteVecBackend):
+                self.vector_backend.sync_delete(conn, valid_ids)
+                self.vector_backend.sync_upsert(conn, new_id, vec_bytes, self.embedder.dim, emb_model)
+            self._log(conn, "MERGE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=new_id, slot_key=eff_slot, reason=f"merged={','.join(valid_ids)}", source=source, ts=now_iso)
+            return {"status": "merged", "id": new_id, "merged_ids": valid_ids, "revision": next_rev}
+
+        return self._write_tx("merge_facts", _tx)
+
+    def forget_fact(
+        self,
+        fact_id: str,
+        *,
+        ctx: Optional[AccessContext] = None,
+        session_id: str = "",
+        reason: str = "explicit_forget",
+        source: str = "curator",
+        now: Optional[datetime] = None,
+    ) -> bool:
+        eff_ctx = ctx or self._ctx(session_id=session_id)
+        now_iso = _utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> bool:
+            row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
+            if not row or row["status"] == "forgotten":
+                return False
+            fact = self._row_to_dict(row)
+            ok, _ = can_read_fact(eff_ctx, fact)
+            if not ok:
+                return False
+            conn.execute(
+                "UPDATE facts SET status = 'forgotten', valid_until = COALESCE(valid_until, ?), updated_at = ? WHERE id = ?",
+                (now_iso, now_iso, fact_id),
+            )
+            self._retire_relationships_for_sources(conn, [fact_id], new_status="forgotten", now_iso=now_iso)
+            if isinstance(self.vector_backend, SqliteVecBackend):
+                self.vector_backend.sync_delete(conn, [fact_id])
+            self._log(conn, "FORGET", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=fact_id, slot_key=row["slot_key"], reason=reason, source=source, ts=now_iso)
+            return True
+
+        return bool(self._write_tx("forget_fact", _tx))
+
+    def archive_stale_facts(
+        self,
+        *,
+        ctx: Optional[AccessContext] = None,
+        older_than_days: int = 30,
+        max_importance: float = 0.5,
+        vip_floor: float = 0.8,
+        dry_run: bool = False,
+        allow_profile_wide: bool = False,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        eff_ctx = ctx or self._ctx()
+        ref_dt = now or datetime.now(timezone.utc)
+        if ref_dt.tzinfo is None:
+            ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+        cutoff = (ref_dt - timedelta(days=int(older_than_days))).isoformat()
+        now_iso = ref_dt.isoformat()
+        ceil_imp = min(float(max_importance), float(vip_floor))
+        profile_wide = bool(allow_profile_wide and eff_ctx.is_profile_admin)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            if profile_wide:
+                rows = conn.execute(
+                    """
+                    SELECT id, slot_key, importance, recall_count, updated_at
+                    FROM facts
+                    WHERE profile_id = ?
+                      AND status = 'active'
+                      AND importance < ?
+                      AND recall_count = 0
+                      AND updated_at < ?
+                    """,
+                    (eff_ctx.profile_id, ceil_imp, cutoff),
+                ).fetchall()
+            else:
+                clause, params = sql_read_filter(eff_ctx, alias="")
+                rows = conn.execute(
+                    f"""
+                    SELECT id, slot_key, importance, recall_count, updated_at
+                    FROM facts
+                    WHERE {clause}
+                      AND status = 'active'
+                      AND importance < ?
+                      AND recall_count = 0
+                      AND updated_at < ?
+                    """,
+                    (*params, ceil_imp, cutoff),
+                ).fetchall()
+            ids = [r["id"] for r in rows]
+            if not dry_run and ids:
+                for r in rows:
+                    conn.execute("UPDATE facts SET status = 'archived', updated_at = ? WHERE id = ?", (now_iso, r["id"]))
+                    self._log(conn, "ARCHIVE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=r["id"], slot_key=r["slot_key"], reason=f"stale>{older_than_days}d,imp={r['importance']:.2f},recalls=0", source="maintenance", ts=now_iso)
+                self._retire_relationships_for_sources(conn, ids, new_status="archived", now_iso=now_iso)
+                if isinstance(self.vector_backend, SqliteVecBackend):
+                    self.vector_backend.sync_delete(conn, ids)
+            return {"archived_count": len(ids), "archived_ids": ids, "dry_run": dry_run, "profile_wide": profile_wide}
+
+        return self._write_tx("archive_stale_facts", _tx)
+
+    def purge_forgotten_facts(
+        self,
+        *,
+        ctx: Optional[AccessContext] = None,
+        older_than_days: int = 30,
+        explicit_confirm: bool = False,
+        allow_profile_wide: bool = False,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Controlled permanent deletion ONLY for authorized forgotten facts past grace period."""
+        if not explicit_confirm:
+            return {"status": "rejected", "reason": "explicit_confirm_required", "purged_count": 0}
+        eff_ctx = ctx or self._ctx()
+        ref_dt = now or datetime.now(timezone.utc)
+        if ref_dt.tzinfo is None:
+            ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+        cutoff = (ref_dt - timedelta(days=int(older_than_days))).isoformat()
+        profile_wide = bool(allow_profile_wide and eff_ctx.is_profile_admin)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            if profile_wide:
+                rows = conn.execute(
+                    "SELECT id FROM facts WHERE profile_id = ? AND status = 'forgotten' AND updated_at < ?",
+                    (eff_ctx.profile_id, cutoff),
+                ).fetchall()
+            else:
+                clause, params = sql_read_filter(eff_ctx, alias="")
+                rows = conn.execute(
+                    f"SELECT id FROM facts WHERE {clause} AND status = 'forgotten' AND updated_at < ?",
+                    (*params, cutoff),
+                ).fetchall()
+            ids = [r["id"] for r in rows]
+            if ids:
+                ph = ",".join("?" for _ in ids)
+                conn.execute(f"DELETE FROM entity_relationships WHERE source_fact_id IN ({ph})", tuple(ids))
+                conn.execute(f"DELETE FROM facts WHERE id IN ({ph})", tuple(ids))
+                if isinstance(self.vector_backend, SqliteVecBackend):
+                    self.vector_backend.sync_delete(conn, ids)
+                self._log(conn, "PURGE_FORGOTTEN", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, reason=f"count={len(ids)}", source="maintenance")
+            return {"status": "purged", "purged_count": len(ids), "profile_wide": profile_wide}
+
+        return self._write_tx("purge_forgotten_facts", _tx)
+
+    def reindex(self) -> int:
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute("SELECT id, content FROM facts WHERE status != 'forgotten'").fetchall()
+        if not rows:
+            return 0
+        vecs = self.embedder.embed_documents([r["content"] for r in rows])
+        now_iso = _utc_now()
+
+        def _tx(conn: sqlite3.Connection) -> int:
+            for r, vec in zip(rows, vecs):
+                arr = np.asarray(vec, dtype=np.float32)
+                conn.execute(
+                    "UPDATE facts SET embedding = ?, embed_model = ?, updated_at = ? WHERE id = ?",
+                    (arr.tobytes(), self.embedder.model_name, now_iso, r["id"]),
+                )
+            if isinstance(self.vector_backend, SqliteVecBackend):
+                self.vector_backend.ensure_schema(conn, self.embedder.dim, self.embedder.model_name)
+                for r, vec in zip(rows, vecs):
+                    self.vector_backend.sync_upsert(conn, r["id"], np.asarray(vec, dtype=np.float32).tobytes(), self.embedder.dim, self.embedder.model_name)
+            return len(rows)
+
+        return int(self._write_tx("reindex", _tx))
+
+    def mark_recalled(self, fact_ids: Sequence[str], *, ctx: Optional[AccessContext] = None, now: Optional[datetime] = None) -> None:
+        if not fact_ids:
+            return
+        eff_ctx = ctx or self._ctx()
+        now_iso = _utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            for fid in fact_ids:
+                row = conn.execute("SELECT * FROM facts WHERE id = ?", (fid,)).fetchone()
+                if not row:
+                    continue
+                ok, _ = can_read_fact(eff_ctx, self._row_to_dict(row))
+                if ok:
+                    conn.execute(
+                        "UPDATE facts SET recall_count = recall_count + 1, last_recalled_at = ? WHERE id = ?",
+                        (now_iso, fid),
+                    )
+
+        self._write_tx("mark_recalled", _tx)
+
+    def list_active(
+        self,
+        *,
+        ctx: Optional[AccessContext] = None,
+        session_id: str = "",
+        now: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        eff_ctx = ctx or self._ctx(session_id=session_id)
+        now_iso = _utc_now(now)
+        clause, params = sql_read_filter(eff_ctx, alias="")
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM facts
+                WHERE status = 'active'
+                  AND (valid_until IS NULL OR valid_until > ?)
+                  AND {clause}
+                ORDER BY importance DESC, updated_at DESC
+                """,
+                (now_iso, *params),
+            ).fetchall()
+            return [self._row_to_dict(r) for r in rows]
+
+    def _current_cache_token(self, ctx: AccessContext) -> Tuple[int, int, str, str, str]:
+        with self._lock:
+            self._ensure_open()
+            mseq_row = self._conn.execute("SELECT value FROM schema_meta WHERE key = 'mutation_seq'").fetchone()
+            dver_row = self._conn.execute("PRAGMA data_version").fetchone()
+            mseq = int(mseq_row[0]) if mseq_row else 0
+            dver = int(dver_row[0]) if dver_row else 0
+            return (mseq, dver, ctx.profile_id, ctx.session_id, ctx.user_id)
+
+    def _ensure_vocab_and_entities(self, ctx: AccessContext, active: List[Dict[str, Any]]) -> Tuple[Dict[str, str], Set[str], Dict[str, Set[str]]]:
+        tok = self._current_cache_token(ctx)
+        cached = self._identity_cache.get(tok)
+        if cached is not None:
+            self._identity_cache.move_to_end(tok)
+            return cached
+
+        vocab = build_phonetic_vocab_from_texts(r["content"] for r in active)
+        channels = APPLICABLE_CHANNELS
+        ents: Set[str] = set()
+        alias_map: Dict[str, Set[str]] = {}
+
+        with self._lock:
+            ent_rows = self._conn.execute(
+                "SELECT canonical_name, folded_name, aliases_json FROM entities WHERE profile_id = ?",
+                (ctx.profile_id,),
+            ).fetchall()
+        for f in active:
+            e = fold_greek(f.get("entity") or "").strip()
+            if len(e) >= 3 and e not in channels:
+                ents.add(e)
+                alias_map.setdefault(e, {e})
+        for er in ent_rows:
+            fn = str(er["folded_name"] or "").strip()
+            if len(fn) >= 3 and fn not in channels and fn in ents:
+                try:
+                    als = json.loads(er["aliases_json"] or "[]")
+                except Exception:
+                    als = []
+                group = {fn}
+                for a in als:
+                    fa = fold_greek(str(a or "")).strip()
+                    if len(fa) >= 3 and fa not in channels:
+                        group.add(fa)
+                        ents.add(fa)
+                for name in group:
+                    alias_map.setdefault(name, set()).update(group)
+
+        entry = (vocab, ents, alias_map)
+        self._identity_cache[tok] = entry
+        self._identity_cache.move_to_end(tok)
+        while len(self._identity_cache) > self._max_identity_caches:
+            self._identity_cache.popitem(last=False)
+        return entry
+
+    def active_entities_and_aliases(self, *, ctx: Optional[AccessContext] = None, session_id: str = "", now: Optional[datetime] = None) -> Tuple[Set[str], Dict[str, Set[str]]]:
+        eff_ctx = ctx or self._ctx(session_id=session_id)
+        active = self.list_active(ctx=eff_ctx, now=now)
+        _, ents, aliases = self._ensure_vocab_and_entities(eff_ctx, active)
+        return ents, aliases
+
+    def search_active(
+        self,
+        query: str,
+        *,
+        ctx: Optional[AccessContext] = None,
+        session_id: str = "",
+        top_k: int = 16,
+        now: Optional[datetime] = None,
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        eff_ctx = ctx or self._ctx(session_id=session_id)
+        active = self.list_active(ctx=eff_ctx, now=now)
+        if not active:
+            return [], query
+
+        vocab, _, _ = self._ensure_vocab_and_entities(eff_ctx, active)
+        norm_query = normalize_greeklish_query(query, vocab)
+        q_vecs = [self.embedder.embed_query(query)]
+        if norm_query != query:
+            q_vecs.append(self.embedder.embed_query(norm_query))
+
+        cache_token = self._current_cache_token(eff_ctx)
+        with self._lock:
+            dense_scores = self.vector_backend.score_query(
+                q_vecs,
+                active,
+                model_name=self.embedder.model_name,
+                expected_dim=self.embedder.dim,
+                cache_token=cache_token,
+                conn=self._conn,
+            )
+
+        # FTS5 candidate ranks (sanitized OR tokens + Greek stems)
+        fts_tokens = set(folded_tokens(query)) | set(folded_tokens(norm_query))
+        for t in list(fts_tokens):
+            st = greek_stem(t)
+            if len(st) >= 3:
+                fts_tokens.add(st)
+
+        fts_ranks: Dict[str, int] = {}
+        if fts_tokens:
+            fts_expr = " OR ".join(f'"{t}"*' if len(t) >= 4 and not t.isascii() else f'"{t}"' for t in sorted(fts_tokens) if len(t) >= 2)
+            if fts_expr:
+                clause, params = sql_read_filter(eff_ctx, alias="f")
+                with self._lock:
+                    try:
+                        fts_rows = self._conn.execute(
+                            f"""
+                            SELECT f.id, bm25(facts_fts) AS rank_score
+                            FROM facts_fts
+                            JOIN facts f ON facts_fts.rowid = f.rowid
+                            WHERE facts_fts MATCH ? AND f.status = 'active' AND {clause}
+                            ORDER BY rank_score ASC
+                            LIMIT 40
+                            """,
+                            (fts_expr, *params),
+                        ).fetchall()
+                        for pos, fr in enumerate(fts_rows):
+                            fts_ranks[fr["id"]] = pos
+                    except sqlite3.OperationalError:
+                        pass
+
+        strong_ids = extract_strong_ids(query)
+        dense_pairs = [(idx, float(dense_scores.get(f["id"], 0.0))) for idx, f in enumerate(active)]
+        dense_order = sorted(dense_pairs, key=lambda x: -x[1])
+        dense_rank_map = {idx: rk for rk, (idx, _) in enumerate(dense_order)}
+
+        scored: List[Dict[str, Any]] = []
+        for idx, fact in enumerate(active):
+            dense = float(dense_scores.get(fact["id"], 0.0))
+            fact["dense_score"] = dense
+            c_low = fact["content"].lower()
+            exact_hits = sum(1 for sid in strong_ids if sid in c_low)
+            d_rank = dense_rank_map[idx]
+            f_rank = fts_ranks.get(fact["id"])
+            rrf = 1.0 / (60.0 + d_rank) + (1.0 / (60.0 + f_rank) if f_rank is not None else 0.0)
+            score = dense * 0.72 + min(0.20, rrf * 6.0) + float(fact["importance"]) * 0.05
+            if exact_hits:
+                score += 0.35
+            fact["fts_rank"] = f_rank
+            fact["exact_id_hits"] = exact_hits
+            fact["score"] = score
+            scored.append(fact)
+
+        scored.sort(key=lambda f: (-f["score"], -f["dense_score"], f["id"]))
+        return scored[:top_k], norm_query
+
+    def expand_structured_relationships(
+        self,
+        query: str,
+        candidates: List[Dict[str, Any]],
+        *,
+        ctx: Optional[AccessContext] = None,
+        session_id: str = "",
+        now: Optional[datetime] = None,
+        max_anchors: int = 3,
+        max_bridges: int = 4,
+    ) -> List[Dict[str, Any]]:
+        """Deterministic 1-hop structured relationship expansion (active, positive, authorized relationships ONLY)."""
+        if not candidates:
+            return candidates
+        eff_ctx = ctx or self._ctx(session_id=session_id)
+        now_iso = _utc_now(now)
+        active = self.list_active(ctx=eff_ctx, now=now)
+        if not active:
+            return candidates
+        active_by_id = {f["id"]: f for f in active}
+        active_by_ent: Dict[str, List[Dict[str, Any]]] = {}
+        for f in active:
+            eid = f.get("entity_id") or canonical_entity_id(f.get("entity") or "")
+            if eid:
+                active_by_ent.setdefault(eid, []).append(f)
+
+        anchors = [
+            c for c in candidates[:max_anchors]
+            if float(c.get("dense_score") or 0.0) >= 0.30 or c.get("fts_rank") is not None or int(c.get("exact_id_hits") or 0) > 0
+        ]
+        bridges: List[Dict[str, Any]] = []
+        seen_bridges: Set[Tuple[str, str]] = set()
+
+        with self._lock:
+            for anchor in anchors:
+                subj_id = anchor.get("entity_id") or canonical_entity_id(anchor.get("entity") or "")
+                if not subj_id:
+                    continue
+                rel_rows = self._conn.execute(
+                    """
+                    SELECT * FROM entity_relationships
+                    WHERE profile_id = ?
+                      AND subject_entity_id = ?
+                      AND status = 'active'
+                      AND polarity = 'positive'
+                      AND (valid_until IS NULL OR valid_until > ?)
+                    """,
+                    (eff_ctx.profile_id, subj_id, now_iso),
+                ).fetchall()
+                for rr in rel_rows:
+                    rel = dict(rr)
+                    ok_rel, _ = can_expand_relationship(eff_ctx, rel)
+                    if not ok_rel:
+                        continue
+                    src_fact = active_by_id.get(rel["source_fact_id"])
+                    if src_fact is None or src_fact["id"] != anchor["id"]:
+                        # Relationship must be backed by the authorized active anchor fact
+                        if src_fact is None:
+                            continue
+                    obj_id = rel["object_entity_id"]
+                    for target_fact in active_by_ent.get(obj_id, []):
+                        bkey = (anchor["id"], target_fact["id"])
+                        if target_fact["id"] == anchor["id"] or bkey in seen_bridges:
+                            continue
+                        b_copy = dict(target_fact)
+                        # NEVER fake dense_score from anchor! Preserve target fact's own dense score or compute once
+                        if float(b_copy.get("dense_score") or 0.0) <= 0.0 and target_fact.get("_vec") is not None:
+                            qv = self.embedder.embed_query(query)
+                            if qv.shape == target_fact["_vec"].shape and str(target_fact.get("embed_model") or "") == self.embedder.model_name:
+                                b_copy["dense_score"] = float(qv @ target_fact["_vec"])
+                        b_copy["_bridge_via"] = anchor["id"]
+                        b_copy["_bridge_anchor_entity"] = anchor.get("entity") or rel["subject_name"]
+                        b_copy["_bridge_entity"] = rel["object_name"]
+                        b_copy["_bridge_predicate"] = rel["predicate"]
+                        b_copy["_bridge_rel_confidence"] = float(rel["confidence"])
+                        bridges.append(b_copy)
+                        seen_bridges.add(bkey)
+                        if len(bridges) >= max_bridges:
+                            return list(candidates) + bridges
+        return list(candidates) + bridges
+
+    def history(
+        self,
+        *,
+        ctx: Optional[AccessContext] = None,
+        query: str = "",
+        slot_key: str = "",
+        entity: str = "",
+        session_id: str = "",
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """Explicit history lookup returning authorized active, superseded, and archived records."""
+        eff_ctx = ctx or self._ctx(session_id=session_id)
+        clause, params = sql_read_filter(eff_ctx, alias="")
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM facts
+                WHERE status IN ('active', 'superseded', 'archived')
+                  AND {clause}
+                ORDER BY updated_at DESC
+                """,
+                params,
+            ).fetchall()
+        items = [self._row_to_dict(r) for r in rows]
+        if slot_key:
+            sk_low = slot_key.strip().lower()
+            exact = [r for r in items if r["slot_key"].lower() == sk_low]
+            if exact:
+                return exact[:limit]
+        if entity:
+            ent_stems = {greek_stem(t) for t in folded_tokens(entity) if t}
+            items = [
+                r for r in items
+                if ent_stems & ({greek_stem(t) for t in folded_tokens(r["entity"])} | {greek_stem(t) for t in folded_tokens(r["content"])})
+            ]
+        if query:
+            q_stems = {greek_stem(t) for t in folded_tokens(query) if len(t) >= 3}
+            q_vec = self.embedder.embed_query(query)
+            ranked = []
+            for r in items:
+                c_stems = {greek_stem(t) for t in folded_tokens(r["content"])}
+                overlap = len(q_stems & c_stems)
+                same_model = str(r.get("embed_model") or "") == self.embedder.model_name
+                cos = float(q_vec @ r["_vec"]) if same_model and r["_vec"] is not None and r["_vec"].shape == q_vec.shape else 0.0
+                if overlap > 0 or cos >= 0.40:
+                    ranked.append((overlap * 0.25 + cos, r))
+            ranked.sort(key=lambda x: -x[0])
+            return [r for _, r in ranked[:limit]]
+        return items[:limit]
+
+    def curator_log_entries(self, limit: int = 50, *, ctx: Optional[AccessContext] = None) -> List[Dict[str, Any]]:
+        eff_ctx = ctx or self._ctx()
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                "SELECT * FROM curator_log WHERE profile_id = ? ORDER BY id DESC LIMIT ?",
+                (eff_ctx.profile_id, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_diagnostics(self, *, ctx: Optional[AccessContext] = None) -> Dict[str, Any]:
+        """P2 safe diagnostics scoped strictly to authorized records unless is_profile_admin=True (zero PII)."""
+        eff_ctx = ctx or self._ctx()
+        with self._lock:
+            self._ensure_open()
+            if eff_ctx.is_profile_admin:
+                status_counts = dict(
+                    self._conn.execute(
+                        "SELECT status, COUNT(*) FROM facts WHERE profile_id = ? GROUP BY status",
+                        (eff_ctx.profile_id,),
+                    ).fetchall()
+                )
+                type_counts = dict(
+                    self._conn.execute(
+                        "SELECT memory_type, COUNT(*) FROM facts WHERE profile_id = ? AND status = 'active' GROUP BY memory_type",
+                        (eff_ctx.profile_id,),
+                    ).fetchall()
+                )
+                ent_count = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM entities WHERE profile_id = ?",
+                        (eff_ctx.profile_id,),
+                    ).fetchone()[0]
+                )
+                rel_counts = dict(
+                    self._conn.execute(
+                        "SELECT status, COUNT(*) FROM entity_relationships WHERE profile_id = ? GROUP BY status",
+                        (eff_ctx.profile_id,),
+                    ).fetchall()
+                )
+            else:
+                clause, params = sql_read_filter(eff_ctx, alias="")
+                status_counts = dict(
+                    self._conn.execute(
+                        f"SELECT status, COUNT(*) FROM facts WHERE {clause} GROUP BY status",
+                        params,
+                    ).fetchall()
+                )
+                type_counts = dict(
+                    self._conn.execute(
+                        f"SELECT memory_type, COUNT(*) FROM facts WHERE {clause} AND status = 'active' GROUP BY memory_type",
+                        params,
+                    ).fetchall()
+                )
+                ent_count = int(
+                    self._conn.execute(
+                        f"SELECT COUNT(DISTINCT entity_id) FROM facts WHERE {clause} AND status = 'active' AND entity_id != ''",
+                        params,
+                    ).fetchone()[0]
+                )
+                rel_clause, rel_params = sql_read_filter(eff_ctx, alias="")
+                # Relationships reuse same visibility/session_id/owner_user_id schema columns
+                rel_counts = dict(
+                    self._conn.execute(
+                        f"SELECT status, COUNT(*) FROM entity_relationships WHERE {rel_clause} GROUP BY status",
+                        rel_params,
+                    ).fetchall()
+                )
+            metric_counts = dict(
+                self._conn.execute(
+                    "SELECT outcome, COUNT(*) FROM curator_metrics WHERE profile_id = ? GROUP BY outcome",
+                    (eff_ctx.profile_id,),
+                ).fetchall()
+            )
+            qc = self._conn.execute("PRAGMA quick_check").fetchone()[0]
+        return {
+            "profile_id_hash": canonical_entity_id(eff_ctx.profile_id)[:16],
+            "schema_version": SCHEMA_VERSION,
+            "vector_backend": self.vector_backend.backend_name,
+            "sqlite_quick_check": str(qc),
+            "fact_counts_by_status": status_counts,
+            "active_facts_by_type": type_counts,
+            "entity_count": ent_count,
+            "relationship_counts_by_status": rel_counts,
+            "curator_outcomes": metric_counts,
+            "embedder_cache": self.embedder.cache_stats(),
+            "vector_cache": {
+                "hits": self._numpy_backend.cache_hits,
+                "misses": self._numpy_backend.cache_misses,
+            },
+        }
