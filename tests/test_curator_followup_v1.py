@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import os
@@ -227,12 +228,62 @@ class CuratorFollowupV1Tests(unittest.TestCase):
             self.assertEqual(rows[child_id]["structured_value"]["followup_v1"], expected)
             op.update(action="UPDATE", replaces_id=child_id)
 
-        from dataclasses import replace
         other = replace(self.ctx, user_id="other-owner", session_id="s2")
         denied = turn("I cancelled the workshop meeting point confirmation.", ctx=other)
         self.assertEqual(denied["ops_applied"], 0)
         self.assertEqual(denied["results"][0]["reason"], "unauthorized_or_unknown_target_id")
         self.assertEqual(self.store.list_active(ctx=other, now=now), [])
+
+    def test_followup_add_retains_protected_event_channel_and_visibility(self) -> None:
+        now = self._now()
+        event = self.store.add_fact(
+            "A workshop is booked for 2026-12-13.", ctx=self.ctx, now=now,
+            memory_type="event", visibility="user_private", applicable_channel="telegram",
+        )
+        content = "I am waiting for the workshop host to confirm the meeting point."
+        op = {
+            "action": "ADD", "content": content, "memory_type": "fact", "visibility": "global",
+            "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {"category": "reply", "status": "waiting_for_reply"}},
+        }
+        curator = AstakosCurator(self.store, llm_fn=lambda *_: json.dumps({"ops": [op]}))
+        result = curator.curate_turn(content, "Understood.", ctx=self.ctx, now=now)
+        self.assertEqual(result["ops_applied"], 1, result)
+        rows = {fact["id"]: fact for fact in self.store.list_active(ctx=self.ctx, now=now)}
+        self.assertEqual(rows[event["id"]]["revision"], 1)
+        child = rows[result["results"][0]["id"]]
+        self.assertEqual(child["visibility"], "user_private")
+        self.assertEqual(child["applicable_channel"], "telegram")
+        desktop = replace(self.ctx, verified_channel="desktop", origin_channel="desktop")
+        self.assertEqual(self.store.list_active(ctx=desktop, now=now), [])
+
+    def test_stale_followup_update_cannot_reopen_completed_item(self) -> None:
+        now = self._now()
+        envelope = {"category": "reply", "status": "waiting_for_reply", "episode_key": "class_reply"}
+        pending = self.store.add_fact(
+            "I am waiting for a reply about the class.", ctx=self.ctx, now=now,
+            structured_value={"followup_v1": envelope},
+        )
+        target_id = pending["id"]
+        resolved = {**envelope, "status": "confirmed"}
+
+        def judge(*_):
+            update = self.store.update_fact(
+                "I received the reply about the class.", ctx=self.ctx, now=now,
+                replaces_id=target_id, structured_value={"followup_v1": resolved},
+            )
+            self.assertEqual(update["status"], "updated")
+            return json.dumps({"ops": [{
+                "action": "UPDATE", "replaces_id": target_id, "content": "I still need the class reply.",
+                "structured_value": {"followup_v1": envelope},
+            }]})
+
+        result = AstakosCurator(self.store, llm_fn=judge).curate_turn(
+            "I still need the class reply.", "Understood.", ctx=self.ctx, now=now,
+        )
+        self.assertEqual(result["results"][0]["reason"], "target_not_active:superseded")
+        [fact] = self.store.list_active(ctx=self.ctx, now=now)
+        self.assertEqual(fact["structured_value"]["followup_v1"], resolved)
 
     def test_inferred_envelope_is_still_removed(self) -> None:
         op = {"action": "ADD", "content": "The parcel may still be pending.",

@@ -6,6 +6,7 @@ All notable changes to Astakos Memory are documented in this file.
 
 - Require `followup_v1` for eligible curator ADD/UPDATE output. In ordinary turns, keep a new confirmed pending item about a protected event in its own fact and update that fact through closure.
 - Preserve confirmed date-only event information, the optional storage schema, protected episode UPDATE authorization, and the single-call curator pipeline.
+- Preserve the visibility and channel restrictions of protected events in the curator shortlist when adding a follow-up.
 - Add isolated lifecycle, owner-scope and Bridge compatibility regression coverage. Synthetic replay measures contract compatibility. Two earlier live probes verified emission and validation only.
 
 ## [0.2.0-beta.5] — 2026-12-11

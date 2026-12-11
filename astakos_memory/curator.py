@@ -590,6 +590,10 @@ class AstakosCurator:
             candidates, _ = self.store.search_active(search_q, ctx=eff_ctx, top_k=10, now=now)
         candidate_by_id = {f["id"]: f for f in candidates}
         allowed_ids = set(candidate_by_id)
+        episode_sources = [
+            fact for fact in candidates
+            if _is_episode(fact.get("memory_type"), fact.get("relation_type") or "")
+        ]
 
         existing_block = []
         for f in candidates:
@@ -880,6 +884,21 @@ class AstakosCurator:
                     content=op["content"],
                     verified_channel=eff_ctx.verified_channel,
                 )
+                if project_followup_for_shortlist(op.get("structured_value")) is not None:
+                    # The output has no trusted parent link. Retain the strictest
+                    # scope among episode sources the model could have used.
+                    source_visibility = {fact.get("visibility") for fact in episode_sources}
+                    source_channels = {fact["applicable_channel"] for fact in episode_sources if fact.get("applicable_channel")}
+                    if "session" in source_visibility:
+                        vis = "session"
+                    elif "user_private" in source_visibility and vis == "global":
+                        vis = "user_private"
+                    if source_channels:
+                        if source_channels != {eff_ctx.verified_channel} or add_ch not in {None, eff_ctx.verified_channel}:
+                            had_auth_reject = True
+                            results.append({"action": "ADD", "status": "rejected", "reason": "followup_channel_scope_conflict"})
+                            continue
+                        add_ch = eff_ctx.verified_channel
                 res = self.store.add_fact(
                     op["content"],
                     ctx=eff_ctx,
