@@ -387,6 +387,9 @@ def validate_curator_op(
             rep_entry = {**rep, "content": rep_content}
             if "structured_value" in rep_entry:
                 clean_sv = sanitize_structured_value_for_curator(rep_entry["structured_value"])
+                rep_vstate = str(rep_entry.get("verification_state") or "user_confirmed").strip().lower()
+                if clean_sv is not None and rep_vstate != "user_confirmed":
+                    clean_sv.pop("followup_v1", None)
                 if clean_sv is None:
                     rep_entry.pop("structured_value", None)
                 else:
@@ -442,7 +445,10 @@ def validate_curator_op(
             clean_op["structured_value"],
             existing_sv=existing_sv if action == "UPDATE" else None,
             allow_null_schedule=(action == "UPDATE"),
+            allow_partial_update=(action == "UPDATE" and existing_sv is None),
         )
+        if clean_sv is not None and vstate != "user_confirmed":
+            clean_sv.pop("followup_v1", None)
         if clean_sv is None:
             clean_op.pop("structured_value", None)
         else:
@@ -512,7 +518,12 @@ class AstakosCurator:
         )
         raw, _ = self._call_judge(prompt)
         assignments, _ = _parse_ops_json(raw) if raw is not None else (None, "")
-        if assignments is None or len(assignments) != len(replacements) or payload_contains_secret(assignments):
+        if (
+            assignments is None
+            or len(assignments) != len(replacements)
+            or any(not isinstance(item, dict) for item in assignments)
+            or payload_contains_secret(assignments)
+        ):
             return replacements
         partition = [item.get("structured_value") for item in assignments]
         if any(set(item) != {"structured_value"} for item in assignments) or any(
@@ -718,7 +729,7 @@ class AstakosCurator:
             try:
                 raw_imp = float(op.get("importance", 0.75))
                 importance = max(0.0, min(1.0, raw_imp)) if math.isfinite(raw_imp) else 0.75
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 importance = 0.75
 
             if action == "SPLIT_UPDATE":
@@ -860,7 +871,7 @@ class AstakosCurator:
                 try:
                     raw_conf = float(op.get("confidence", default_conf))
                     confidence = max(0.0, min(1.0, raw_conf)) if math.isfinite(raw_conf) else default_conf
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     confidence = default_conf
                 add_ch = _resolve_curated_add_channel(
                     app_ch,

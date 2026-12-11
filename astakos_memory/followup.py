@@ -123,6 +123,7 @@ FOLLOWUP_SCHEDULE_GROUPS = (
     ("eta",),
 )
 FOLLOWUP_SAFE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_UNSAFE_SCHEDULE_RE = re.compile(r"[<>\r\n\x00]")
 
 
 def _norm_token(value: Any) -> str:
@@ -151,7 +152,7 @@ def _clean_schedule_str(value: Any) -> Optional[str]:
     if not isinstance(value, str):
         return None
     cleaned = value.strip()
-    if 1 <= len(cleaned) <= 64 and not contains_secret(cleaned):
+    if 1 <= len(cleaned) <= 64 and not _UNSAFE_SCHEDULE_RE.search(cleaned) and not contains_secret(cleaned):
         return cleaned
     return None
 
@@ -161,17 +162,20 @@ def sanitize_followup_v1(
     *,
     base: Optional[Dict[str, Any]] = None,
     allow_null_schedule: bool = False,
+    allow_partial_update: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Validate and normalize a ``followup_v1`` envelope. Returns None if invalid."""
     if not isinstance(raw, dict):
         return None
 
+    explicit_cat_given = any(k in raw and raw[k] is not None for k in ("category", "kind", "type"))
     raw_cat = raw.get("category") or raw.get("kind") or raw.get("type")
     if raw_cat is None and isinstance(base, dict):
         raw_cat = base.get("category") or base.get("kind") or base.get("type")
     cat = canonical_category(raw_cat)
     if not cat:
-        return None
+        if explicit_cat_given or not allow_partial_update:
+            return None
 
     has_status_field = "status" in raw or "state" in raw
     raw_status = raw.get("status", raw.get("state"))
@@ -181,7 +185,9 @@ def sanitize_followup_v1(
     if not status:
         return None
 
-    clean: Dict[str, Any] = {"category": cat, "status": status}
+    clean: Dict[str, Any] = {"status": status}
+    if cat:
+        clean["category"] = cat
 
     if "requires_preparation" in raw:
         req_prep = raw["requires_preparation"]
@@ -236,6 +242,7 @@ def sanitize_structured_value_for_curator(
     *,
     existing_sv: Optional[Dict[str, Any]] = None,
     allow_null_schedule: bool = False,
+    allow_partial_update: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Sanitize ``structured_value`` on curator ops, dropping invalid ``followup_v1`` safely."""
     if not isinstance(raw_sv, dict):
@@ -247,6 +254,7 @@ def sanitize_structured_value_for_curator(
             copied["followup_v1"],
             base=base_fv if isinstance(base_fv, dict) else None,
             allow_null_schedule=allow_null_schedule,
+            allow_partial_update=allow_partial_update,
         )
         if cleaned_fv is None:
             del copied["followup_v1"]
@@ -303,7 +311,7 @@ def _top_level_matches_followup(
     raw_cat = struct_obj.get("category") or struct_obj.get("kind") or struct_obj.get("type")
     if raw_cat is None and isinstance(fallback_struct, dict):
         raw_cat = fallback_struct.get("category") or fallback_struct.get("kind") or fallback_struct.get("type")
-    if raw_cat is not None and canonical_category(raw_cat) != target_cat:
+    if raw_cat is None or canonical_category(raw_cat) != target_cat:
         return False
 
     raw_ep = struct_obj.get("episode_key")
@@ -366,19 +374,22 @@ def _extract_legacy_resolved_status(
 
 
 def _apply_explicit_null_schedule_removals(new_fv: Dict[str, Any], merged_fv: Dict[str, Any]) -> None:
-    for key in FOLLOWUP_ALL_SCHEDULE_KEYS:
-        if key in new_fv and new_fv[key] is None:
-            merged_fv.pop(key, None)
-    new_event = new_fv.get("event")
-    if isinstance(new_event, dict) and "start_at" in new_event and new_event["start_at"] is None:
-        cur_event = merged_fv.get("event")
-        if isinstance(cur_event, dict):
-            cleaned_event = dict(cur_event)
-            cleaned_event.pop("start_at", None)
-            if cleaned_event:
-                merged_fv["event"] = cleaned_event
-            else:
-                merged_fv.pop("event", None)
+    for group in FOLLOWUP_SCHEDULE_GROUPS:
+        nulled = any(
+            (key in new_fv and new_fv[key] is None)
+            or (key == "event" and isinstance(new_fv.get("event"), dict) and "start_at" in new_fv["event"] and new_fv["event"]["start_at"] is None)
+            for key in group
+        )
+        if not nulled:
+            continue
+        active = {
+            key for key in group
+            if key in new_fv and new_fv[key] is not None
+            and not (key == "event" and isinstance(new_fv[key], dict) and new_fv[key].get("start_at") is None)
+        }
+        for key in group:
+            if key not in active:
+                merged_fv.pop(key, None)
 
 
 def reconcile_followup_patch(
@@ -392,6 +403,21 @@ def reconcile_followup_patch(
     new_fv = patch_struct.get("followup_v1")
 
     if isinstance(new_fv, dict):
+        incoming_status = _norm_token(new_fv.get("status", new_fv.get("state")))
+        if isinstance(old_fv, dict):
+            old_status = _norm_token(old_fv.get("status", old_fv.get("state")))
+            old_cat = canonical_category(old_fv.get("category") or old_fv.get("kind") or old_fv.get("type"))
+            old_ep = str(old_fv.get("episode_key") or "").strip()
+            has_in_cat = any(k in new_fv and new_fv[k] is not None for k in ("category", "kind", "type"))
+            in_cat = canonical_category(new_fv.get("category") or new_fv.get("kind") or new_fv.get("type"))
+            in_ep = str(new_fv.get("episode_key") or "").strip()
+            if old_status in FOLLOWUP_PENDING and incoming_status in FOLLOWUP_RESOLVED and (
+                (has_in_cat and old_cat and in_cat != old_cat)
+                or (in_ep and old_ep and in_ep != old_ep)
+            ):
+                out["followup_v1"] = dict(old_fv)
+                return out
+
         cur_fv = out.get("followup_v1")
         merged_fv = dict(cur_fv) if isinstance(cur_fv, dict) else {}
         if isinstance(old_fv, dict):
@@ -417,6 +443,10 @@ def reconcile_followup_patch(
         target_cat = canonical_category(merged_fv.get("category") or merged_fv.get("kind") or merged_fv.get("type"))
         target_episode = str(merged_fv.get("episode_key") or "").strip()
         new_status = _norm_token(merged_fv.get("status", merged_fv.get("state")))
+
+        if not target_cat:
+            out.pop("followup_v1", None)
+            return out
 
         if new_status in FOLLOWUP_RESOLVED:
             _strip_schedule_keys(merged_fv)
