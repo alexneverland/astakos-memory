@@ -47,6 +47,8 @@ The `local` transport is used by Desktop on some Hermes installations. When Herm
 
 ## Selecting Your Own Provider / Model
 
+Eligible curator output includes `structured_value.followup_v1` within the existing call. Protected events keep their existing UPDATE rules. Related pending facts have separate lifecycles in ordinary turns. Date-only event anchors remain dates. This needs no new setting.
+
 Because Hermes resolves auxiliary providers via `agent.auxiliary_client.resolve_provider_client(...)`, you can point `curator_provider` and `curator_model` to any provider configured and authenticated in your Hermes environment—including a local OpenAI-compatible runtime if you require zero external egress.
 
 ## Never Store Secrets in `config.json`

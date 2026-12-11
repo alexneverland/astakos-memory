@@ -51,8 +51,12 @@ class CuratorFollowupV1Tests(unittest.TestCase):
     def test_prompt_contract_and_single_llm_call_invariant(self) -> None:
         for term in ("followup_v1", "job_application", "confirmation", "delivery", "repair", "episode_key", "requires_preparation"):
             self.assertIn(term, _CURATOR_SYSTEM_PROMPT)
-        # Keep the prompt extension compact (< 5200 chars total)
-        self.assertLess(len(_CURATOR_SYSTEM_PROMPT), 5200)
+        self.assertIn('Eligible ADD and UPDATE MUST include "structured_value.followup_v1" alongside other structured fields', _CURATOR_SYSTEM_PROMPT)
+        self.assertIn("or unconfirmed inferences.", _CURATOR_SYSTEM_PROMPT)
+        # Keep the full curator prompt compact (< 5600 chars total)
+        self.assertIn("ADD a new confirmed pending item about a protected event as a separate fact", _CURATOR_SYSTEM_PROMPT)
+        self.assertIn("UPDATE that fact by its ID on changes, completion or cancellation", _CURATOR_SYSTEM_PROMPT)
+        self.assertLess(len(_CURATOR_SYSTEM_PROMPT), 5600)
 
         calls = []
 
@@ -94,6 +98,145 @@ class CuratorFollowupV1Tests(unittest.TestCase):
             active[0]["structured_value"]["followup_v1"],
             {"category": "reply", "status": "σε_αναμονη", "episode_key": "office_reply_dec"},
         )
+
+    def test_pending_confirmation_add_keeps_calendar_metadata(self) -> None:
+        envelope = {"category": "confirmation", "status": "pending"}
+        calendar = {"approximate_time": "11:00", "date": "2026-12-12",
+                    "status": "pending_confirmation", "timezone": "Europe/Athens"}
+        text = "Αύριο γύρω στις 11 ίσως γίνει το μάθημα κεραμικής. Περιμένω επιβεβαίωση για τη μεταφορά."
+        calls = []
+
+        def judge(*args):
+            calls.append(args)
+            return json.dumps({"ops": [{
+                "action": "ADD", "content": text, "memory_type": "temporary_state",
+                "slot_key": "class.confirmation", "visibility": "user_private",
+                "verification_state": "user_confirmed",
+                "structured_value": {**calendar, "followup_v1": envelope},
+            }]})
+
+        result = AstakosCurator(self.store, llm_fn=judge).curate_turn(text, "Εκκρεμεί επιβεβαίωση.",
+                                                                   ctx=self.ctx, now=self._now())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["ops_applied"], 1, result)
+        [fact] = self.store.list_active(ctx=self.ctx, now=self._now())
+        self.assertEqual(fact["structured_value"], {**calendar, "followup_v1": envelope})
+
+    def test_pending_update_persists_envelope_on_normal_path(self) -> None:
+        initial = self.store.add_fact(
+            "Η ομαδική μετακίνηση έχει κανονιστεί.", ctx=self.ctx, slot_key="trip.progress",
+            visibility="user_private", structured_value={"tickets": "issued"}, now=self._now(),
+        )
+        text = "Η ομαδική μετακίνηση έχει κανονιστεί και περιμένω απάντηση για το σημείο συνάντησης."
+        envelope = {"category": "reply", "status": "waiting_for_reply"}
+        calls = []
+
+        def judge(*args):
+            calls.append(args)
+            return json.dumps({"ops": [{
+                "action": "UPDATE", "replaces_id": initial["id"], "content": text,
+                "verification_state": "user_confirmed", "structured_value": {"followup_v1": envelope},
+            }]})
+
+        result = AstakosCurator(self.store, llm_fn=judge).curate_turn(text, "Η απάντηση εκκρεμεί.",
+                                                                   ctx=self.ctx, now=self._now())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["ops_applied"], 1, result)
+        [fact] = self.store.list_active(ctx=self.ctx, now=self._now())
+        self.assertEqual(fact["structured_value"], {"tickets": "issued", "followup_v1": envelope})
+
+    def test_episode_content_only_update_discards_emitted_envelope(self) -> None:
+        initial = self.store.add_fact(
+            "A group outing is booked for 2026-12-13.", ctx=self.ctx,
+            memory_type="event", visibility="user_private", now=self._now(),
+        )
+        content = "A group outing is booked for 2026-12-13. I am waiting for the host to confirm the meeting point."
+        op = {
+            "action": "UPDATE", "replaces_id": initial["id"], "content": content,
+            "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {"category": "reply", "status": "waiting_for_reply"}},
+        }
+        validated, error = validate_curator_op(op, allowed_ids={initial["id"]}, user_text=content,
+                                               allow_forget=False, existing_sv={})
+        self.assertEqual(error, "")
+        self.assertIn("followup_v1", validated["structured_value"])
+        calls = []
+
+        def judge(*args):
+            calls.append(args)
+            return json.dumps({"ops": [op]})
+
+        result = AstakosCurator(self.store, llm_fn=judge).curate_turn(
+            f"Update episode {initial['id']}: {content}", "The meeting point is still pending.",
+            ctx=self.ctx, now=self._now(),
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["ops_applied"], 1, result)
+        [fact] = self.store.list_active(ctx=self.ctx, now=self._now())
+        self.assertEqual(fact["content"], content)
+        self.assertEqual(fact["structured_value"], {})
+
+    def test_related_pending_fact_has_its_own_lifecycle_and_owner(self) -> None:
+        now = self._now()
+        event = self.store.add_fact(
+            "A workshop is booked for 2026-12-13.", ctx=self.ctx,
+            memory_type="event", visibility="user_private", now=now,
+        )
+        envelope = {"category": "reply", "status": "waiting_for_reply",
+                    "episode_key": "workshop_meeting_point", "start_at": "2026-12-13"}
+        op = {"action": "ADD", "content": "I am waiting for the workshop host to confirm the meeting point.",
+              "slot_key": "workshop.meeting_point_reply", "verification_state": "user_confirmed",
+              "visibility": "user_private", "structured_value": {"followup_v1": envelope}}
+        calls = []
+
+        def judge(*args):
+            calls.append(args)
+            return json.dumps({"ops": [op]})
+
+        curator = AstakosCurator(self.store, llm_fn=judge)
+
+        def turn(text, ctx=self.ctx):
+            before = len(calls)
+            result = curator.curate_turn(text, "Understood.", ctx=ctx, now=now)
+            self.assertEqual(len(calls), before + 1)
+            return result
+
+        for status, content in (
+            ("waiting_for_reply", op["content"]),
+            ("waiting_for_reply", "The host still owes me the workshop meeting point after my reminder."),
+            ("confirmed", "The workshop host has now confirmed the meeting point."),
+        ):
+            op["content"] = content
+            op["structured_value"] = {"followup_v1": {**envelope, "status": status}}
+            result = turn(content)
+            self.assertEqual(result["ops_applied"], 1, result)
+            self.assertEqual(result["results"][0]["action"], op["action"])
+            rows = {row["id"]: row for row in self.store.list_active(ctx=self.ctx, now=now)}
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[event["id"]]["revision"], 1)
+            self.assertEqual(rows[event["id"]]["structured_value"], {})
+            child_id = result["results"][0]["id"]
+            self.assertNotEqual(child_id, event["id"])
+            expected = {**envelope, "status": status}
+            if status == "confirmed":
+                expected.pop("start_at")
+            self.assertEqual(rows[child_id]["structured_value"]["followup_v1"], expected)
+            op.update(action="UPDATE", replaces_id=child_id)
+
+        from dataclasses import replace
+        other = replace(self.ctx, user_id="other-owner", session_id="s2")
+        denied = turn("I cancelled the workshop meeting point confirmation.", ctx=other)
+        self.assertEqual(denied["ops_applied"], 0)
+        self.assertEqual(denied["results"][0]["reason"], "unauthorized_or_unknown_target_id")
+        self.assertEqual(self.store.list_active(ctx=other, now=now), [])
+
+    def test_inferred_envelope_is_still_removed(self) -> None:
+        op = {"action": "ADD", "content": "The parcel may still be pending.",
+              "verification_state": "assistant_inferred",
+              "structured_value": {"followup_v1": {"category": "delivery", "status": "pending"}}}
+        validated, error = validate_curator_op(op, allowed_ids=set(), user_text=op["content"], allow_forget=False)
+        self.assertEqual(error, "")
+        self.assertEqual(validated["structured_value"], {})
 
     def test_normalization_categories_aliases_partial_dates_and_unscheduled(self) -> None:
         # Every canonical category and alias validates cleanly
