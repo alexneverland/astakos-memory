@@ -392,11 +392,26 @@ def reconcile_followup_patch(
     new_fv = patch_struct.get("followup_v1")
 
     if isinstance(new_fv, dict):
-        merged_fv = dict(out.get("followup_v1") or {})
+        cur_fv = out.get("followup_v1")
+        merged_fv = dict(cur_fv) if isinstance(cur_fv, dict) else {}
         if isinstance(old_fv, dict):
             for preserved in ("category", "episode_key", "requires_preparation"):
                 if preserved in old_fv and preserved not in new_fv and preserved not in merged_fv:
                     merged_fv[preserved] = old_fv[preserved]
+
+        if "state" in new_fv and "status" not in new_fv:
+            merged_fv["status"] = new_fv["state"]
+            merged_fv.pop("state", None)
+        elif "status" in new_fv:
+            merged_fv.pop("state", None)
+
+        if "category" not in new_fv and ("kind" in new_fv or "type" in new_fv):
+            merged_fv["category"] = new_fv.get("kind") or new_fv.get("type")
+            merged_fv.pop("kind", None)
+            merged_fv.pop("type", None)
+        elif "category" in new_fv:
+            merged_fv.pop("kind", None)
+            merged_fv.pop("type", None)
 
         _apply_explicit_null_schedule_removals(new_fv, merged_fv)
         target_cat = canonical_category(merged_fv.get("category") or merged_fv.get("kind") or merged_fv.get("type"))
@@ -423,6 +438,15 @@ def reconcile_followup_patch(
         out["followup_v1"] = merged_fv
         return out
 
+    if "followup_v1" in patch_struct:
+        if new_fv is None:
+            out.pop("followup_v1", None)
+            return out
+        if isinstance(old_fv, dict):
+            out["followup_v1"] = dict(old_fv)
+        else:
+            out.pop("followup_v1", None)
+
     if isinstance(old_fv, dict):
         old_status = _norm_token(old_fv.get("status", old_fv.get("state")))
         target_cat = canonical_category(old_fv.get("category") or old_fv.get("kind") or old_fv.get("type"))
@@ -431,7 +455,8 @@ def reconcile_followup_patch(
             patch_struct, old_struct, target_cat=target_cat, target_episode=target_episode,
         )
         if old_status in FOLLOWUP_PENDING and resolved_status:
-            merged_fv = dict(out.get("followup_v1") or {})
+            cur_fv = out.get("followup_v1")
+            merged_fv = dict(cur_fv) if isinstance(cur_fv, dict) else dict(old_fv)
             merged_fv["status"] = resolved_status
             _strip_schedule_keys(merged_fv)
             out["followup_v1"] = merged_fv

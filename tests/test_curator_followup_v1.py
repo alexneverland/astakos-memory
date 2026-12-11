@@ -738,6 +738,86 @@ class CuratorFollowupV1Tests(unittest.TestCase):
         hits, _ = self.store.search_active("επισκευή router", ctx=self.ctx, now=now)
         self.assertTrue(any("router" in h["content"].lower() for h in hits))
 
+    def test_state_alias_patch_and_malformed_replacement_on_direct_store_update(self) -> None:
+        now = self._now()
+        old = self.store.add_fact(
+            "Waiting for box_state courier delivery.",
+            ctx=self.ctx,
+            slot_key="direct.state_alias",
+            entity="Box State",
+            attribute="status",
+            visibility="user_private",
+            structured_value={
+                "followup_v1": {
+                    "category": "delivery",
+                    "status": "pending",
+                    "check_at": "2026-12-18T12:00:00+02:00",
+                    "episode_key": "ep_state",
+                }
+            },
+            now=now,
+        )
+        # 1. Incoming state="delivered" alias resolves status="pending" & clears schedule
+        upd = self.store.update_fact(
+            "Box State delivered.",
+            ctx=self.ctx,
+            replaces_id=old["id"],
+            structured_value={"followup_v1": {"state": "delivered"}},
+            now=now,
+        )
+        self.assertEqual(upd["status"], "updated")
+        row1 = next(r for r in self.store.list_active(ctx=self.ctx, now=now) if r["slot_key"] == "direct.state_alias")
+        self.assertEqual(
+            row1["structured_value"]["followup_v1"],
+            {"category": "delivery", "status": "delivered", "episode_key": "ep_state"},
+        )
+
+        # 2. Malformed non-dict followup_v1 alongside valid legacy delivery completion does not abort update
+        old2 = self.store.add_fact(
+            "Waiting for courier parcel invalid envelope test.",
+            ctx=self.ctx,
+            slot_key="direct.malformed_fv",
+            entity="Box Invalid",
+            attribute="status",
+            visibility="user_private",
+            structured_value={
+                "followup_v1": {
+                    "category": "delivery",
+                    "status": "pending",
+                    "check_at": "2026-12-18T12:00:00+02:00",
+                    "episode_key": "ep_bad_patch",
+                },
+                "delivery": {"status": "pending", "episode_key": "ep_bad_patch"},
+            },
+            now=now,
+        )
+        upd2 = self.store.update_fact(
+            "Box Invalid delivered despite malformed followup_v1 value.",
+            ctx=self.ctx,
+            replaces_id=old2["id"],
+            structured_value={"followup_v1": "invalid", "delivery": {"status": "delivered"}},
+            now=now,
+        )
+        self.assertEqual(upd2["status"], "updated")
+        row2 = next(r for r in self.store.list_active(ctx=self.ctx, now=now) if r["slot_key"] == "direct.malformed_fv")
+        self.assertEqual(row2["structured_value"]["delivery"]["status"], "delivered")
+        self.assertEqual(
+            row2["structured_value"]["followup_v1"],
+            {"category": "delivery", "status": "delivered", "episode_key": "ep_bad_patch"},
+        )
+
+        # 3. Explicit null removes followup_v1 cleanly without error
+        upd3 = self.store.update_fact(
+            "Explicit removal of followup_v1 envelope.",
+            ctx=self.ctx,
+            replaces_id=row2["id"],
+            structured_value={"followup_v1": None},
+            now=now,
+        )
+        self.assertEqual(upd3["status"], "updated")
+        row3 = next(r for r in self.store.list_active(ctx=self.ctx, now=now) if r["slot_key"] == "direct.malformed_fv")
+        self.assertNotIn("followup_v1", row3["structured_value"])
+
 
 @unittest.skipUnless(
     BRIDGE_FIXTURE is not None and BRIDGE_FIXTURE.is_file(),
