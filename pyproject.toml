@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "astakos-memory"
-version = "0.2.0b4"
+version = "0.2.0b5"
 description = "Multilingual, privacy-aware long-term memory plugin for Hermes Agent with curated atomic facts, temporal supersession, entity relationships, and local hybrid retrieval."
 readme = "README.md"
 license = "MIT"

@@ -11,6 +11,7 @@ astakos-memory/
 │   ├── authz.py           # AccessContext, resolve_verified_channel, sql_read_filter, sql_retrieval_filter, read/write/mutate/rel checks
 │   ├── store.py           # SQLite WAL v3 store, FTS5, fact-scoped aliases, rels, maintenance, cache keys
 │   ├── curator.py         # Write-side LLM curator, prompt fencing, strict JSON validation
+│   ├── followup.py        # Optional followup_v1 schema normalization, shortlist projection & UPDATE reconciliation
 │   ├── gates.py           # Verified-channel compatibility, precision, and 1-hop bridge gates
 │   ├── text_norm.py       # Greek folding/stemming, Greeklish normalization, secret scrubbing
 │   ├── embedder.py        # Shared thread-safe ONNX MPNet pool + bounded L1/L2 caches
@@ -60,6 +61,7 @@ Every read, prefetch, history lookup, curator candidate query, relationship expa
 - Multi-value and episodic types (`preference`, `event`, `temporary_state`, `follow_up`, `milestone`) must not be collapsed into single-value slots.
 - Contradictory numeric/port/time/polarity updates (`_signals_conflict`) must never deduplicate as `noop_duplicate`.
 - Only positive, active, authorized rows in `entity_relationships` may participate in 1-hop bridge retrieval.
+- Optional `structured_value.followup_v1` metadata is validated and reconciled by `astakos_memory/followup.py` in the existing curator call (`0` extra LLM calls, schema v3 unchanged) for Bridge M5 interoperability; invalid envelopes are dropped safely without discarding valid facts, and semantic category/`episode_key` guards prevent cross-episode closure.
 
 ## 6. Testing Commands & Regression Expectations
 
@@ -73,6 +75,7 @@ Optional local Hermes integration checks (requires a Hermes workspace checkout):
 
 ```bash
 HERMES_WORKSPACE=/path/to/hermes/workspace python -m unittest discover -s tests -p "test_*.py" -v
+ASTAKOS_BRIDGE_REPO=/path/to/astakos-followup-bridge python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 Optional benchmark scripts (require `paraphrase-multilingual-mpnet-base-v2` cached locally or network download):

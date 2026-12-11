@@ -399,7 +399,7 @@ class AstakosHardeningTests(unittest.TestCase):
             os.environ["HERMES_HOME"] = str(hermes_tmp)
             pdir = hermes_tmp / "plugins" / "astakos-memory"
             pdir.mkdir(parents=True, exist_ok=True)
-            for fname in ("__init__.py", "authz.py", "curator.py", "embedder.py", "gates.py", "migration.py", "store.py", "text_norm.py", "vector_backend.py", "plugin.yaml"):
+            for fname in ("__init__.py", "authz.py", "curator.py", "embedder.py", "followup.py", "gates.py", "migration.py", "store.py", "text_norm.py", "vector_backend.py", "plugin.yaml"):
                 shutil.copy2(PKG_ROOT / "astakos_memory" / fname, pdir / fname)
 
             from plugins.memory import discover_memory_providers, load_memory_provider  # noqa: E402
