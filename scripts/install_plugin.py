@@ -12,6 +12,7 @@ PLUGIN_FILES = (
     "authz.py",
     "curator.py",
     "embedder.py",
+    "followup.py",
     "gates.py",
     "migration.py",
     "store.py",

@@ -29,6 +29,7 @@ from .authz import (
     sql_retrieval_filter,
 )
 from .embedder import Embedder
+from .followup import reconcile_followup_patch
 from .text_norm import (
     build_phonetic_vocab_from_texts,
     contains_secret,
@@ -1316,6 +1317,10 @@ class AstakosStore:
             if not isinstance(old_struct, dict) and not replace_structured_value:
                 return {"status": "rejected", "reason": "invalid_existing_structured_value"}
             eff_struct = struct_val if replace_structured_value else _patch_structured(old_struct, struct_val)
+            if not replace_structured_value and isinstance(old_struct, dict) and (
+                "followup_v1" in old_struct or "followup_v1" in struct_val
+            ):
+                eff_struct = reconcile_followup_patch(old_struct, struct_val, eff_struct)
             old_batch = old_struct.get("migration_batch_id") if isinstance(old_struct, dict) else None
             if "migration_batch_id" in struct_val and (old_batch is None or struct_val["migration_batch_id"] != old_batch):
                 return {"status": "rejected", "reason": "reserved_migration_provenance"}

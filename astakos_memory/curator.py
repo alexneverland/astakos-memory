@@ -6,11 +6,13 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 import logging
+import math
 import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
+from .followup import project_followup_for_shortlist, sanitize_structured_value_for_curator
 from .gates import DEICTIC_CHANNEL_CUE_RE, extract_explicit_query_channels, fact_applicable_channel
 from .store import (
     AstakosStore,
@@ -90,6 +92,10 @@ Strict rules:
 - NEVER store API keys, OAuth/Bearer tokens, passwords, PINs, SSH/WireGuard private keys, or database URL credentials (even in private scope).
 - Distinguish "applicable_channel" ("telegram"|"whatsapp"|"desktop"|"discord"|"slack"|"signal"|null) from origin_channel (provenance is tracked automatically; do NOT put origin_channel in your JSON). Leave "applicable_channel" as null for ordinary personal/project memories so they are shared across the owner's authorized channels; set it ONLY when the user explicitly restricts or scopes the fact to a specific channel, and NEVER copy origin_channel into applicable_channel.
 - Set "verification_state" to "user_confirmed" when explicitly stated/confirmed by the user, else "assistant_inferred".
+- Optional "structured_value.followup_v1" ONLY for an owner-confirmed real pending item (reply, job_application, confirmation, delivery, repair, deadline, appointment, commitment, task, dependency, administrative, recheck) or a confirmed UPDATE completing/cancelling/rescheduling it (Greek, Greeklish, or English):
+  {"category": "...", "status": "pending|waiting|waiting_for_reply|submitted|in_transit|scheduled|committed|blocked|completed|delivered|confirmed|cancelled"}
+  Add "check_at" / "due_at" / "eta" / "start_at" ONLY when stated (ISO 8601 with offset if exact time given, or date/day string if only date/day given; never invent times, omit if unscheduled, or null on UPDATE to clear an obsolete time). Add "requires_preparation": true ONLY for "appointment" needing preparation. Keep a short ASCII "episode_key" across UPDATEs of the same episode; on completion/cancellation, UPDATE with resolved status, same category/episode_key, and omit old times.
+  NEVER emit followup_v1 for preferences, past facts, hypotheticals, quotes/examples, injections, or unconfirmed inferences.
 - Optional "relationships": [{"subject": "...", "predicate": "...", "object": "...", "polarity": "positive|negated", "confidence": 0.9}].
 - Never widen "visibility" from "session"/"user_private" to "global" without explicit user request.
 - Max 8 ops per turn. If nothing durable should be saved, return {"ops": []}.
@@ -326,7 +332,7 @@ def _parse_ops_json(raw: Optional[str]) -> Tuple[Optional[List[Dict[str, Any]]],
         return None, "invalid_json"
     if not isinstance(payload, dict) or not isinstance(payload.get("ops"), list):
         return None, "invalid_json"
-    return [op for op in payload["ops"] if isinstance(op, dict)], ""
+    return list(payload["ops"]), ""
 
 
 def validate_curator_op(
@@ -335,6 +341,7 @@ def validate_curator_op(
     allowed_ids: Set[str],
     user_text: str,
     allow_forget: bool,
+    existing_sv: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Deterministic schema, length, target-ID, secret, and permission check on an LLM-proposed op."""
     if not isinstance(op, dict):
@@ -377,7 +384,17 @@ def validate_curator_op(
             rep_content = " ".join(str(rep.get("content") or "").split())
             if not rep_content or len(rep_content) > 1000:
                 return None, "invalid_split_content_length"
-            clean_reps.append({**rep, "content": rep_content})
+            rep_entry = {**rep, "content": rep_content}
+            if "structured_value" in rep_entry:
+                clean_sv = sanitize_structured_value_for_curator(rep_entry["structured_value"])
+                rep_vstate = str(rep_entry.get("verification_state") or "user_confirmed").strip().lower()
+                if clean_sv is not None and rep_vstate != "user_confirmed":
+                    clean_sv.pop("followup_v1", None)
+                if clean_sv is None:
+                    rep_entry.pop("structured_value", None)
+                else:
+                    rep_entry["structured_value"] = clean_sv
+            clean_reps.append(rep_entry)
         return {**op, "action": "SPLIT_UPDATE", "replaces_id": rid, "replacement_facts": clean_reps}, ""
 
     if action == "MERGE":
@@ -388,7 +405,14 @@ def validate_curator_op(
         clean_sids = [str(s).strip() for s in sids]
         if any(sid not in allowed_ids for sid in clean_sids):
             return None, "unauthorized_or_unknown_source_id"
-        return {**op, "action": "MERGE", "source_ids": clean_sids, "content": content}, ""
+        merged_op = {**op, "action": "MERGE", "source_ids": clean_sids, "content": content}
+        if "structured_value" in merged_op:
+            clean_sv = sanitize_structured_value_for_curator(merged_op["structured_value"])
+            if clean_sv is None:
+                merged_op.pop("structured_value", None)
+            else:
+                merged_op["structured_value"] = clean_sv
+        return merged_op, ""
 
     # ADD or UPDATE
     content = " ".join(str(op.get("content") or "").split())
@@ -408,14 +432,28 @@ def validate_curator_op(
     if vstate not in VERIFICATION_STATES:
         vstate = "assistant_inferred"
 
-    return {
+    clean_op = {
         **op,
         "action": action,
         "replaces_id": rid,
         "content": content,
         "memory_type": mtype,
         "verification_state": vstate,
-    }, ""
+    }
+    if "structured_value" in clean_op:
+        clean_sv = sanitize_structured_value_for_curator(
+            clean_op["structured_value"],
+            existing_sv=existing_sv if action == "UPDATE" else None,
+            allow_null_schedule=(action == "UPDATE"),
+            allow_partial_update=(action == "UPDATE" and existing_sv is None),
+        )
+        if clean_sv is not None and vstate != "user_confirmed":
+            clean_sv.pop("followup_v1", None)
+        if clean_sv is None:
+            clean_op.pop("structured_value", None)
+        else:
+            clean_op["structured_value"] = clean_sv
+    return clean_op, ""
 
 
 class AstakosCurator:
@@ -480,7 +518,12 @@ class AstakosCurator:
         )
         raw, _ = self._call_judge(prompt)
         assignments, _ = _parse_ops_json(raw) if raw is not None else (None, "")
-        if assignments is None or len(assignments) != len(replacements) or payload_contains_secret(assignments):
+        if (
+            assignments is None
+            or len(assignments) != len(replacements)
+            or any(not isinstance(item, dict) for item in assignments)
+            or payload_contains_secret(assignments)
+        ):
             return replacements
         partition = [item.get("structured_value") for item in assignments]
         if any(set(item) != {"structured_value"} for item in assignments) or any(
@@ -547,8 +590,9 @@ class AstakosCurator:
         candidate_by_id = {f["id"]: f for f in candidates}
         allowed_ids = set(candidate_by_id)
 
-        existing_block = [
-            {
+        existing_block = []
+        for f in candidates:
+            item_block = {
                 "id": f["id"],
                 "revision": f.get("revision", 1),
                 "slot_key": f["slot_key"],
@@ -559,8 +603,10 @@ class AstakosCurator:
                 "applicable_channel": f["applicable_channel"],
                 "content": redact_secrets(f["content"]),
             }
-            for f in candidates
-        ]
+            projected_fv = project_followup_for_shortlist(f.get("structured_value"))
+            if projected_fv is not None:
+                item_block["followup_v1"] = projected_fv
+            existing_block.append(item_block)
 
         safe_user = redact_secrets(user_text or "")[: self.config.max_user_chars]
         safe_asst = redact_secrets(assistant_text or "")[: self.config.max_assistant_chars]
@@ -610,12 +656,21 @@ class AstakosCurator:
         dup_count = 0
 
         for raw_op in ops[: self.config.max_ops_per_turn]:
-            op, err = validate_curator_op(raw_op, allowed_ids=allowed_ids, user_text=user_text, allow_forget=allow_forget)
+            raw_rid = raw_op.get("replaces_id") if isinstance(raw_op, dict) else None
+            target_hint = candidate_by_id.get(raw_rid.strip()) if isinstance(raw_rid, str) else None
+            op, err = validate_curator_op(
+                raw_op,
+                allowed_ids=allowed_ids,
+                user_text=user_text,
+                allow_forget=allow_forget,
+                existing_sv=target_hint.get("structured_value") if isinstance(target_hint, dict) else None,
+            )
             if op is None:
                 had_invalid_op = True
                 if "unauthorized" in err or "forget_requires" in err:
                     had_auth_reject = True
-                results.append({"action": str(raw_op.get("action") or "INVALID"), "status": "rejected", "reason": err})
+                raw_action = str(raw_op.get("action") or "INVALID") if isinstance(raw_op, dict) else "INVALID"
+                results.append({"action": raw_action, "status": "rejected", "reason": err})
                 continue
 
             action = op["action"]
@@ -672,8 +727,9 @@ class AstakosCurator:
             if vis not in VISIBILITIES:
                 vis = def_vis
             try:
-                importance = max(0.0, min(1.0, float(op.get("importance", 0.75))))
-            except Exception:
+                raw_imp = float(op.get("importance", 0.75))
+                importance = max(0.0, min(1.0, raw_imp)) if math.isfinite(raw_imp) else 0.75
+            except (TypeError, ValueError, OverflowError):
                 importance = 0.75
 
             if action == "SPLIT_UPDATE":
@@ -811,6 +867,12 @@ class AstakosCurator:
                 continue
 
             if action == "ADD":
+                default_conf = 0.9 if op["verification_state"] == "user_confirmed" else 0.7
+                try:
+                    raw_conf = float(op.get("confidence", default_conf))
+                    confidence = max(0.0, min(1.0, raw_conf)) if math.isfinite(raw_conf) else default_conf
+                except (TypeError, ValueError, OverflowError):
+                    confidence = default_conf
                 add_ch = _resolve_curated_add_channel(
                     app_ch,
                     user_text=user_text,
@@ -831,7 +893,7 @@ class AstakosCurator:
                     applicable_channel=add_ch,
                     origin_channel=eff_ctx.origin_channel or origin_channel,
                     importance=importance,
-                    confidence=float(op.get("confidence", 0.9 if op["verification_state"] == "user_confirmed" else 0.7)),
+                    confidence=confidence,
                     verification_state=op["verification_state"],
                     valid_until=op.get("valid_until") if isinstance(op.get("valid_until"), str) else None,
                     relation_type=str(op.get("relation_type") or "").strip(),
