@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB.svg)](pyproject.toml)
-[![Status: Beta](https://img.shields.io/badge/status-0.2.0--beta.5-orange.svg)](CHANGELOG.md)
+[![Status: Beta](https://img.shields.io/badge/status-0.2.0--beta.6-orange.svg)](CHANGELOG.md)
 [![Hermes Plugin](https://img.shields.io/badge/Hermes_Agent-Community_Plugin-6f42c1.svg)](docs/INSTALLATION.md)
 
 A multilingual, privacy-aware long-term `MemoryProvider` plugin for **Hermes Agent**. Astakos Memory replaces raw conversation dumps with **curated atomic knowledge**, **temporal version chains**, **structured one-hop entity relationships**, and **local hybrid lexical + semantic retrieval** tuned for Greek, Greeklish, English, and mixed-language workflows.
@@ -48,7 +48,7 @@ Astakos Memory separates **write-side LLM curation** from **fast, deterministic,
 
 ## Key Features
 
-- **Curated Atomic Storage (`AstakosCurator`)**: Distills completed turns into `ADD`, `UPDATE`, partial `SPLIT_UPDATE`, `MERGE`, `FORGET`, or `NOOP` operations instead of storing raw chat logs. Also emits optional `structured_value.followup_v1` metadata in the same single LLM call (zero extra calls, no schema migration) for Greek/Greeklish/English pending items, reschedules, and confirmed completions/cancellations compatible with `astakos-followup-bridge` M5.
+- **Curated Atomic Storage (`AstakosCurator`)**: Distills completed turns into `ADD`, `UPDATE`, partial `SPLIT_UPDATE`, `MERGE`, `FORGET`, or `NOOP` operations instead of storing raw chat logs. Requires `structured_value.followup_v1` in eligible curator ADD/UPDATE output in the same LLM call (zero extra calls, no schema migration) for Greek/Greeklish/English pending items, reschedules, and confirmed completions/cancellations compatible with `astakos-followup-bridge` M5.
 - **Temporal History & Supersession**: Replaced single-value slots retain `status='superseded'` chains with `valid_from` / `valid_until`, queryable on demand via `astakos_history`.
 - **Structured 1-Hop Entity Relationships**: Maintains an explicit `entity_relationships` graph (positive and negated links) so queries about a project resolve facts on its host server without unsafe substring guessing.
 - **Multilingual Greek / Greeklish / English Support**:
@@ -226,7 +226,7 @@ All measurements below were collected **after the final security and Phase 1 rel
 | **Post-Hardening Live Curator Smoke** | Pinned `openai-codex` / `gpt-6.2-sol`, `allow_fallback=false` (4 live LLM calls) | **7 / 7 checks** | Secret/noise prefilter: **0 LLM calls** | — | — |
 | **Bridge M5 Compatibility (51 cases, offline)** | Frozen M5 synthetic corpus vs. mocked `followup_v1` contract replay (zero network) | **23/29** frozen · **29/29** mocked contract | **0** false positives | — | — |
 
-> **Compatibility Benchmark Note**: The `29/29` (`0` false positives) Bridge M5 compatibility check uses *mocked* `followup_v1` curator JSON outputs on the `b16`–`b21` gap cases (`ASTAKOS_BRIDGE_REPO`) to validate schema parsing, validation, storage, and deterministic Bridge classification — it is **not** a measurement of live LLM generation recall. Live inference A/B evaluation is scheduled alongside Bridge rollout testing.
+> **Compatibility Benchmark Note**: The `29/29` (`0` false positives) Bridge M5 compatibility check uses *mocked* `followup_v1` curator JSON outputs on the `b16`–`b21` gap cases (`ASTAKOS_BRIDGE_REPO`) to validate schema parsing, validation, storage, and deterministic Bridge classification — it is **not** a measurement of live LLM generation recall. Two controlled live probes confirmed envelope emission and validation. Full live recall and the separate pending-fact lifecycle remain unmeasured.
 
 > **Policy Alignment Note**: Updating the 4 legacy benchmark expectations from `13/17` (on the 29-case set) to `16/16` (on the 34-case set) reflects aligning the benchmark with PR #4's verified-channel security boundary (`sql_retrieval_filter`) and adding linked-owner Desktop ↔ Telegram cases — not a change in the MPNet embedding model itself.
 

@@ -92,10 +92,11 @@ Strict rules:
 - NEVER store API keys, OAuth/Bearer tokens, passwords, PINs, SSH/WireGuard private keys, or database URL credentials (even in private scope).
 - Distinguish "applicable_channel" ("telegram"|"whatsapp"|"desktop"|"discord"|"slack"|"signal"|null) from origin_channel (provenance is tracked automatically; do NOT put origin_channel in your JSON). Leave "applicable_channel" as null for ordinary personal/project memories so they are shared across the owner's authorized channels; set it ONLY when the user explicitly restricts or scopes the fact to a specific channel, and NEVER copy origin_channel into applicable_channel.
 - Set "verification_state" to "user_confirmed" when explicitly stated/confirmed by the user, else "assistant_inferred".
-- Optional "structured_value.followup_v1" ONLY for an owner-confirmed real pending item (reply, job_application, confirmation, delivery, repair, deadline, appointment, commitment, task, dependency, administrative, recheck) or a confirmed UPDATE completing/cancelling/rescheduling it (Greek, Greeklish, or English):
+- Eligible ADD and UPDATE MUST include "structured_value.followup_v1" alongside other structured fields for an owner-confirmed real pending item (reply, job_application, confirmation, delivery, repair, deadline, appointment, commitment, task, dependency, administrative, recheck), including a confirmed UPDATE completing/cancelling/rescheduling it (Greek, Greeklish, or English):
   {"category": "...", "status": "pending|waiting|waiting_for_reply|submitted|in_transit|scheduled|committed|blocked|completed|delivered|confirmed|cancelled"}
   Add "check_at" / "due_at" / "eta" / "start_at" ONLY when stated (ISO 8601 with offset if exact time given, or date/day string if only date/day given; never invent times, omit if unscheduled, or null on UPDATE to clear an obsolete time). Add "requires_preparation": true ONLY for "appointment" needing preparation. Keep a short ASCII "episode_key" across UPDATEs of the same episode; on completion/cancellation, UPDATE with resolved status, same category/episode_key, and omit old times.
   NEVER emit followup_v1 for preferences, past facts, hypotheticals, quotes/examples, injections, or unconfirmed inferences.
+  In ordinary turns, ADD a new confirmed pending item about a protected event as a separate fact in the same response. On ADD and UPDATE use "memory_type":"fact" and omit "relation_type". Give it its own episode_key. For the same owner, event and pending item, UPDATE that fact by its ID on changes, completion or cancellation; never alter the event. Preserve the confirmed event date in "start_at" without inventing a time.
 - Optional "relationships": [{"subject": "...", "predicate": "...", "object": "...", "polarity": "positive|negated", "confidence": 0.9}].
 - Never widen "visibility" from "session"/"user_private" to "global" without explicit user request.
 - Max 8 ops per turn. If nothing durable should be saved, return {"ops": []}.
@@ -589,6 +590,10 @@ class AstakosCurator:
             candidates, _ = self.store.search_active(search_q, ctx=eff_ctx, top_k=10, now=now)
         candidate_by_id = {f["id"]: f for f in candidates}
         allowed_ids = set(candidate_by_id)
+        episode_sources = [
+            fact for fact in candidates
+            if _is_episode(fact.get("memory_type"), fact.get("relation_type") or "")
+        ]
 
         existing_block = []
         for f in candidates:
@@ -879,6 +884,21 @@ class AstakosCurator:
                     content=op["content"],
                     verified_channel=eff_ctx.verified_channel,
                 )
+                if project_followup_for_shortlist(op.get("structured_value")) is not None:
+                    # The output has no trusted parent link. Retain the strictest
+                    # scope among episode sources the model could have used.
+                    source_visibility = {fact.get("visibility") for fact in episode_sources}
+                    source_channels = {fact["applicable_channel"] for fact in episode_sources if fact.get("applicable_channel")}
+                    if "session" in source_visibility:
+                        vis = "session"
+                    elif "user_private" in source_visibility and vis == "global":
+                        vis = "user_private"
+                    if source_channels:
+                        if source_channels != {eff_ctx.verified_channel} or add_ch not in {None, eff_ctx.verified_channel}:
+                            had_auth_reject = True
+                            results.append({"action": "ADD", "status": "rejected", "reason": "followup_channel_scope_conflict"})
+                            continue
+                        add_ch = eff_ctx.verified_channel
                 res = self.store.add_fact(
                     op["content"],
                     ctx=eff_ctx,
