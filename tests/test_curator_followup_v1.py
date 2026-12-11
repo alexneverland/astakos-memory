@@ -56,6 +56,7 @@ class CuratorFollowupV1Tests(unittest.TestCase):
         # Keep the full curator prompt compact (< 5600 chars total)
         self.assertIn("ADD a new confirmed pending item about a protected event as a separate fact", _CURATOR_SYSTEM_PROMPT)
         self.assertIn("UPDATE that fact by its ID on changes, completion or cancellation", _CURATOR_SYSTEM_PROMPT)
+        self.assertIn('On ADD and UPDATE use "memory_type":"fact" and omit "relation_type"', _CURATOR_SYSTEM_PROMPT)
         self.assertLess(len(_CURATOR_SYSTEM_PROMPT), 5600)
 
         calls = []
@@ -186,6 +187,7 @@ class CuratorFollowupV1Tests(unittest.TestCase):
                     "episode_key": "workshop_meeting_point", "start_at": "2026-12-13"}
         op = {"action": "ADD", "content": "I am waiting for the workshop host to confirm the meeting point.",
               "slot_key": "workshop.meeting_point_reply", "verification_state": "user_confirmed",
+              "memory_type": "fact",
               "visibility": "user_private", "structured_value": {"followup_v1": envelope}}
         calls = []
 
@@ -217,6 +219,8 @@ class CuratorFollowupV1Tests(unittest.TestCase):
             self.assertEqual(rows[event["id"]]["structured_value"], {})
             child_id = result["results"][0]["id"]
             self.assertNotEqual(child_id, event["id"])
+            self.assertEqual(rows[child_id]["memory_type"], "fact")
+            self.assertEqual(rows[child_id]["relation_type"], "")
             expected = {**envelope, "status": status}
             if status == "confirmed":
                 expected.pop("start_at")
