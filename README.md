@@ -2,9 +2,11 @@
 
 **Remember knowledge, not conversations.**
 
+Local retrieval. Structured facts. Memory that can evolve.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB.svg)](pyproject.toml)
-[![Status: Beta](https://img.shields.io/badge/status-0.2.0--beta.6-orange.svg)](CHANGELOG.md)
+[![Status: Beta](https://img.shields.io/badge/status-0.2.0--beta.8-orange.svg)](CHANGELOG.md)
 [![Hermes Plugin](https://img.shields.io/badge/Hermes_Agent-Community_Plugin-6f42c1.svg)](docs/INSTALLATION.md)
 
 A multilingual, privacy-aware long-term `MemoryProvider` plugin for **Hermes Agent**. Astakos Memory replaces raw conversation dumps with **curated atomic knowledge**, **temporal version chains**, **structured one-hop entity relationships**, and **local hybrid lexical + semantic retrieval** tuned for Greek, Greeklish, English, and mixed-language workflows.
@@ -12,6 +14,16 @@ A multilingual, privacy-aware long-term `MemoryProvider` plugin for **Hermes Age
 > **Independent Community Project**: Astakos Memory is an independent open-source community plugin (originating from the `Astakos v2` write-side curation model) and is **not** an official Hermes or Nous Research product.
 
 ---
+
+## From memory to action
+
+Astakos Memory is also the knowledge layer for [Astakos Follow-up Bridge](https://github.com/alexneverland/astakos-followup-bridge). You can naturally tell Hermes that you are waiting for an answer, that a delivery has moved, or that a task is complete. The optional Bridge uses structured pending facts to reconcile and review eligible follow-ups. Its real notifications are disabled by default and require explicit owner consent.
+
+Memory works independently; the Bridge is optional. Both projects are independent community pre-releases, not official Hermes Marketplace listings.
+
+- [Latest pre-release](https://github.com/alexneverland/astakos-memory/releases/tag/v0.2.0-beta.8)
+- [Install and configure](docs/INSTALLATION.md)
+- [Privacy and security](docs/PRIVACY-AND-SECURITY.md)
 
 ## Table of Contents
 
@@ -146,7 +158,7 @@ First-turn memory injection runs **entirely locally** with zero LLM calls:
 
 - **Python**: `>=3.11, <3.15` (CI verified on Python 3.11–3.12)
 - **Hermes Agent**: External `MemoryProvider` contract (`plugins/memory`, `agent/memory_provider.py`, `agent/memory_manager.py`, `agent/auxiliary_client.py`); compatible with Hermes workspaces exposing `MemoryProvider` and `MemoryManager`.
-- **Dependencies**: `numpy>=1.26.0`, `fastembed>=0.5.0`; optional `sqlite-vec>=0.1.6`.
+- **Dependencies**: `numpy>=1.26.0,<3`, `fastembed>=0.5.0,<1`; optional `sqlite-vec>=0.1.6`.
 - **Disk & RAM**: ~1.1 GB disk space for the cached `paraphrase-multilingual-mpnet-base-v2` ONNX model; ~600–900 MB RSS when ONNX Runtime loads the 768-dim encoder.
 - **Offline Usage**: Works completely offline on reads once the ONNX model is cached (`local_files_only: true`).
 
@@ -154,7 +166,14 @@ First-turn memory injection runs **entirely locally** with zero LLM calls:
 
 ## Quick Installation
 
-1. Copy the plugin package into your Hermes plugins directory:
+1. Start from the released source and follow the [installation prerequisites](docs/INSTALLATION.md). Use the actual Hermes Python environment; the standalone source installer copies plugin files but does not install dependencies.
+
+   ```bash
+   git clone --branch v0.2.0-beta.8 https://github.com/alexneverland/astakos-memory.git
+   cd astakos-memory
+   ```
+
+   Copy the plugin package into your Hermes plugins directory:
    ```bash
    python scripts/install_plugin.py --hermes-home ~/.hermes
    ```
@@ -226,7 +245,7 @@ All measurements below were collected **after the final security and Phase 1 rel
 | **Post-Hardening Live Curator Smoke** | Pinned `openai-codex` / `gpt-6.2-sol`, `allow_fallback=false` (4 live LLM calls) | **7 / 7 checks** | Secret/noise prefilter: **0 LLM calls** | — | — |
 | **Bridge M5 Compatibility (51 cases, offline)** | Frozen M5 synthetic corpus vs. mocked `followup_v1` contract replay (zero network) | **23/29** frozen · **29/29** mocked contract | **0** false positives | — | — |
 
-> **Compatibility Benchmark Note**: The `29/29` (`0` false positives) Bridge M5 compatibility check uses *mocked* `followup_v1` curator JSON outputs on the `b16`–`b21` gap cases (`ASTAKOS_BRIDGE_REPO`) to validate schema parsing, validation, storage, and deterministic Bridge classification — it is **not** a measurement of live LLM generation recall. Two controlled live probes confirmed envelope emission and validation. Full live recall and the separate pending-fact lifecycle remain unmeasured.
+> **Compatibility Benchmark Note**: The `29/29` (`0` false positives) Bridge M5 compatibility check uses *mocked* `followup_v1` curator JSON outputs on the `b16`–`b21` gap cases (`ASTAKOS_BRIDGE_REPO`) to validate schema parsing, validation, storage, and deterministic Bridge classification — it is **not** a measurement of live LLM generation recall. Two controlled live probes confirmed envelope emission and validation. Live end-to-end enrollment, rescheduling and confirmed completion were subsequently exercised on the maintainer's Hermes installation with beta.8 and Bridge dev8/dev9. One real Telegram pilot delivery was also verified. This is a limited smoke test, not a population-wide recall benchmark.
 
 > **Policy Alignment Note**: Updating the 4 legacy benchmark expectations from `13/17` (on the 29-case set) to `16/16` (on the 34-case set) reflects aligning the benchmark with PR #4's verified-channel security boundary (`sql_retrieval_filter`) and adding linked-owner Desktop ↔ Telegram cases — not a change in the MPNet embedding model itself.
 

@@ -12,3 +12,6 @@ provides_tools:
   - astakos_stats
 config_keys:
   - memory.provider
+python_dependencies:
+  - "numpy>=1.26.0,<3"
+  - "fastembed>=0.5.0,<1"

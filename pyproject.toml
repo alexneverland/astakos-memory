@@ -24,8 +24,8 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-  "numpy>=1.26.0",
-  "fastembed>=0.5.0",
+  "numpy>=1.26.0,<3",
+  "fastembed>=0.5.0,<1",
 ]
 
 [project.optional-dependencies]
