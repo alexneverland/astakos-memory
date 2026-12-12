@@ -8,7 +8,7 @@ Astakos Memory runs as an external `MemoryProvider` plugin in **Hermes Agent** (
 - Hermes Agent workspace with `MemoryProvider` / `MemoryManager` support
 - Python dependencies installed inside Hermes's environment:
   ```bash
-  pip install "numpy>=1.26.0" "fastembed>=0.5.0"
+  pip install "numpy>=1.26.0,<3" "fastembed>=0.5.0,<1"
   ```
 - ~1.1 GB disk space for the cached ONNX model (`sentence-transformers/paraphrase-multilingual-mpnet-base-v2`)
 

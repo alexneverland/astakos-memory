@@ -62,6 +62,7 @@ Every read, prefetch, history lookup, curator candidate query, relationship expa
 - Contradictory numeric/port/time/polarity updates (`_signals_conflict`) must never deduplicate as `noop_duplicate`.
 - Only positive, active, authorized rows in `entity_relationships` may participate in 1-hop bridge retrieval.
 - Eligible curator ADD/UPDATE output requires `followup_v1`. A new pending item about a protected event gets its own fact and episode key in ordinary turns. Existing event UPDATE authorization still applies. Preserve date-only anchors as dates.
+- For ordinary pending items and rechecks, the automatic curator owns capture; do not make a parallel event solely for Bridge. Explicit changes to an existing tracked item preserve episode identity and use its current fact ID/revision. Never infer a hard deadline from ETA or a check time.
 - Optional `structured_value.followup_v1` metadata is validated and reconciled by `astakos_memory/followup.py` in the existing curator call (`0` extra LLM calls, schema v3 unchanged) for Bridge M5 interoperability; invalid envelopes are dropped safely without discarding valid facts, and semantic category/`episode_key` guards prevent cross-episode closure.
 
 ## 6. Testing Commands & Regression Expectations
@@ -93,8 +94,8 @@ Rules when editing tests:
 
 ## 7. Dependencies & Release Workflow
 
-- Runtime dependencies: `numpy>=1.26.0`, `fastembed>=0.5.0` (plus `sqlite-vec>=0.1.6` optional extra). Do not add heavy external services or runtime daemons.
+- Runtime dependencies: `numpy>=1.26.0,<3`, `fastembed>=0.5.0,<1` (plus `sqlite-vec>=0.1.6` optional extra). Do not add heavy external services or runtime daemons.
 - When preparing a release:
-  1. Update version in `pyproject.toml` and `astakos_memory/plugin.yaml`, plus `CHANGELOG.md`.
+  1. Update version in `pyproject.toml` and `astakos_memory/plugin.yaml`, plus `CHANGELOG.md` and README badge. Keep runtime dependency bounds consistent between the manifest and pyproject.
   2. Run full test suite + privacy/secret grep checks (ensure zero `.db`, `.onnx`, `.env`, or local path artifacts).
   3. Verify clean install into an isolated temporary `$HERMES_HOME` via `scripts/install_plugin.py --dry-run`.
