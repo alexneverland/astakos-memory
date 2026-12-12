@@ -58,6 +58,9 @@ class CuratorFollowupV1Tests(unittest.TestCase):
         self.assertIn("ADD a new confirmed pending item about a protected event as a separate fact", _CURATOR_SYSTEM_PROMPT)
         self.assertIn("UPDATE that fact by its ID on changes, completion or cancellation", _CURATOR_SYSTEM_PROMPT)
         self.assertIn('On ADD and UPDATE use "memory_type":"fact" and omit "relation_type"', _CURATOR_SYSTEM_PROMPT)
+        self.assertIn("Keep ALL stated anchors in one envelope", _CURATOR_SYSTEM_PROMPT)
+        self.assertIn("never an ETA", _CURATOR_SYSTEM_PROMPT)
+        self.assertIn("no parallel plain event unless independently needed", _CURATOR_SYSTEM_PROMPT)
         self.assertLess(len(_CURATOR_SYSTEM_PROMPT), 5600)
 
         calls = []
@@ -283,6 +286,27 @@ class CuratorFollowupV1Tests(unittest.TestCase):
         self.assertEqual(row["memory_type"], "fact")
         self.assertIsNone(row["valid_until"])
         self.assertEqual(row["structured_value"]["followup_v1"], envelope)
+
+    def test_confirmation_with_three_anchors_keeps_one_durable_envelope(self) -> None:
+        now = self._now()
+        envelope = {"category": "confirmation", "status": "waiting",
+                    "episode_key": "synthetic_confirmation_dec",
+                    "start_at": "2026-12-20", "eta": "2026-12-17T10:00:00+02:00",
+                    "check_at": "2026-12-18T15:00:00+02:00"}
+        text = "Event on 2026-12-20; expecting confirmation on 2026-12-17 at 10:00; check on 2026-12-18 at 15:00."
+        op = {"action": "ADD", "content": text, "memory_type": "fact",
+              "verification_state": "user_confirmed", "structured_value": {"followup_v1": envelope}}
+        calls = []
+        def judge(system, prompt):
+            calls.append(prompt)
+            return json.dumps({"ops": [op]})
+        result = AstakosCurator(self.store, llm_fn=judge).curate_turn(text, "Noted.", ctx=self.ctx, now=now)
+        self.assertEqual(result["ops_applied"], 1, result)
+        self.assertEqual(len(calls), 1)
+        [row] = self.store.list_active(ctx=self.ctx, now=now)
+        self.assertEqual(row["structured_value"]["followup_v1"], envelope)
+        self.assertEqual(row["memory_type"], "fact")
+        self.assertIsNone(row["valid_until"])
 
     def test_tool_requires_current_id_revision_and_matching_followup(self) -> None:
         now = self._now()

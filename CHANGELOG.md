@@ -2,6 +2,12 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-beta.8] - 2026-12-12
+
+- Clarify that ordinary future recheck requests use the single curator lifecycle rather than a parallel plain event written for the manual Bridge tool.
+- Keep the explicit recheck, expected reply ETA, and event start together in the same envelope; preserve protected event handling and the existing compact single-call curator prompt.
+- Add a three-anchor replay regression. Guidance is not proof of live-model compliance; verify with a fresh owner conversation after installing the matching Bridge release. No storage migration or additional model call.
+
 ## [0.2.0-beta.7] - 2026-12-12
 
 - Prefer authorized existing lifecycle facts in curator shortlists, expose their sanitized envelope and revision on owner recall, and require explicit matching ID/revision and envelope for direct tool updates.

@@ -92,7 +92,7 @@ def _prop(desc: str, typ: str = "string", **extra) -> Dict[str, Any]:
 _TOOL_SCHEMAS: List[Dict[str, Any]] = [
     _schema(
         "astakos_remember",
-        "Save or update an explicitly requested atomic memory, never transcripts or secrets. Ordinary pending items and their changes are handled by the automatic curator; do not create a parallel plain fact. For an explicit update of a tracked followup_v1, recall its ID/revision and update that same fact and envelope.",
+        "Save or update an explicitly requested atomic memory, never transcripts or secrets. Ordinary pending items, including an explicit request to check later, are handled by the automatic curator; such a request is not a request to save a separate event or call bridge_create. Do not write a plain fact just to obtain an ID for bridge_create. If the owner explicitly requests a memory write for a pending item, write one memory_type=fact with structured_value.followup_v1 (category, status, stable episode_key, stated check_at, eta, start_at or actual deadline). For an explicit update of a tracked followup_v1, recall its ID/revision and update that same fact and envelope.",
         {
             "content": _prop("Self-contained declarative fact to store."),
             "slot_key": _prop("Optional canonical key (e.g. 'codex.fallback_model') for updates."),
@@ -444,7 +444,10 @@ class AstakosMemoryProvider(MemoryProvider):
         return (
             "# Astakos Memory\n"
             "Structured long-term memory storing curated atomic facts (never raw chat transcripts or secrets). "
-            "Ordinary pending items and their updates are handled by the automatic curator; do not save a parallel plain fact. "
+            "Ordinary pending items and requests to check later are handled by the automatic curator and, when enabled, the Bridge owner policy, not manual bridge_create. "
+            "Do not call astakos_remember or create a plain event merely to obtain a Bridge fact ID. "
+            "If explicitly asked to save the pending item in memory, use one fact with followup_v1; use check_at for recheck, eta for expected reply, start_at for the event, and deadline only for a real hard deadline. "
+            "Never claim a follow-up is enrolled unless Bridge confirms it. "
             "Use `astakos_recall` for active facts, `astakos_remember` for explicit memory requests, "
             "`astakos_merge` to combine fragments safely, `astakos_forget` to retire wrong memories, "
             "and `astakos_history` for expired, superseded or archived memories."
