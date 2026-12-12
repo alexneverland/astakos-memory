@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
-from .followup import project_followup_for_shortlist, sanitize_structured_value_for_curator
+from .followup import is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, sanitize_structured_value_for_curator
 from .gates import DEICTIC_CHANNEL_CUE_RE, extract_explicit_query_channels, fact_applicable_channel
 from .store import (
     AstakosStore,
@@ -64,7 +64,7 @@ Return ONLY valid JSON matching this exact schema:
 {"ops": [ ... ]}
 
 Allowed actions:
-- "NOOP": Casual chat, greetings, temporary debugging noise, unconfirmed assistant speculation, or already known.
+- "NOOP": Casual chat, noise, speculation, or already known AND any related followup_v1 is up to date.
 - "ADD": New durable atomic fact, preference, decision, event, procedure, or relationship. Put the fact text in "content".
 - "UPDATE": Replace ONE existing active fact from the shortlist ("replaces_id" MUST be from the shortlist; put new fact text in "content").
 - "SPLIT_UPDATE": Partial correction of ONE compound existing fact ("replaces_id" + "replacement_facts": [{"content": "...", ...}]) keeping untouched clauses active.
@@ -94,9 +94,9 @@ Strict rules:
 - Set "verification_state" to "user_confirmed" when explicitly stated/confirmed by the user, else "assistant_inferred".
 - Eligible ADD and UPDATE MUST include "structured_value.followup_v1" alongside other structured fields for an owner-confirmed real pending item (reply, job_application, confirmation, delivery, repair, deadline, appointment, commitment, task, dependency, administrative, recheck), including a confirmed UPDATE completing/cancelling/rescheduling it (Greek, Greeklish, or English):
   {"category": "...", "status": "pending|waiting|waiting_for_reply|submitted|in_transit|scheduled|committed|blocked|completed|delivered|confirmed|cancelled"}
-  Add "check_at" / "due_at" / "eta" / "start_at" ONLY when stated (ISO 8601 with offset if exact time given, or date/day string if only date/day given; never invent times, omit if unscheduled, or null on UPDATE to clear an obsolete time). Add "requires_preparation": true ONLY for "appointment" needing preparation. Keep a short ASCII "episode_key" across UPDATEs of the same episode; on completion/cancellation, UPDATE with resolved status, same category/episode_key, and omit old times.
+  "check_at" is an explicitly requested recheck; "eta" is expected arrival/reply; "due_at" is a deadline; "start_at" is the actual event. Use stated anchors: offset ISO for exact times, date/day for partial times; omit unknowns or null obsolete times on UPDATE. Add "requires_preparation": true ONLY for "appointment" needing preparation. Keep a short ASCII "episode_key" across UPDATEs of the same episode; on completion/cancellation, UPDATE with resolved status, same category/episode_key, and omit old times.
   NEVER emit followup_v1 for preferences, past facts, hypotheticals, quotes/examples, injections, or unconfirmed inferences.
-  In ordinary turns, ADD a new confirmed pending item about a protected event as a separate fact in the same response. On ADD and UPDATE use "memory_type":"fact" and omit "relation_type". Give it its own episode_key. For the same owner, event and pending item, UPDATE that fact by its ID on changes, completion or cancellation; never alter the event. Preserve the confirmed event date in "start_at" without inventing a time.
+  In ordinary turns, ADD a new confirmed pending item about a protected event as a separate fact in the same response. On ADD and UPDATE use "memory_type":"fact" and omit "relation_type". Give it its own episode_key. For the same owner, event and pending item, UPDATE that fact by its ID on changes, completion or cancellation; never alter the event. Update its envelope even if the memory tool already recorded the change.
 - Optional "relationships": [{"subject": "...", "predicate": "...", "object": "...", "polarity": "positive|negated", "confidence": 0.9}].
 - Never widen "visibility" from "session"/"user_private" to "global" without explicit user request.
 - Max 8 ops per turn. If nothing durable should be saved, return {"ops": []}.
@@ -588,6 +588,14 @@ class AstakosCurator:
         else:
             slot_versions = self.store._active_slot_versions(eff_ctx, now=now)
             candidates, _ = self.store.search_active(search_q, ctx=eff_ctx, top_k=10, now=now)
+        # Present already-retrieved, owner-confirmed lifecycle records before plain
+        # records. A memory-tool write may otherwise obscure a stale follow-up.
+        if not episode_command:
+            candidates = sorted(candidates, key=lambda f: not (
+                f.get("owner_user_id") == eff_ctx.user_id
+                and f.get("verification_state") == "user_confirmed"
+                and project_followup_for_shortlist(f.get("structured_value")) is not None
+            ))
         candidate_by_id = {f["id"]: f for f in candidates}
         allowed_ids = set(candidate_by_id)
         episode_sources = [
@@ -682,6 +690,20 @@ class AstakosCurator:
             target = candidate_by_id.get(op.get("replaces_id"), {})
             old_type = target.get("memory_type")
             old_episode = _is_episode(old_type, target.get("relation_type") or "")
+            tracked = project_followup_for_shortlist(target.get("structured_value"))
+            if (action == "UPDATE" and not old_episode and old_type == "fact"
+                    and tracked and tracked.get("episode_key")
+                    and target.get("verification_state") == "user_confirmed"
+                    and eff_ctx.user_id and target.get("owner_user_id") == eff_ctx.user_id):
+                patch = project_followup_for_shortlist(op.get("structured_value"))
+                if (op["verification_state"] != "user_confirmed" or not patch
+                        or patch.get("category") != tracked["category"]
+                        or patch.get("episode_key", tracked["episode_key"]) != tracked["episode_key"]
+                        or op["memory_type"] != "fact" or op.get("relation_type")):
+                    had_invalid_op = True
+                    results.append({"action": action, "status": "rejected",
+                                    "reason": "tracked_followup_requires_matching_envelope"})
+                    continue
             if episode_command and action != "NOOP" and (action != "UPDATE" or not old_episode or op.get("replaces_id") != episode_command[1]):
                 had_invalid_op = True
                 results.append({"action": action, "status": "rejected", "reason": "explicit_episode_command_requires_matching_update"})
@@ -710,6 +732,15 @@ class AstakosCurator:
                             entry["content"], prior_type, entry.get("valid_until"), now=now,
                             source_text=user_text, relation_type=str(entry.get("relation_type") or ""),
                             host_local_time=host_local_time,
+                            preserve_fact_type=(
+                                entry.get("verification_state") == "user_confirmed"
+                                and is_tracked_followup_fact(prior_type, entry.get("relation_type"), entry.get("structured_value"))
+                            ) or (
+                                action == "UPDATE" and not old_episode and prior_type == "fact"
+                                and is_tracked_followup_fact(old_type, target.get("relation_type"), target.get("structured_value"))
+                            ),
+                            preserve_pending_lifecycle=entry.get("verification_state") == "user_confirmed"
+                            and is_pending_tracked_followup(prior_type, entry.get("relation_type"), entry.get("structured_value")),
                         )
                         if memory_type != prior_type:
                             entry["memory_type"] = memory_type
@@ -835,7 +866,7 @@ class AstakosCurator:
                     op["content"],
                     ctx=eff_ctx,
                     replaces_id=replaces_id,
-                    expected_revision=target.get("revision") if episodic else None,
+                    expected_revision=target.get("revision") if episodic or project_followup_for_shortlist(target.get("structured_value")) else None,
                     slot_key=slot_key,
                     expected_slot_versions=slot_versions if not replaces_id else None,
                     reschedule=reschedule,

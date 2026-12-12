@@ -234,6 +234,121 @@ class CuratorFollowupV1Tests(unittest.TestCase):
         self.assertEqual(denied["results"][0]["reason"], "unauthorized_or_unknown_target_id")
         self.assertEqual(self.store.list_active(ctx=other, now=now), [])
 
+    def test_plain_tool_memory_does_not_replace_lifecycle_target(self) -> None:
+        now = self._now()
+        text = "Waiting for a supplier reply about the workshop."
+        envelope = {"category": "reply", "status": "waiting_for_reply",
+                    "episode_key": "supplier_reply", "start_at": "2026-12-13"}
+        plain = self.store.add_fact(text, ctx=self.ctx, now=now, source="tool",
+                                    memory_type="temporary_state", visibility="user_private")
+        tracked = self.store.add_fact(text, ctx=self.ctx, now=now, memory_type="fact",
+                                      visibility="user_private", structured_value={"followup_v1": envelope})
+        # The ordinary tool updates its own record first, as in the actual observed path.
+        changed = "The supplier will reply before the workshop, on 2026-12-12 at 16:00. Check at 16:30."
+        tool_result = self.store.update_fact(changed, ctx=self.ctx, now=now,
+                                            replaces_id=plain["id"], source="tool")
+        self.assertEqual(tool_result["status"], "updated", tool_result)
+        updated_envelope = {**envelope, "check_at": "2026-12-12T16:30:00+02:00"}
+        calls = []
+        def judge(system, prompt):
+            calls.append(prompt)
+            self.assertIn("already recorded the change", system)
+            self.assertLess(prompt.index(tracked["id"]), prompt.index(tool_result["id"]))
+            return json.dumps({"ops": [{
+                "action": "UPDATE", "replaces_id": tracked["id"], "content": changed,
+                "memory_type": "fact", "verification_state": "user_confirmed",
+                "structured_value": {"followup_v1": updated_envelope},
+            }]})
+        result = AstakosCurator(self.store, llm_fn=judge).curate_turn(
+            changed, "Noted.", ctx=self.ctx, now=now)
+        self.assertEqual(result["ops_applied"], 1, result)
+        self.assertEqual(len(calls), 1)
+        active = self.store.list_active(ctx=self.ctx, now=now)
+        self.assertEqual(len(active), 2)
+        managed = [r for r in active if "followup_v1" in r["structured_value"]]
+        self.assertEqual(len(managed), 1)
+        self.assertEqual(managed[0]["structured_value"]["followup_v1"], updated_envelope)
+
+    def test_pending_lifecycle_does_not_infer_expiry_from_dated_prose(self) -> None:
+        now = self._now()
+        envelope = {"category": "reply", "status": "waiting_for_reply",
+                    "episode_key": "supplier_reply", "check_at": "2026-12-15T16:30:00+02:00"}
+        text = "The workshop was cancelled on 2026-12-12; waiting for a supplier reply."
+        op = {"action": "ADD", "content": text, "memory_type": "fact",
+              "verification_state": "user_confirmed", "structured_value": {"followup_v1": envelope}}
+        result = AstakosCurator(self.store, llm_fn=lambda *_: json.dumps({"ops": [op]})).curate_turn(
+            text, "Noted.", ctx=self.ctx, now=now)
+        self.assertEqual(result["ops_applied"], 1, result)
+        [row] = self.store.list_active(ctx=self.ctx, now=now)
+        self.assertEqual(row["memory_type"], "fact")
+        self.assertIsNone(row["valid_until"])
+        self.assertEqual(row["structured_value"]["followup_v1"], envelope)
+
+    def test_tool_requires_current_id_revision_and_matching_followup(self) -> None:
+        now = self._now()
+        envelope = {"category": "reply", "status": "waiting_for_reply",
+                    "episode_key": "supplier_reply", "check_at": "2026-12-12T16:30:00+02:00"}
+        tracked = self.store.add_fact("Waiting for a supplier reply.", ctx=self.ctx, now=now,
+                                      visibility="user_private", slot_key="supplier.reply",
+                                      structured_value={"followup_v1": envelope})
+        target = tracked["id"]
+        for kwargs in (
+            {"replaces_id": target},
+            {"replaces_id": target, "expected_revision": 1},
+            {"slot_key": "supplier.reply", "structured_value": {"followup_v1": envelope}},
+            {"replaces_id": target, "expected_revision": 1, "structured_value": {
+                "followup_v1": {**envelope, "episode_key": "other_reply", "status": "confirmed"}}},
+        ):
+            result = self.store.update_fact("The supplier replied.", ctx=self.ctx, now=now,
+                                            source="tool", **kwargs)
+            self.assertEqual((result["status"], result["reason"]),
+                             ("rejected", "tracked_followup_requires_revision_and_envelope"))
+        # Explicit cancellation is still a non-episodic lifecycle update, even if
+        # generic transient-state inference sees the dated word "cancelled".
+        resolved = self.store.update_fact(
+            "The supplier reply was cancelled on 2026-12-12.", ctx=self.ctx, now=now,
+            replaces_id=target, expected_revision=1, source="tool",
+            structured_value={"followup_v1": {**envelope, "status": "cancelled"}},
+        )
+        self.assertEqual(resolved["status"], "updated", resolved)
+        [row] = self.store.list_active(ctx=self.ctx, now=now)
+        self.assertEqual(row["memory_type"], "fact")
+        self.assertEqual(row["structured_value"]["followup_v1"],
+                         {"category": "reply", "status": "cancelled", "episode_key": "supplier_reply"})
+        self.assertIsNotNone(row["valid_until"])
+        other = replace(self.ctx, user_id="other-owner", session_id="s2")
+        denied = self.store.update_fact("Reply confirmed.", ctx=other, now=now,
+            replaces_id=row["id"], expected_revision=row["revision"], source="tool",
+            structured_value={"followup_v1": {**envelope, "status": "confirmed"}})
+        self.assertEqual(denied["status"], "rejected")
+
+    def test_identical_episode_key_requires_update_without_cross_owner_dedup(self) -> None:
+        now = self._now()
+        envelope = {"category": "reply", "status": "waiting_for_reply", "episode_key": "supplier_reply"}
+        kwargs = {"structured_value": {"followup_v1": envelope}, "visibility": "user_private", "now": now}
+        first = self.store.add_fact("Waiting for a supplier reply.", ctx=self.ctx, **kwargs)
+        repeat = self.store.add_fact("Waiting for a supplier reply.", ctx=self.ctx, **kwargs)
+        self.assertEqual(repeat, {"status": "noop_duplicate", "id": first["id"]})
+        changed = self.store.add_fact("Supplier reply expected later.", ctx=self.ctx, **kwargs)
+        self.assertEqual((changed["status"], changed["existing_id"]),
+                         ("conflict_active_followup_episode", first["id"]))
+        other = replace(self.ctx, user_id="other-owner", session_id="s2")
+        separate = self.store.add_fact("Waiting for a supplier reply.", ctx=other, **kwargs)
+        self.assertEqual(separate["status"], "added")
+        self.assertNotEqual(separate["id"], first["id"])
+
+    def test_curator_cannot_update_tracked_prose_without_envelope(self) -> None:
+        now = self._now()
+        tracked = self.store.add_fact("Waiting for a supplier reply.", ctx=self.ctx, now=now,
+            structured_value={"followup_v1": {"category": "reply", "status": "waiting_for_reply",
+                                                "episode_key": "supplier_reply"}})
+        op = {"action": "UPDATE", "replaces_id": tracked["id"], "content": "The supplier replied."}
+        result = AstakosCurator(self.store, llm_fn=lambda *_: json.dumps({"ops": [op]})).curate_turn(
+            op["content"], "Noted.", ctx=self.ctx, now=now)
+        self.assertEqual(result["results"][0]["reason"], "tracked_followup_requires_matching_envelope")
+        [row] = self.store.list_active(ctx=self.ctx, now=now)
+        self.assertEqual(row["id"], tracked["id"])
+
     def test_followup_add_retains_protected_event_channel_and_visibility(self) -> None:
         now = self._now()
         event = self.store.add_fact(

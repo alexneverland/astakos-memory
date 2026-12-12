@@ -87,7 +87,7 @@ class CuratorChannelPolicyTests(unittest.TestCase):
                 return json.dumps({
                     "ops": [{
                         "action": "ADD",
-                        "content": "Αύριο 2026-12-11 στις 10:00 υπάρχει ραντεβού.",
+                        "content": f"Αύριο {(datetime.now().astimezone().date() + timedelta(days=1)).isoformat()} στις 10:00 υπάρχει ραντεβού.",
                         "entity": "Ραντεβού",
                         "attribute": "schedule",
                         "memory_type": "event",
@@ -113,7 +113,7 @@ class CuratorChannelPolicyTests(unittest.TestCase):
                 return json.dumps({
                     "ops": [{
                         "action": "ADD",
-                        "content": "Αύριο 2026-12-11 υπάρχει προγραμματισμένο ραντεβού (avrio rantevou).",
+                        "content": f"Αύριο {(datetime.now().astimezone().date() + timedelta(days=1)).isoformat()} υπάρχει προγραμματισμένο ραντεβού (avrio rantevou).",
                         "entity": "Ραντεβού",
                         "attribute": "schedule",
                         "memory_type": "event",
@@ -662,7 +662,7 @@ class CrossChannelEndToEndIntegrationTests(unittest.TestCase):
                 return json.dumps({
                     "ops": [{
                         "action": "ADD",
-                        "content": "Αύριο 2026-12-11 στις 10:00 υπάρχει ραντεβού (Desktop).",
+                        "content": f"Αύριο {(datetime.now().astimezone().date() + timedelta(days=1)).isoformat()} στις 10:00 υπάρχει ραντεβού (Desktop).",
                         "entity": "Ραντεβού-MM",
                         "attribute": "schedule",
                         "memory_type": "event",

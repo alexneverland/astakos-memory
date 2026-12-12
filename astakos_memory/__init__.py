@@ -22,6 +22,7 @@ from .authz import (
 from .curator import AstakosCurator, CuratorConfig, LLMCallable
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
 from .gates import select_prefetch_facts
+from .followup import is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist
 from .store import AstakosStore, _expiry_is_current, _utc_now
 from .text_norm import contains_secret, memory_validity, redact_secrets, should_skip_prefetch
 
@@ -91,7 +92,7 @@ def _prop(desc: str, typ: str = "string", **extra) -> Dict[str, Any]:
 _TOOL_SCHEMAS: List[Dict[str, Any]] = [
     _schema(
         "astakos_remember",
-        "Save or update a structured atomic fact in long-term memory (never raw transcripts or secrets).",
+        "Save or update an explicitly requested atomic memory, never transcripts or secrets. Ordinary pending items and their changes are handled by the automatic curator; do not create a parallel plain fact. For an explicit update of a tracked followup_v1, recall its ID/revision and update that same fact and envelope.",
         {
             "content": _prop("Self-contained declarative fact to store."),
             "slot_key": _prop("Optional canonical key (e.g. 'codex.fallback_model') for updates."),
@@ -105,7 +106,7 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "importance": _prop("Importance 0.0-1.0 (default 0.8).", "number"),
             "replaces_id": _prop("Optional ID of an older active fact superseded by this update."),
             "expected_revision": _prop("Optional positive revision guard for an explicit replaces_id.", "integer", minimum=1),
-            "structured_value": _prop("Optional JSON object. UPDATE recursively patches object fields; arrays are replaced as a whole.", "object"),
+            "structured_value": _prop("Optional JSON object. UPDATE recursively patches fields; arrays replace. For an existing followup_v1 keep its category and episode_key, update status and stated schedule fields; never invent times.", "object"),
             "replace_structured_value": _prop("For explicit UPDATE only: replace the entire structured_value object instead of patching it.", "boolean"),
         },
         ("content",),
@@ -443,7 +444,8 @@ class AstakosMemoryProvider(MemoryProvider):
         return (
             "# Astakos Memory\n"
             "Structured long-term memory storing curated atomic facts (never raw chat transcripts or secrets). "
-            "Use `astakos_recall` for active facts, `astakos_remember` for durable facts/updates, "
+            "Ordinary pending items and their updates are handled by the automatic curator; do not save a parallel plain fact. "
+            "Use `astakos_recall` for active facts, `astakos_remember` for explicit memory requests, "
             "`astakos_merge` to combine fragments safely, `astakos_forget` to retire wrong memories, "
             "and `astakos_history` for expired, superseded or archived memories."
         )
@@ -546,6 +548,13 @@ class AstakosMemoryProvider(MemoryProvider):
             if vis != "global":
                 tags.append(f"vis={vis}")
             lines.append(f"  [{ts}] ({', '.join(tags)}) {f['content']}")
+            if tctx.user_id and f.get("owner_user_id") == tctx.user_id and f.get("verification_state") == "user_confirmed":
+                followup = project_followup_for_shortlist(f.get("structured_value"))
+                if followup is not None:
+                    lines.append("    " + json.dumps(
+                        {"id": f["id"], "revision": f.get("revision", 1), "followup_v1": followup},
+                        ensure_ascii=False, separators=(",", ":"),
+                    ))
         return "\n".join(lines)
 
     def sync_turn(
@@ -686,7 +695,11 @@ class AstakosMemoryProvider(MemoryProvider):
             req_vis = normalize_visibility(args.get("visibility"), args.get("scope") or self._default_visibility)
             mtype = str(args.get("memory_type") or "fact").strip().lower()
             try:
-                mtype, until = memory_validity(content, mtype, args.get("valid_until"))
+                mtype, until = memory_validity(
+                    content, mtype, args.get("valid_until"),
+                    preserve_fact_type=is_tracked_followup_fact(mtype, "", args.get("structured_value")),
+                    preserve_pending_lifecycle=is_pending_tracked_followup(mtype, "", args.get("structured_value")),
+                )
             except (ValueError, TypeError, OverflowError):
                 return json.dumps({"status": "rejected", "reason": "invalid_valid_until"})
             common = dict(
@@ -760,6 +773,12 @@ class AstakosMemoryProvider(MemoryProvider):
                 }
                 for r in picked
             ]
+            for row, fact in zip(clean_rows, picked):
+                if tctx.user_id and fact.get("owner_user_id") == tctx.user_id and fact.get("verification_state") == "user_confirmed":
+                    followup = project_followup_for_shortlist(fact.get("structured_value"))
+                    if followup is not None:
+                        row["followup_v1"] = followup
+                        row["memory_type"] = fact["memory_type"]
             return json.dumps({"results": clean_rows, "count": len(clean_rows)}, ensure_ascii=False)
 
         if tool_name == "astakos_forget":

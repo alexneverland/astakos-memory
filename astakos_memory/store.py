@@ -29,7 +29,7 @@ from .authz import (
     sql_retrieval_filter,
 )
 from .embedder import Embedder
-from .followup import reconcile_followup_patch
+from .followup import is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
     build_phonetic_vocab_from_texts,
     contains_secret,
@@ -953,6 +953,8 @@ class AstakosStore:
         try:
             mtype, valid_until = memory_validity(
                 clean, mtype, valid_until, now=now, relation_type=relation_type, host_local_time=host_local_time,
+                preserve_fact_type=verification_state == "user_confirmed" and is_tracked_followup_fact(mtype, relation_type, struct_val),
+                preserve_pending_lifecycle=verification_state == "user_confirmed" and is_pending_tracked_followup(mtype, relation_type, struct_val),
             )
         except (ValueError, TypeError, OverflowError):
             return {"status": "rejected", "reason": "invalid_valid_until"}
@@ -969,6 +971,11 @@ class AstakosStore:
         slot_key = slot_key.strip()
         canonical_slot = bool(slot_key and mtype not in _MULTI_VALUE_TYPES
                               and relation_type.strip() not in _EPISODIC_RELATION_TYPES)
+        incoming_followup = (
+            project_followup_for_shortlist(struct_val)
+            if eff_owner and vstate == "user_confirmed" and is_tracked_followup_fact(mtype, relation_type, struct_val)
+            else None
+        )
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
             clause, params = sql_read_filter(eff_ctx, alias="")
@@ -1009,6 +1016,18 @@ class AstakosStore:
                             return {"status": "rejected", "reason": "expired_slot_mutation_denied"}
                         expired_slot_ids.append(old["id"])
                     continue
+                if incoming_followup and old.get("verification_state") == "user_confirmed" and is_tracked_followup_fact(
+                    old.get("memory_type"), old.get("relation_type"), old.get("structured_value")
+                ):
+                    old_followup = project_followup_for_shortlist(old["structured_value"])
+                    if (old_followup["category"], old_followup["episode_key"]) == (
+                            incoming_followup["category"], incoming_followup["episode_key"]):
+                        if not (is_exact and (not slot_key or not old["slot_key"] or same_slot)):
+                            # Identity is exact and already scope-filtered. Never guess a
+                            # new episode or silently convert a rejected ADD to UPDATE.
+                            return {"status": "conflict_active_followup_episode",
+                                    "existing_id": old["id"], "existing_revision": old["revision"],
+                                    "reason": "followup_episode_requires_update"}
                 same_model = str(old.get("embed_model") or "") == emb_model
                 sim = (
                     float(vec @ old["_vec"])
@@ -1314,6 +1333,17 @@ class AstakosStore:
 
             primary = targets[0]
             old_struct = primary.get("structured_value") or {}
+            tracked = project_followup_for_shortlist(old_struct)
+            if (source == "tool" and primary.get("verification_state") == "user_confirmed"
+                    and is_tracked_followup_fact(primary.get("memory_type"), primary.get("relation_type"), old_struct)):
+                # The tool must explicitly address the current tracked item; a
+                # generic content/slot write must not leave stale lifecycle data.
+                patch = sanitize_followup_v1(struct_val.get("followup_v1"), allow_null_schedule=True)
+                if (not replaces_id or expected_revision is None or replace_structured_value
+                        or not patch or patch.get("category") != tracked["category"]
+                        or patch.get("episode_key") != tracked["episode_key"]
+                        or (memory_type and memory_type != "fact") or relation_type):
+                    return {"status": "rejected", "reason": "tracked_followup_requires_revision_and_envelope"}
             if not isinstance(old_struct, dict) and not replace_structured_value:
                 return {"status": "rejected", "reason": "invalid_existing_structured_value"}
             eff_struct = struct_val if replace_structured_value else _patch_structured(old_struct, struct_val)
@@ -1337,6 +1367,10 @@ class AstakosStore:
                 eff_mtype, eff_until = memory_validity(
                     clean, eff_mtype, valid_until, now=now, relation_type=eff_relation,
                     host_local_time=host_local_time,
+                    preserve_fact_type=not old_episode and vstate == "user_confirmed"
+                    and is_tracked_followup_fact(eff_mtype, eff_relation, eff_struct),
+                    preserve_pending_lifecycle=not old_episode and vstate == "user_confirmed"
+                    and is_pending_tracked_followup(eff_mtype, eff_relation, eff_struct),
                 )
                 episode = old_episode or _is_episode(eff_mtype, eff_relation)
                 if episode:
