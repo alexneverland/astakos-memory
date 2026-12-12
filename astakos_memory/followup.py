@@ -273,6 +273,20 @@ def project_followup_for_shortlist(structured_value: Any) -> Optional[Dict[str, 
     return sanitize_followup_v1(raw_fv)
 
 
+def is_tracked_followup_fact(memory_type: Any, relation_type: Any, structured_value: Any) -> bool:
+    """A dedicated lifecycle fact, not a protected event or temporary episode."""
+    if memory_type != "fact" or relation_type:
+        return False
+    envelope = project_followup_for_shortlist(structured_value)
+    return bool(envelope and envelope.get("episode_key"))
+
+
+def is_pending_tracked_followup(memory_type: Any, relation_type: Any, structured_value: Any) -> bool:
+    if not is_tracked_followup_fact(memory_type, relation_type, structured_value):
+        return False
+    return project_followup_for_shortlist(structured_value)["status"] in FOLLOWUP_PENDING
+
+
 def _strip_schedule_keys(mapping: Dict[str, Any]) -> None:
     for key in FOLLOWUP_ALL_SCHEDULE_KEYS:
         mapping.pop(key, None)

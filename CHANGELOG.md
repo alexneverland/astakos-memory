@@ -2,6 +2,12 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-beta.7] - 2026-12-12
+
+- Prefer authorized existing lifecycle facts in curator shortlists, expose their sanitized envelope and revision on owner recall, and require explicit matching ID/revision and envelope for direct tool updates.
+- Guard repeated structured episode identities, preserve dedicated lifecycle fact types on cancellation, and avoid inferring premature expiry for pending lifecycle facts from dated transient prose. No storage schema change or extra model call.
+- Distinguish expected arrival/reply, explicit rechecks, deadlines and event anchors. Add synthetic regression coverage; real curator inference remains unverified.
+
 ## [0.2.0-beta.6] — 2026-12-11
 
 - Require `followup_v1` for eligible curator ADD/UPDATE output. In ordinary turns, keep a new confirmed pending item about a protected event in its own fact and update that fact through closure.

@@ -203,7 +203,7 @@ def _memory_day(text: str, today: date) -> Optional[date]:
 def memory_validity(
     content: str, memory_type: str, valid_until: Optional[str], *,
     now: Optional[datetime] = None, source_text: str = "", relation_type: str = "",
-    host_local_time: bool = False,
+    host_local_time: bool = False, preserve_fact_type: bool = False, preserve_pending_lifecycle: bool = False,
 ) -> Tuple[str, Optional[str]]:
     """Return a write type and UTC expiry for a day-bound observation or temporary state."""
     local = now if now is not None else datetime.now()
@@ -219,10 +219,10 @@ def memory_validity(
     is_temporary = memory_type == "temporary_state" or relation_type.strip().lower() == "temporary_state"
     if state and day is not None and memory_type in {"fact", "temporary_state"}:
         is_temporary = True
-    if is_temporary:
+    if is_temporary and not (preserve_fact_type and memory_type == "fact" and not relation_type.strip()):
         memory_type = "temporary_state"
     inferred_until = None
-    if (day is not None and (is_temporary or memory_type == "event")) or (is_temporary and valid_until is None):
+    if not preserve_pending_lifecycle and ((day is not None and (is_temporary or memory_type == "event")) or (is_temporary and valid_until is None)):
         boundary = datetime.combine((day or local.date()) + timedelta(days=1), time.min, tzinfo=tz)
         inferred_until = boundary.astimezone(timezone.utc)
     explicit = None

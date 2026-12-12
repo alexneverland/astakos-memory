@@ -271,6 +271,26 @@ class AstakosMemoryUnitTests(unittest.TestCase):
         finally:
             provider.shutdown()
 
+    def test_recall_exposes_only_authorized_followup_projection(self) -> None:
+        provider = AstakosMemoryProvider()
+        provider.initialize("dry-run", hermes_home=str(self.tmp), db_path=str(self.tmp / "provider.db"),
+                            user_id="synthetic-owner", embedder=self.embedder)
+        try:
+            envelope = {"category": "reply", "status": "pending", "episode_key": "supplier_reply"}
+            record = json.loads(provider.handle_tool_call("astakos_remember", {
+                "content": "Waiting for a reply from Atlas supplier.",
+                "visibility": "user_private", "structured_value": {"followup_v1": envelope, "other": "unrelated"},
+            }))
+            self.assertEqual(record["status"], "added", record)
+            response = json.loads(provider.handle_tool_call("astakos_recall", {"query": "Atlas supplier reply"}))
+            row = next(r for r in response["results"] if r["id"] == record["id"])
+            self.assertEqual(row["followup_v1"], envelope)
+            self.assertEqual(row["revision"], 1)
+            self.assertNotIn("other", row)
+            self.assertNotIn("structured_value", row)
+        finally:
+            provider.shutdown()
+
     def test_soft_archive_protects_vip_and_recalled_facts(self) -> None:
         old_dt = datetime.now(timezone.utc) - timedelta(days=45)
         low_unrecalled = self.store.add_fact(
