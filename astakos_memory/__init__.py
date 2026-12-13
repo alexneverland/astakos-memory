@@ -20,6 +20,7 @@ from .authz import (
     resolve_verified_channel,
 )
 from .curator import AstakosCurator, CuratorConfig, LLMCallable
+from .reminder_context import resolve_reminder_reference
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
 from .gates import select_prefetch_facts
 from .followup import is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist
@@ -570,7 +571,6 @@ class AstakosMemoryProvider(MemoryProvider):
         turn_author: Any = _UNSET,
     ) -> None:
         """Runs serialized inside Hermes's MemoryManager worker (no unbounded ad-hoc threads)."""
-        del messages
         raw_user = str(user_content or "")
         raw_asst = str(assistant_content or "")
         turn_has_secret = contains_secret(raw_user) or contains_secret(raw_asst)
@@ -594,7 +594,17 @@ class AstakosMemoryProvider(MemoryProvider):
                 if tctx.user_id:
                     self._last_session_user[sess_key] = tctx.user_id
                 curator = self._curator
+                # Only a current, explicitly authenticated linked Telegram DM
+                # can resolve a delivered Bridge receipt. Never use group or
+                # unverified history, even if it happens to contain the text.
+                actor = str(author.get("id") or "").strip() if isinstance(author, dict) and not author.get("is_bot") else ""
+                linked_actor = bool(actor and self._owner_links.get("telegram", {}).get(actor) == tctx.user_id)
+                home = self._hermes_home
             try:
+                reminder = None
+                if linked_actor and not turn_has_secret:
+                    reminder = resolve_reminder_reference(home, tctx, actor=actor, messages=messages,
+                                                         user=raw_user, assistant=raw_asst)
                 result = curator.curate_turn(
                     user_content,
                     assistant_content,
@@ -602,6 +612,7 @@ class AstakosMemoryProvider(MemoryProvider):
                     origin_channel=tctx.origin_channel,
                     default_scope=self._default_visibility,
                     previous_assistant_text=prev_asst,
+                    **({"reminder_reference": reminder} if reminder is not None else {}),
                 )
             except Exception as exc:
                 logger.warning("Astakos sync_turn error: %s", type(exc).__name__)

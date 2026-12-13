@@ -336,7 +336,7 @@ def should_skip_prefetch(query: str) -> bool:
     return False
 
 
-def should_skip_curate(user_text: str, *, assistant_text: str = "") -> bool:
+def should_skip_curate(user_text: str, *, assistant_text: str = "", has_reminder_reference: bool = False) -> bool:
     """True when user turn carries no durable factual signal (allows short confirmations with assistant context)."""
     stripped = (user_text or "").strip()
     if not stripped or stripped.startswith("/"):
@@ -344,6 +344,10 @@ def should_skip_curate(user_text: str, *, assistant_text: str = "") -> bool:
     if len(stripped) > 4500 or _TOOL_OUTPUT_NOISE_RE.search(stripped):
         return True
     folded = fold_greek(stripped)
+    # A verified reminder reference makes even a terse reply potentially
+    # meaningful. This is structural context, not intent classification.
+    if has_reminder_reference:
+        return False
     # Short confirmations are NOT skipped when substantive assistant context exists!
     if looks_like_short_confirmation(stripped) and len((assistant_text or "").strip()) >= 20:
         return False

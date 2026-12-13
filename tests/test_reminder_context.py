@@ -1,0 +1,190 @@
+"""Synthetic tests for receipt-scoped, semantic follow-up response context."""
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import json
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from astakos_memory import AstakosMemoryProvider
+from astakos_memory.authz import AccessContext, canonical_profile_id
+from astakos_memory.embedder import HashEmbedder
+from astakos_memory.reminder_context import (
+    ReminderReference, adjacent_assistant_message, resolve_reminder_reference,
+)
+
+NOTICE = "Astakos · Did you finish the test equipment check?"
+USER = "All sorted, thanks."
+ANSWER = "The equipment check is complete."
+ACTOR = "555000111"
+KEY = f"agent:main:telegram:dm:{ACTOR}"
+
+
+def transcript(user=USER, answer=ANSWER, notice=NOTICE):
+    return [{"role": "assistant", "content": notice},
+            {"role": "user", "content": user},
+            {"role": "assistant", "content": answer}]
+
+
+class ReceiptContextTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.now = datetime.now(timezone.utc)
+        self.ctx = AccessContext(profile_id=canonical_profile_id(self.home),
+                                 user_id="owner-a", session_id="test-session",
+                                 gateway_session_key=KEY, origin_channel="telegram",
+                                 verified_channel="telegram")
+        self.db = self.home / "plugin-data/astakos-followup-bridge/bridge.db"
+        self.db.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.executescript("""
+            CREATE TABLE followups (
+              id TEXT, profile_id TEXT, owner_user_id TEXT, delivery_channel TEXT,
+              visibility TEXT, applicable_channel TEXT, bound_fact_id TEXT,
+              bound_revision INTEGER, last_sent_fact_id TEXT, last_sent_revision INTEGER,
+              status TEXT, last_sent_at_utc TEXT, last_sent_summary TEXT, last_sent_msg_id TEXT
+            );
+            CREATE TABLE delivery_attempts (
+              followup_id TEXT, target_channel TEXT, target_recipient TEXT, status TEXT,
+              message_id TEXT, bound_fact_id TEXT, bound_revision INTEGER, finished_at_utc TEXT
+            );
+            """)
+        self.memory_dir = self.home / "astakos_memory"
+        self.memory_dir.mkdir()
+        (self.memory_dir / "owner-links.json").write_text(
+            json.dumps({"telegram": {ACTOR: "owner-a"}}), encoding="utf-8")
+        self.calls = []
+        self.ops = []
+        self.provider = AstakosMemoryProvider()
+        self.addCleanup(self.provider.shutdown)
+        def model(system, prompt):
+            self.calls.append(prompt)
+            return json.dumps({"ops": self.ops})
+        self.provider.initialize("test-session", hermes_home=str(self.home),
+                                 platform="telegram", gateway_session_key=KEY,
+                                 is_multiplexed=True, embedder=HashEmbedder(), llm_fn=model)
+        self.store = self.provider._store
+        self.fact_id = self.add_fact("equipment-check")
+        self.other_id = self.add_fact("unrelated-order")
+        self.seed_receipt(self.fact_id)
+
+    def add_fact(self, episode):
+        return self.store.add_fact(
+            f"Pending synthetic {episode}.", ctx=self.ctx, visibility="user_private",
+            verification_state="user_confirmed", memory_type="fact",
+            structured_value={"followup_v1": {"category": "task", "status": "pending",
+                                             "episode_key": episode}}, now=self.now)["id"]
+
+    def seed_receipt(self, fact_id, *, ident="followup-1", owner="owner-a",
+                     message=NOTICE, recipient="telegram:"+ACTOR, age=2, rev=1,
+                     status="sent", profile=None):
+        sent = (self.now - timedelta(minutes=age)).isoformat()
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("INSERT INTO followups VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (ident, profile or self.ctx.profile_id, owner, "telegram", "user_private",
+                       None, fact_id, rev, fact_id, rev, "active", sent, message, "100"))
+            c.execute("INSERT INTO delivery_attempts VALUES (?,?,?,?,?,?,?,?)",
+                      (ident, "telegram", recipient, status, "100", fact_id, rev, sent))
+
+    def resolve(self, *, ctx=None, actor=ACTOR, messages=None, user=USER, answer=ANSWER, now=None):
+        return resolve_reminder_reference(
+            self.home, ctx or self.ctx, actor=actor,
+            messages=transcript(user, answer) if messages is None else messages,
+            user=user, assistant=answer, now=now or self.now)
+
+    def op(self, fact_id, episode, status="completed"):
+        return {"action": "UPDATE", "replaces_id": fact_id,
+                "content": "The synthetic check has been confirmed complete.",
+                "memory_type": "fact", "verification_state": "user_confirmed",
+                "structured_value": {"followup_v1": {"category": "task",
+                                     "episode_key": episode, "status": status}}}
+
+    def run_turn(self, user=USER, answer=ANSWER):
+        self.provider.on_turn_start(1, user, author_id=ACTOR, platform="telegram")
+        self.provider.sync_turn(user, answer, session_id="test-session",
+                                messages=transcript(user, answer), turn_author={"id": ACTOR})
+
+    def test_exact_receipt_and_provider_sync_one_call(self):
+        self.assertEqual(self.resolve(), ReminderReference(self.fact_id, 1, NOTICE))
+        # Simulate the original failure: normal semantic retrieval doesn't return
+        # the pending source for an underspecified user reply.
+        self.ops = [self.op(self.fact_id, "equipment-check")]
+        with patch.object(self.store, "search_active", return_value=([], USER)):
+            self.run_turn()
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("Verified delivery reference: " + self.fact_id, self.calls[0])
+        self.assertIn(NOTICE, self.calls[0])
+        active = self.store.list_active(ctx=self.ctx)
+        by_episode = {r["structured_value"]["followup_v1"]["episode_key"]:
+                      r["structured_value"]["followup_v1"]["status"] for r in active}
+        self.assertEqual(by_episode, {"equipment-check": "completed", "unrelated-order": "pending"})
+
+    def test_ambiguous_intent_can_noop_without_writes(self):
+        self.run_turn("?", "Could you clarify?")
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("If uncertain, NOOP", self.calls[0])
+        self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+
+    def test_wrong_target_rejected_even_when_retrieved(self):
+        self.ops = [self.op(self.other_id, "unrelated-order")]
+        other = self.store._active_fact_by_id(self.other_id, self.ctx)
+        with patch.object(self.store, "search_active", return_value=([other], USER)):
+            self.run_turn()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
+        self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+
+    def test_receipt_is_not_authorization(self):
+        for ctx, actor in (
+            (replace(self.ctx, user_id="other-owner"), ACTOR),
+            (replace(self.ctx, profile_id="other-profile"), ACTOR),
+            (replace(self.ctx, gateway_session_key=KEY.replace(":dm:", ":group:")), ACTOR),
+            (replace(self.ctx, verified_channel=None), ACTOR),
+            (self.ctx, "999000222"),
+        ):
+            with self.subTest(ctx=ctx, actor=actor):
+                self.assertIsNone(self.resolve(ctx=ctx, actor=actor))
+        self.assertIsNone(self.resolve(now=self.now + timedelta(days=2)))
+        self.assertIsNone(self.resolve(messages=transcript(notice="Different notice.")))
+        self.assertIsNone(self.resolve(messages=[{"role":"user","content":NOTICE}, *transcript()[1:]]))
+
+    def test_batch_and_stale_or_failed_receipt(self):
+        self.seed_receipt(self.other_id, ident="followup-2")
+        self.assertIsNone(self.resolve())
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("DELETE FROM followups WHERE id='followup-2'")
+            c.execute("DELETE FROM delivery_attempts WHERE followup_id='followup-2'")
+            c.execute("UPDATE followups SET bound_revision=2")
+        self.assertIsNone(self.resolve())
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE followups SET bound_revision=1")
+            c.execute("UPDATE delivery_attempts SET status='uncertain_sent'")
+        self.assertIsNone(self.resolve())
+
+    def test_missing_database_does_not_create_file(self):
+        self.db.unlink()
+        self.assertIsNone(self.resolve())
+        self.assertFalse(self.db.exists())
+
+    def test_current_fact_revision_rechecked(self):
+        self.ops = []
+        curator = self.provider._curator
+        with patch.object(self.store, "_active_fact_by_id",
+                          return_value=None):
+            curator.curate_turn(USER, ANSWER, ctx=self.ctx, now=self.now,
+                                reminder_reference=ReminderReference(self.fact_id, 1, NOTICE))
+        self.assertEqual(len(self.calls), 1)
+        self.assertNotIn("Verified delivery reference:", self.calls[0])
+
+    def test_incomplete_or_untrusted_history(self):
+        self.assertEqual(adjacent_assistant_message(transcript(), USER, ANSWER), NOTICE)
+        self.assertFalse(adjacent_assistant_message(transcript(), "Different", ANSWER))
+        self.assertFalse(adjacent_assistant_message(transcript(), USER, "Different"))
+        self.assertFalse(adjacent_assistant_message(transcript(notice="x"*240), USER, ANSWER))
+        self.assertFalse(adjacent_assistant_message(
+            [{"role":"assistant","content":NOTICE,"tool_calls":[{}]}, *transcript()[1:]], USER, ANSWER))
