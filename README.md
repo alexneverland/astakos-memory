@@ -21,7 +21,7 @@ Astakos Memory is also the knowledge layer for [Astakos Follow-up Bridge](https:
 
 Memory works independently; the Bridge is optional. Both projects are independent community pre-releases, not official Hermes Marketplace listings.
 
-- [Latest pre-release](https://github.com/alexneverland/astakos-memory/releases/tag/v0.2.0-beta.8)
+- [Latest pre-release](https://github.com/alexneverland/astakos-memory/releases/tag/v0.2.0-beta.9)
 - [Install and configure](docs/INSTALLATION.md)
 - [Privacy and security](docs/PRIVACY-AND-SECURITY.md)
 
@@ -169,7 +169,7 @@ First-turn memory injection runs **entirely locally** with zero LLM calls:
 1. Start from the released source and follow the [installation prerequisites](docs/INSTALLATION.md). Use the actual Hermes Python environment; the standalone source installer copies plugin files but does not install dependencies.
 
    ```bash
-   git clone --branch v0.2.0-beta.8 https://github.com/alexneverland/astakos-memory.git
+   git clone --branch v0.2.0-beta.9 https://github.com/alexneverland/astakos-memory.git
    cd astakos-memory
    ```
 
@@ -201,7 +201,8 @@ Astakos Memory lets you configure any auxiliary LLM provider and model supported
   "allow_fallback": false,
   "model_name": "sentence-transformers/paraphrase-multilingual-mpnet-base-v2",
   "local_files_only": true,
-  "use_sqlite_vec": false
+  "use_sqlite_vec": false,
+  "show_recall_notification": false
 }
 ```
 

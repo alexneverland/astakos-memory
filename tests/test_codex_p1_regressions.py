@@ -1186,6 +1186,7 @@ class CodexP1RegressionTests(unittest.TestCase):
         try:
             pv_mux.initialize(
                 "shared-room",
+                show_recall_notification=True,
                 hermes_home=str(self.hermes_home),
                 db_path=str(self.db_path),
                 platform="telegram",

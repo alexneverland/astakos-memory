@@ -190,6 +190,7 @@ class AstakosMemoryProvider(MemoryProvider):
         self._owner_links: Dict[str, Dict[str, str]] = {}
         self._linked_owners: set[str] = set()
         self._default_visibility: str = "global"
+        self._show_recall_notification = False
         self._last_recall_status: Optional[RecallStatus] = None
         self._turn_slot_var: contextvars.ContextVar[Optional[_TurnSlot]] = contextvars.ContextVar(
             f"astakos_turn_slot_{id(self)}",
@@ -253,6 +254,8 @@ class AstakosMemoryProvider(MemoryProvider):
                 file_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
             except Exception:
                 file_cfg = {}
+
+        self._show_recall_notification = kwargs.get("show_recall_notification", file_cfg.get("show_recall_notification", False)) is True
 
         links_file = home_path / "astakos_memory" / "owner-links.json"
         try:
@@ -416,6 +419,7 @@ class AstakosMemoryProvider(MemoryProvider):
             {"key": "allow_fallback", "description": "Allow fallback LLM providers on outage", "default": False, "type": "boolean"},
             {"key": "local_files_only", "description": "Use local cached MPNet ONNX only", "default": True, "type": "boolean"},
             {"key": "use_sqlite_vec", "description": "Optional sqlite-vec index", "default": False, "type": "boolean"},
+            {"key": "show_recall_notification", "description": "Show routine recall count notifications", "default": False, "type": "boolean"},
         ]
 
     def save_config(self, values: Dict[str, Any], hermes_home: str) -> None:
@@ -455,6 +459,8 @@ class AstakosMemoryProvider(MemoryProvider):
         )
 
     def recall_status(self) -> Optional[RecallStatus]:
+        if not self._show_recall_notification:
+            return None
         slot = self._turn_slot_var.get()
         if slot is not None:
             return slot.recall_status
@@ -533,6 +539,7 @@ class AstakosMemoryProvider(MemoryProvider):
 
         self._store.mark_recalled([f["id"] for f in selected], ctx=tctx)
         status = RecallStatus("Astakos Memory", len(selected), glyph="🦞")
+        logger.info("Astakos Memory recalled %d memories", len(selected))
         if slot is not None:
             slot.recall_status = status
         elif not tctx.is_multiplexed:
