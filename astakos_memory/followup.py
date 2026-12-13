@@ -157,6 +157,27 @@ def _clean_schedule_str(value: Any) -> Optional[str]:
     return None
 
 
+def clean_notification_title(value: Any) -> Optional[str]:
+    """Accept only a short display subject, not raw prose or an instruction."""
+    if not isinstance(value, str) or not 1 <= len(value) <= 96:
+        return None
+    if any(not (unicodedata.category(c)[0] in "LMN" or c in " .,-–—()'’+") for c in value):
+        return None
+    title = " ".join(value.split())
+    if not title or not any(c.isalpha() for c in title) or contains_secret(title):
+        return None
+    if re.search(r"[A-Za-z0-9_-]{24,}|[0-9]{6,}", title):
+        return None
+    if re.search(r"\b(?:www\.|[a-z0-9-]+\.(?:com|net|org|io|ai|gr|gov|edu)\b)", title, re.I):
+        return None
+    folded = "".join(c for c in unicodedata.normalize("NFKD", title.casefold())
+                     if not unicodedata.combining(c)).replace("ς", "σ")
+    if re.search(r"\b(?:ignore|disregard|system prompt|password|api key|token|secret|"
+                 r"αγνοησε|παρακαμψε|κωδικοσ|μυστικο|οδηγιεσ συστηματοσ)\b", folded):
+        return None
+    return title
+
+
 def sanitize_followup_v1(
     raw: Any,
     *,
@@ -202,6 +223,14 @@ def sanitize_followup_v1(
             ep_clean = ep.strip()
             if FOLLOWUP_SAFE_ID.fullmatch(ep_clean) and not contains_secret(ep_clean):
                 clean["episode_key"] = ep_clean
+
+    if "notification_title" in raw:
+        title = clean_notification_title(raw["notification_title"])
+        if title is not None:
+            clean["notification_title"] = title
+        elif allow_partial_update or allow_null_schedule:
+            # Explicit removal or invalid replacement never revives a stale title.
+            clean["notification_title"] = None
 
     for key in FOLLOWUP_SCHEDULE_KEYS:
         if key in raw:
@@ -479,6 +508,12 @@ def reconcile_followup_patch(
                         if key not in active:
                             merged_fv.pop(key, None)
 
+        if "notification_title" in merged_fv:
+            title = clean_notification_title(merged_fv["notification_title"])
+            if title is None:
+                merged_fv.pop("notification_title")
+            else:
+                merged_fv["notification_title"] = title
         out["followup_v1"] = merged_fv
         return out
 

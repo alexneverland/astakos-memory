@@ -29,7 +29,7 @@ from .authz import (
     sql_retrieval_filter,
 )
 from .embedder import Embedder
-from .followup import is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
+from .followup import clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
     build_phonetic_vocab_from_texts,
     contains_secret,
@@ -937,6 +937,14 @@ class AstakosStore:
             )
             return {"status": "rejected", "reason": "secret_detected"}
 
+        envelope = struct_val.get("followup_v1")
+        if isinstance(envelope, dict) and "notification_title" in envelope:
+            title = clean_notification_title(envelope["notification_title"])
+            if title is None:
+                envelope.pop("notification_title")
+            else:
+                envelope["notification_title"] = title
+
         vis = normalize_visibility(visibility, scope)
         eff_sid = eff_ctx.session_id or session_id
         eff_owner = eff_ctx.user_id if owner_user_id is None else str(owner_user_id).strip()
@@ -1212,6 +1220,14 @@ class AstakosStore:
                 lambda c: self._log(c, "REJECT_SECRET", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=replaces_id, slot_key=slot_key, reason="secret_detected", source=source),
             )
             return {"status": "rejected", "reason": "secret_detected"}
+
+        envelope = struct_val.get("followup_v1")
+        if isinstance(envelope, dict) and "notification_title" in envelope:
+            title = clean_notification_title(envelope["notification_title"])
+            if title is None and replace_structured_value:
+                envelope.pop("notification_title")
+            else:
+                envelope["notification_title"] = title
 
         folded = fold_greek(clean)
         now_iso = _utc_now(now)
