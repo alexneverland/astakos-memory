@@ -13,6 +13,7 @@ PLUGIN_FILES = (
     "curator.py",
     "embedder.py",
     "followup.py",
+    "reminder_context.py",
     "gates.py",
     "migration.py",
     "store.py",

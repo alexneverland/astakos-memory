@@ -18,6 +18,7 @@ All options have safe defaults and can also be overridden programmatically via `
 | `model_name` | `string` | `"sentence-transformers/paraphrase-multilingual-mpnet-base-v2"` | Local `fastembed` ONNX embedding model (768 dimensions). Changing models requires reindexing embeddings (`store.reindex()`). |
 | `local_files_only` | `boolean` | `true` | Prevents network downloads at runtime once the ONNX model is cached in `$HERMES_HOME/cache/fastembed`. Set `false` for initial model download. |
 | `use_sqlite_vec` | `boolean` | `false` | Enables optional `sqlite-vec` table sync alongside exact cosine scoring. Keep `false` for best speed (13×–36× faster in benchmarks). |
+| `show_recall_notification` | `boolean` | `false` | Suppress routine recall-count notifications by default; set true to display them. Recall and counters remain active. |
 
 ## Example (`config.json`)
 
@@ -27,7 +28,8 @@ All options have safe defaults and can also be overridden programmatically via `
   "curator_model": "gpt-6.2-sol",
   "allow_fallback": false,
   "local_files_only": true,
-  "use_sqlite_vec": false
+  "use_sqlite_vec": false,
+  "show_recall_notification": false
 }
 ```
 

@@ -377,6 +377,7 @@ class AstakosMemoryUnitTests(unittest.TestCase):
         p_tg = AstakosMemoryProvider()
         p_tg.initialize(
             "sess-tg",
+            show_recall_notification=True,
             hermes_home=prof_home,
             db_path=str(self.db_path),
             embedder=self.embedder,
