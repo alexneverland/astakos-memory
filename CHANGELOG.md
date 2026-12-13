@@ -5,7 +5,7 @@ All notable changes to Astakos Memory are documented in this file.
 ## [0.2.0-beta.9] - 2026-12-13
 
 - Optional bounded notification subjects in the existing curator output.
-- Correlate a unique recent delivered Bridge reminder in a verified linked Telegram DM with its authorized active fact and revision; supply context to the existing semantic curator, without completion keyword lists. Ambiguous, stale and unsupported references fall back to ordinary curation.
+- Correlate a unique recent delivered Bridge reminder in a verified linked Telegram DM with its authorized active fact and revision; supply context to the existing semantic curator, without completion keyword lists. Recognized ambiguous or stale reminders skip that turn; valid references restrict curation to the exact fact and revision. Non-reminders retain ordinary curation.
 - Routine recall-count notifications are quiet by default; opt in with `show_recall_notification: true`. Retrieval, counters and diagnostics are unchanged.
 - See [notification titles](docs/FOLLOWUP-NOTIFICATION-TITLE.md) and [reminder context](docs/REMINDER-CONTEXT.md) for limitations. Live model closure accuracy is not established by mocked tests.
 

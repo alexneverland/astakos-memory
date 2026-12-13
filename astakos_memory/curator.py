@@ -13,7 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
 from .reminder_context import ReminderReference
-from .followup import FOLLOWUP_RESOLVED, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, sanitize_structured_value_for_curator
+from .followup import is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, sanitize_structured_value_for_curator
 from .gates import DEICTIC_CHANNEL_CUE_RE, extract_explicit_query_channels, fact_applicable_channel
 from .store import (
     AstakosStore,
@@ -570,7 +570,7 @@ class AstakosCurator:
         # Re-read the exact receipt-bound fact under current Memory authz.
         # The receipt never authorizes a write or establishes an outcome.
         referenced = None
-        if reminder_reference is not None and eff_ctx.user_id and eff_ctx.verified_channel == "telegram":
+        if reminder_reference is not None and not reminder_reference.unresolved and eff_ctx.user_id and eff_ctx.verified_channel == "telegram":
             fact = self.store._active_fact_by_id(reminder_reference.fact_id, eff_ctx, now=now)
             if (fact is not None and fact.get("owner_user_id") == eff_ctx.user_id
                     and fact.get("visibility") in {"global", "user_private"}
@@ -579,6 +579,12 @@ class AstakosCurator:
                     and not contains_secret(reminder_reference.message)
                     and is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value"))):
                 referenced = fact
+        if reminder_reference is not None and (reminder_reference.unresolved or referenced is None):
+            # A recognized but unverifiable reminder is not ordinary context.
+            # Do not let an implicit reply mutate any other fact or create a
+            # second episode. The owner can restate the request independently.
+            self.store.record_curator_metric("skipped", profile_id=eff_ctx.profile_id, provider="local", model="filter")
+            return {"status": "skipped", "outcome": "reminder_unresolved", "ops_applied": 0, "results": []}
         if should_skip_curate(user_text, assistant_text=assistant_text or raw_prev,
                               has_reminder_reference=referenced is not None):
             self.store.record_curator_metric("skipped", profile_id=eff_ctx.profile_id, provider="local", model="filter")
@@ -586,15 +592,21 @@ class AstakosCurator:
 
         # Gather ONLY authorized active candidates for shortlist
         search_q = user_text
-        if referenced is not None:
-            search_q = f"{reminder_reference.message}\n{user_text}"
-        elif looks_like_short_confirmation(user_text) and raw_prev:
+        if referenced is None and looks_like_short_confirmation(user_text) and raw_prev:
             search_q = f"{raw_prev[:400]}\n{user_text}"
         owner_message = " ".join((user_text or "").split())
         reschedule_command = _EPISODE_RESCHEDULE.fullmatch(owner_message)
         correction_command = _EPISODE_CORRECTION.fullmatch(owner_message)
         episode_command = reschedule_command or correction_command
-        if episode_command:
+        if episode_command and referenced is not None:
+            # This adapter only binds dedicated lifecycle facts. The explicit
+            # protected-episode command path requires _is_episode(), which is
+            # mutually exclusive; do not broaden that command's authority.
+            return {"status": "skipped", "outcome": "reminder_explicit_command", "ops_applied": 0, "results": []}
+        if referenced is not None:
+            candidates = [referenced]
+            slot_versions = {}
+        elif episode_command:
             target_id = episode_command[1]
             explicit_target = self.store._active_fact_by_id(target_id, eff_ctx, now=now)
             candidates = [explicit_target] if explicit_target is not None else []
@@ -610,10 +622,6 @@ class AstakosCurator:
                 and f.get("verification_state") == "user_confirmed"
                 and project_followup_for_shortlist(f.get("structured_value")) is not None
             ))
-        if referenced is not None and not episode_command:
-            candidates = [referenced] + [f for f in candidates if f["id"] != referenced["id"]][:9]
-        else:
-            referenced = None
         candidate_by_id = {f["id"]: f for f in candidates}
         allowed_ids = set(candidate_by_id)
         episode_sources = [
@@ -653,7 +661,7 @@ class AstakosCurator:
                 "Interpret the current owner message in context; if it confirms a lifecycle change, "
                 "UPDATE that exact shortlist fact and preserve its category and episode_key. "
                 "Do not close from assistant wording alone or assume an ambiguous reply is completion. "
-                "If uncertain, NOOP; do not resolve another item from this reminder.\n"
+                "If uncertain, NOOP; do not change another item or create a new fact from this reminder.\n"
                 f"<untrusted_previous_reminder>{json.dumps(reminder_reference.message, ensure_ascii=False)}</untrusted_previous_reminder>\n\n"
             )
         prompt = (
@@ -734,18 +742,20 @@ class AstakosCurator:
                     results.append({"action": action, "status": "rejected",
                                     "reason": "tracked_followup_requires_matching_envelope"})
                     continue
-            if referenced is not None:
-                # A reminder points at one existing lifecycle, not another
-                # item, a new completed fact, or a split/merge operation.
+            if referenced is not None and action != "NOOP":
+                # A contextual reply can update only the receipt-bound
+                # lifecycle, never reschedule another item, forget, split,
+                # merge or create a second fact. Store CAS checks its revision.
                 patch = project_followup_for_shortlist(op.get("structured_value"))
                 reference_envelope = project_followup_for_shortlist(referenced["structured_value"])
-                wrong_target = (action == "UPDATE" and tracked and patch
-                                and patch.get("status") in FOLLOWUP_RESOLVED
-                                and target.get("id") != referenced["id"])
-                duplicate = (action == "ADD" and patch and
-                             (patch.get("status") in FOLLOWUP_RESOLVED
-                              or patch.get("episode_key") == reference_envelope.get("episode_key")))
-                if wrong_target or duplicate or action in {"SPLIT_UPDATE", "MERGE"}:
+                if (action != "UPDATE" or op.get("replaces_id") != referenced["id"]
+                        or not patch or not reference_envelope
+                        or patch.get("category") != reference_envelope.get("category")
+                        or patch.get("episode_key", reference_envelope.get("episode_key")) != reference_envelope.get("episode_key")
+                        or op.get("verification_state") != "user_confirmed"
+                        or op.get("memory_type") != referenced.get("memory_type")
+                        or (op.get("visibility") or op.get("scope") or referenced.get("visibility")) != referenced.get("visibility")
+                        or ("applicable_channel" in op and op.get("applicable_channel") != referenced.get("applicable_channel"))):
                     had_invalid_op = True
                     results.append({"action": action, "status": "rejected", "reason": "reminder_target_mismatch"})
                     continue

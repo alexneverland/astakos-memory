@@ -23,8 +23,8 @@ ACTOR = "555000111"
 KEY = f"agent:main:telegram:dm:{ACTOR}"
 
 
-def transcript(user=USER, answer=ANSWER, notice=NOTICE):
-    return [{"role": "assistant", "content": notice},
+def transcript(user=USER, answer=ANSWER, notice=NOTICE, stamp=None):
+    return [{"role": "assistant", "content": notice, "timestamp": stamp},
             {"role": "user", "content": user},
             {"role": "assistant", "content": answer}]
 
@@ -35,6 +35,7 @@ class ReceiptContextTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
         self.now = datetime.now(timezone.utc)
+        self.stamp = (self.now - timedelta(minutes=2)).timestamp()
         self.ctx = AccessContext(profile_id=canonical_profile_id(self.home),
                                  user_id="owner-a", session_id="test-session",
                                  gateway_session_key=KEY, origin_channel="telegram",
@@ -51,7 +52,7 @@ class ReceiptContextTests(unittest.TestCase):
             );
             CREATE TABLE delivery_attempts (
               followup_id TEXT, target_channel TEXT, target_recipient TEXT, status TEXT,
-              message_id TEXT, bound_fact_id TEXT, bound_revision INTEGER, finished_at_utc TEXT
+              message_id TEXT, bound_fact_id TEXT, bound_revision INTEGER, finished_at_utc TEXT, created_at_utc TEXT
             );
             """)
         self.memory_dir = self.home / "astakos_memory"
@@ -82,19 +83,19 @@ class ReceiptContextTests(unittest.TestCase):
 
     def seed_receipt(self, fact_id, *, ident="followup-1", owner="owner-a",
                      message=NOTICE, recipient="telegram:"+ACTOR, age=2, rev=1,
-                     status="sent", profile=None):
+                     status="sent", profile=None, message_id="100"):
         sent = (self.now - timedelta(minutes=age)).isoformat()
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute("INSERT INTO followups VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (ident, profile or self.ctx.profile_id, owner, "telegram", "user_private",
-                       None, fact_id, rev, fact_id, rev, "active", sent, message, "100"))
-            c.execute("INSERT INTO delivery_attempts VALUES (?,?,?,?,?,?,?,?)",
-                      (ident, "telegram", recipient, status, "100", fact_id, rev, sent))
+                       None, fact_id, rev, fact_id, rev, "active", sent, message, message_id))
+            c.execute("INSERT INTO delivery_attempts VALUES (?,?,?,?,?,?,?,?,?)",
+                      (ident, "telegram", recipient, status, message_id, fact_id, rev, sent, sent))
 
     def resolve(self, *, ctx=None, actor=ACTOR, messages=None, user=USER, answer=ANSWER, now=None):
         return resolve_reminder_reference(
             self.home, ctx or self.ctx, actor=actor,
-            messages=transcript(user, answer) if messages is None else messages,
+            messages=transcript(user, answer, stamp=self.stamp) if messages is None else messages,
             user=user, assistant=answer, now=now or self.now)
 
     def op(self, fact_id, episode, status="completed"):
@@ -107,7 +108,7 @@ class ReceiptContextTests(unittest.TestCase):
     def run_turn(self, user=USER, answer=ANSWER):
         self.provider.on_turn_start(1, user, author_id=ACTOR, platform="telegram")
         self.provider.sync_turn(user, answer, session_id="test-session",
-                                messages=transcript(user, answer), turn_author={"id": ACTOR})
+                                messages=transcript(user, answer, stamp=self.stamp), turn_author={"id": ACTOR})
 
     def test_exact_receipt_and_provider_sync_one_call(self):
         self.assertEqual(self.resolve(), ReminderReference(self.fact_id, 1, NOTICE))
@@ -148,27 +149,28 @@ class ReceiptContextTests(unittest.TestCase):
             (self.ctx, "999000222"),
         ):
             with self.subTest(ctx=ctx, actor=actor):
-                self.assertIsNone(self.resolve(ctx=ctx, actor=actor))
-        self.assertIsNone(self.resolve(now=self.now + timedelta(days=2)))
+                result = self.resolve(ctx=ctx, actor=actor)
+                self.assertTrue(result is None or (result.unresolved and not result.fact_id))
+        self.assertTrue(self.resolve(now=self.now + timedelta(days=2)).unresolved)
         self.assertIsNone(self.resolve(messages=transcript(notice="Different notice.")))
         self.assertIsNone(self.resolve(messages=[{"role":"user","content":NOTICE}, *transcript()[1:]]))
 
     def test_batch_and_stale_or_failed_receipt(self):
         self.seed_receipt(self.other_id, ident="followup-2")
-        self.assertIsNone(self.resolve())
+        self.assertTrue(self.resolve().unresolved)
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute("DELETE FROM followups WHERE id='followup-2'")
             c.execute("DELETE FROM delivery_attempts WHERE followup_id='followup-2'")
             c.execute("UPDATE followups SET bound_revision=2")
-        self.assertIsNone(self.resolve())
+        self.assertTrue(self.resolve().unresolved)
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute("UPDATE followups SET bound_revision=1")
             c.execute("UPDATE delivery_attempts SET status='uncertain_sent'")
-        self.assertIsNone(self.resolve())
+        self.assertTrue(self.resolve().unresolved)
 
     def test_missing_database_does_not_create_file(self):
         self.db.unlink()
-        self.assertIsNone(self.resolve())
+        self.assertTrue(self.resolve().unresolved)
         self.assertFalse(self.db.exists())
 
     def test_current_fact_revision_rechecked(self):
@@ -178,8 +180,7 @@ class ReceiptContextTests(unittest.TestCase):
                           return_value=None):
             curator.curate_turn(USER, ANSWER, ctx=self.ctx, now=self.now,
                                 reminder_reference=ReminderReference(self.fact_id, 1, NOTICE))
-        self.assertEqual(len(self.calls), 1)
-        self.assertNotIn("Verified delivery reference:", self.calls[0])
+        self.assertEqual(len(self.calls), 0)
 
     def test_incomplete_or_untrusted_history(self):
         self.assertEqual(adjacent_assistant_message(transcript(), USER, ANSWER), NOTICE)
@@ -188,3 +189,74 @@ class ReceiptContextTests(unittest.TestCase):
         self.assertFalse(adjacent_assistant_message(transcript(notice="x"*240), USER, ANSWER))
         self.assertFalse(adjacent_assistant_message(
             [{"role":"assistant","content":NOTICE,"tool_calls":[{}]}, *transcript()[1:]], USER, ANSWER))
+
+
+    def test_historical_identical_text_cannot_bind_newer_receipt(self):
+        # A was delivered two minutes ago; its latest summary was subsequently
+        # overwritten. B has identical text but a different, newer receipt.
+        self.seed_receipt(self.other_id, ident="followup-2", age=1, message_id="200")
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE followups SET last_sent_summary=?,last_sent_msg_id=? WHERE id='followup-1'",
+                      ("New reminder", "300"))
+        self.assertTrue(self.resolve().unresolved)
+
+    def test_no_timestamp_never_infers_from_text(self):
+        self.assertTrue(self.resolve(messages=transcript()).unresolved)
+
+    def test_unresolved_receipt_blocks_all_curator_writes(self):
+        self.seed_receipt(self.other_id, ident="followup-2")
+        self.ops = [self.op(self.other_id, "unrelated-order")]
+        self.run_turn()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
+
+    def test_wrong_target_reschedule_and_add_rejected(self):
+        for op in (self.op(self.other_id, "unrelated-order", "scheduled"),
+                   {**self.op(self.fact_id, "equipment-check"), "action":"ADD", "replaces_id":None}):
+            self.ops = [op]
+            self.run_turn()
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
+        self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+
+    def test_bad_timestamps_fail_closed(self):
+        for value in (float("nan"), float("inf"), 10**400, True, "1234"):
+            with self.subTest(value=type(value)):
+                self.assertTrue(self.resolve(messages=transcript(stamp=value)).unresolved)
+
+    def test_concurrent_revision_change_cannot_be_overwritten(self):
+        curator = self.provider._curator
+        reference = self.resolve()
+        def raced_judge(system, prompt):
+            self.calls.append(prompt)
+            updated = self.store.update_fact(
+                "Owner independently cancelled the equipment check.",
+                ctx=self.ctx, replaces_id=self.fact_id, expected_revision=1,
+                structured_value={"followup_v1":{"category":"task","episode_key":"equipment-check","status":"cancelled"}},
+                memory_type="fact", verification_state="user_confirmed", now=self.now)
+            self.assertEqual(updated["status"], "updated")
+            return json.dumps({"ops":[self.op(self.fact_id,"equipment-check")]})
+        with patch.object(curator, "_call_judge", side_effect=lambda prompt: (raced_judge("", prompt), {})):
+            result = curator.curate_turn(USER, ANSWER, ctx=self.ctx, now=self.now, reminder_reference=reference)
+        self.assertEqual(result["ops_applied"], 0)
+        facts = {f["structured_value"]["followup_v1"]["episode_key"]:f for f in self.store.list_active(ctx=self.ctx)}
+        self.assertEqual(facts["equipment-check"]["structured_value"]["followup_v1"]["status"], "cancelled")
+        self.assertEqual(facts["unrelated-order"]["revision"], 1)
+
+    def test_old_unfinished_claim_does_not_block_fresh_receipt(self):
+        self.seed_receipt(self.other_id, ident="followup-2", age=30, status="claimed", message_id="200")
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE delivery_attempts SET finished_at_utc=NULL WHERE followup_id='followup-2'")
+        self.assertEqual(self.resolve(), ReminderReference(self.fact_id, 1, NOTICE))
+        # A recent unfinished claim is still possible delivery ambiguity.
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE delivery_attempts SET created_at_utc=? WHERE followup_id='followup-2'",
+                      ((self.now-timedelta(minutes=3)).isoformat(),))
+        self.assertTrue(self.resolve().unresolved)
+
+    def test_protected_episode_command_does_not_gain_authority_over_fact(self):
+        self.ops = [self.op(self.fact_id, "equipment-check")]
+        user = f"reschedule {self.fact_id} to 2026-12-20"
+        self.run_turn(user, "The date has changed.")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
