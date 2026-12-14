@@ -28,3 +28,10 @@ requires a real owner turn; synthetic tests do not establish it.
 An eligible pending envelope may also contain `notification_question`, a short, natural question about the confirmed outcome in the owner's language. Example (fictional): `Did you pick up the books?` The field is display-only, bounded to 96 characters, ends in a question mark or Greek question punctuation, and excludes digits, links, instructions and sensitive details. It is generated in the same curator call and validated independently at storage and rendering boundaries. An invalid or null replacement clears the question; a changed title without a replacement clears a stale question. Resolved items do not need a question. Older envelopes remain valid. No schema migration or backfill is required.
 
 This field does not confer delivery authorization. Compatible Bridge versions may use it only under explicit owner opt-in and their existing verified source/recipient checks. Actual generation quality requires a real owner turn; lexical validation cannot guarantee semantic accuracy or detect every sensitive detail.
+
+
+## Owner-facing versus agent-owned work
+
+New curator envelopes carry `responsibility`: `owner` for owner-facing outcomes (including waiting for someone else's reply or a requested owner reminder), `agent` for work the agent must execute or report, and `unknown` when unclear. Missing classification in a new curator ADD (or a new envelope on UPDATE) becomes `unknown`; existing persisted legacy envelopes remain compatible. Invalid explicit values become `unknown`. An ordinary patch preserves explicit responsibility. This field is not execution evidence or authorization.
+
+A scheduled agent action and its conditional failure report belong to the scheduler; neither creates a parallel owner reminder. Read the actual scheduler result to answer execution-status questions. A scheduler success flag alone cannot establish that the real-world action succeeded. No automatic cron-result import, guessed job linkage or historical backfill is performed.

@@ -54,14 +54,14 @@ class CuratorFollowupV1Tests(unittest.TestCase):
             self.assertIn(term, _CURATOR_SYSTEM_PROMPT)
         self.assertIn('Eligible ADD and UPDATE MUST include "structured_value.followup_v1" alongside other structured fields', _CURATOR_SYSTEM_PROMPT)
         self.assertIn("or unconfirmed inferences.", _CURATOR_SYSTEM_PROMPT)
-        # Keep the full curator prompt compact (< 5600 chars total)
+        # Keep the curator prompt compact after adding explicit responsibility (< 5900 chars).
         self.assertIn("ADD a new confirmed pending item about a protected event as a separate fact", _CURATOR_SYSTEM_PROMPT)
         self.assertIn("UPDATE that fact by its ID on changes, completion or cancellation", _CURATOR_SYSTEM_PROMPT)
         self.assertIn('On ADD and UPDATE use "memory_type":"fact" and omit "relation_type"', _CURATOR_SYSTEM_PROMPT)
         self.assertIn("Keep ALL stated anchors in one envelope", _CURATOR_SYSTEM_PROMPT)
         self.assertIn("never an ETA", _CURATOR_SYSTEM_PROMPT)
         self.assertIn("no parallel plain event unless independently needed", _CURATOR_SYSTEM_PROMPT)
-        self.assertLess(len(_CURATOR_SYSTEM_PROMPT), 5600)
+        self.assertLess(len(_CURATOR_SYSTEM_PROMPT), 5900)
 
         calls = []
 
@@ -81,7 +81,7 @@ class CuratorFollowupV1Tests(unittest.TestCase):
                         "followup_v1": {
                             "category": "απάντηση",
                             "status": "σε αναμονή",
-                            "episode_key": "office_reply_dec",
+                            "episode_key": "office_reply_dec", "responsibility": "owner",
                         }
                     },
                 }]
@@ -101,11 +101,11 @@ class CuratorFollowupV1Tests(unittest.TestCase):
         self.assertEqual(len(active), 1)
         self.assertEqual(
             active[0]["structured_value"]["followup_v1"],
-            {"category": "reply", "status": "σε_αναμονη", "episode_key": "office_reply_dec"},
+            {"category": "reply", "status": "σε_αναμονη", "episode_key": "office_reply_dec", "responsibility": "owner"},
         )
 
     def test_natural_question_stored_in_existing_curator_call(self) -> None:
-        envelope = {"category": "task", "status": "pending", "episode_key": "test-watercolors",
+        envelope = {"responsibility": "owner", "category": "task", "status": "pending", "episode_key": "test-watercolors",
                     "notification_title": "Painting supplies",
                     "notification_question": "Did you find the watercolors?"}
         calls = []
@@ -127,7 +127,7 @@ class CuratorFollowupV1Tests(unittest.TestCase):
         self.assertEqual(fact["structured_value"]["followup_v1"], envelope)
 
     def test_pending_confirmation_add_keeps_calendar_metadata(self) -> None:
-        envelope = {"category": "confirmation", "status": "pending"}
+        envelope = {"responsibility": "owner", "category": "confirmation", "status": "pending"}
         calendar = {"approximate_time": "11:00", "date": "2026-12-12",
                     "status": "pending_confirmation", "timezone": "Europe/Athens"}
         text = "Αύριο γύρω στις 11 ίσως γίνει το μάθημα κεραμικής. Περιμένω επιβεβαίωση για τη μεταφορά."
@@ -155,7 +155,7 @@ class CuratorFollowupV1Tests(unittest.TestCase):
             visibility="user_private", structured_value={"tickets": "issued"}, now=self._now(),
         )
         text = "Η ομαδική μετακίνηση έχει κανονιστεί και περιμένω απάντηση για το σημείο συνάντησης."
-        envelope = {"category": "reply", "status": "waiting_for_reply"}
+        envelope = {"responsibility": "owner", "category": "reply", "status": "waiting_for_reply"}
         calls = []
 
         def judge(*args):
@@ -209,7 +209,7 @@ class CuratorFollowupV1Tests(unittest.TestCase):
             "A workshop is booked for 2026-12-13.", ctx=self.ctx,
             memory_type="event", visibility="user_private", now=now,
         )
-        envelope = {"category": "reply", "status": "waiting_for_reply",
+        envelope = {"responsibility": "owner", "category": "reply", "status": "waiting_for_reply",
                     "episode_key": "workshop_meeting_point", "start_at": "2026-12-13"}
         op = {"action": "ADD", "content": "I am waiting for the workshop host to confirm the meeting point.",
               "slot_key": "workshop.meeting_point_reply", "verification_state": "user_confirmed",
@@ -296,7 +296,7 @@ class CuratorFollowupV1Tests(unittest.TestCase):
 
     def test_pending_lifecycle_does_not_infer_expiry_from_dated_prose(self) -> None:
         now = self._now()
-        envelope = {"category": "reply", "status": "waiting_for_reply",
+        envelope = {"responsibility": "owner", "category": "reply", "status": "waiting_for_reply",
                     "episode_key": "supplier_reply", "check_at": "2026-12-15T16:30:00+02:00"}
         text = "The workshop was cancelled on 2026-12-12; waiting for a supplier reply."
         op = {"action": "ADD", "content": text, "memory_type": "fact",
@@ -311,7 +311,7 @@ class CuratorFollowupV1Tests(unittest.TestCase):
 
     def test_confirmation_with_three_anchors_keeps_one_durable_envelope(self) -> None:
         now = self._now()
-        envelope = {"category": "confirmation", "status": "waiting",
+        envelope = {"responsibility": "owner", "category": "confirmation", "status": "waiting",
                     "episode_key": "synthetic_confirmation_dec",
                     "start_at": "2026-12-20", "eta": "2026-12-17T10:00:00+02:00",
                     "check_at": "2026-12-18T15:00:00+02:00"}
@@ -592,7 +592,7 @@ class CuratorFollowupV1Tests(unittest.TestCase):
                             "category": "delivery",
                             "status": "pending",
                             "check_at": "2026-12-18T12:00:00+02:00",
-                            "episode_key": "parcel_acme_dec",
+                            "episode_key": "parcel_acme_dec", "responsibility": "owner",
                         },
                         "private_note": "do_not_project",
                     },
@@ -612,7 +612,7 @@ class CuratorFollowupV1Tests(unittest.TestCase):
                 "category": "delivery",
                 "status": "pending",
                 "check_at": "2026-12-18T12:00:00+02:00",
-                "episode_key": "parcel_acme_dec",
+                "episode_key": "parcel_acme_dec", "responsibility": "owner",
             },
         )
 
@@ -656,7 +656,7 @@ class CuratorFollowupV1Tests(unittest.TestCase):
                 "category": "delivery",
                 "status": "in_transit",
                 "eta": "2026-12-19T16:00:00+02:00",
-                "episode_key": "parcel_acme_dec",
+                "episode_key": "parcel_acme_dec", "responsibility": "owner",
             },
         )
         self.assertNotIn("check_at", fact2["structured_value"]["followup_v1"])
@@ -689,7 +689,7 @@ class CuratorFollowupV1Tests(unittest.TestCase):
         self.assertEqual(fact3["revision"], 3)
         self.assertEqual(
             fact3["structured_value"]["followup_v1"],
-            {"category": "delivery", "status": "παραδοθηκε", "episode_key": "parcel_acme_dec"},
+            {"category": "delivery", "status": "παραδοθηκε", "episode_key": "parcel_acme_dec", "responsibility": "owner"},
         )
         self.assertEqual(fact3["structured_value"]["delivery"]["status"], "παραδοθηκε")
         self.assertEqual(len(self.store.history(ctx=self.ctx)), 3)
@@ -1436,7 +1436,7 @@ class BridgeM5CompatibilityBenchmarkTests(unittest.TestCase):
             "b20": {"category": "administrative", "status": "waiting", "episode_key": "bench_b20"},
             "b21": {"category": "commitment", "status": "committed", "due_at": "2026-12-18", "episode_key": "bench_b21"},
         }
-        report = self._run_bridge_replay(overrides=overrides)
+        report = self._run_bridge_replay(overrides={key: {**env, "responsibility": "owner"} for key, env in overrides.items()})
         self.assertEqual(report["cases"], 51)
         self.assertEqual(report["curator_writes"], 51)
         self.assertEqual(report["recognized_pending"], 29)

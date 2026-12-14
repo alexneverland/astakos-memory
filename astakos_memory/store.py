@@ -29,7 +29,7 @@ from .authz import (
     sql_retrieval_filter,
 )
 from .embedder import Embedder
-from .followup import clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
+from .followup import normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
     build_phonetic_vocab_from_texts,
     contains_secret,
@@ -938,6 +938,8 @@ class AstakosStore:
             return {"status": "rejected", "reason": "secret_detected"}
 
         envelope = struct_val.get("followup_v1")
+        if isinstance(envelope, dict) and "responsibility" in envelope:
+            envelope["responsibility"] = normalize_followup_responsibility(envelope["responsibility"])
         if isinstance(envelope, dict) and "notification_title" in envelope:
             title = clean_notification_title(envelope["notification_title"])
             if title is None:
@@ -1229,6 +1231,8 @@ class AstakosStore:
             return {"status": "rejected", "reason": "secret_detected"}
 
         envelope = struct_val.get("followup_v1")
+        if isinstance(envelope, dict) and "responsibility" in envelope:
+            envelope["responsibility"] = normalize_followup_responsibility(envelope["responsibility"])
         if isinstance(envelope, dict) and "notification_title" in envelope:
             title = clean_notification_title(envelope["notification_title"])
             if title is None and replace_structured_value:
@@ -1381,6 +1385,17 @@ class AstakosStore:
                 "followup_v1" in old_struct or "followup_v1" in struct_val
             ):
                 eff_struct = reconcile_followup_patch(old_struct, struct_val, eff_struct)
+            # Full replacements must not silently erase the explicit responsibility
+            # of the same tracked episode, turning a delegated task into a user reminder.
+            old_env = old_struct.get("followup_v1") if isinstance(old_struct, dict) else None
+            new_env = eff_struct.get("followup_v1")
+            if (isinstance(old_env, dict) and isinstance(new_env, dict)
+                    and "responsibility" in old_env and "responsibility" not in new_env
+                    and old_env.get("episode_key") == new_env.get("episode_key")):
+                new_env["responsibility"] = normalize_followup_responsibility(old_env["responsibility"])
+            if (source == "curator" and not isinstance(old_env, dict)
+                    and isinstance(new_env, dict)):
+                new_env.setdefault("responsibility", "unknown")
             old_batch = old_struct.get("migration_batch_id") if isinstance(old_struct, dict) else None
             if "migration_batch_id" in struct_val and (old_batch is None or struct_val["migration_batch_id"] != old_batch):
                 return {"status": "rejected", "reason": "reserved_migration_provenance"}

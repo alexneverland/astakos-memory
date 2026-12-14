@@ -190,6 +190,11 @@ def clean_notification_question(value: Any) -> Optional[str]:
     return body + ("?" if value[-1] == "?" else ";")
 
 
+def normalize_followup_responsibility(value: Any) -> str:
+    """Invalid or uncertain explicit ownership must never become owner-facing."""
+    return value if isinstance(value, str) and value in {"owner", "agent", "unknown"} else "unknown"
+
+
 def sanitize_followup_v1(
     raw: Any,
     *,
@@ -221,6 +226,11 @@ def sanitize_followup_v1(
     clean: Dict[str, Any] = {"status": status}
     if cat:
         clean["category"] = cat
+
+    if "responsibility" in raw:
+        clean["responsibility"] = normalize_followup_responsibility(raw["responsibility"])
+    elif isinstance(base, dict) and "responsibility" in base:
+        clean["responsibility"] = normalize_followup_responsibility(base["responsibility"])
 
     if "requires_preparation" in raw:
         req_prep = raw["requires_preparation"]
@@ -483,7 +493,7 @@ def reconcile_followup_patch(
         cur_fv = out.get("followup_v1")
         merged_fv = dict(cur_fv) if isinstance(cur_fv, dict) else {}
         if isinstance(old_fv, dict):
-            for preserved in ("category", "episode_key", "requires_preparation"):
+            for preserved in ("category", "episode_key", "requires_preparation", "responsibility"):
                 if preserved in old_fv and preserved not in new_fv and preserved not in merged_fv:
                     merged_fv[preserved] = old_fv[preserved]
 
@@ -527,6 +537,8 @@ def reconcile_followup_patch(
                         if key not in active:
                             merged_fv.pop(key, None)
 
+        if "responsibility" in merged_fv:
+            merged_fv["responsibility"] = normalize_followup_responsibility(merged_fv["responsibility"])
         if "notification_title" in merged_fv:
             title = clean_notification_title(merged_fv["notification_title"])
             if title is None:
