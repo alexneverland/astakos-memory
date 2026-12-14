@@ -22,3 +22,9 @@ No new schema, extra inference request, backfill, or additional provider is
 required. Old envelopes remain valid. The curator's normal request may contain
 a small additional instruction/output field. Actual model generation quality
 requires a real owner turn; synthetic tests do not establish it.
+
+## Optional conversational question
+
+An eligible pending envelope may also contain `notification_question`, a short, natural question about the confirmed outcome in the owner's language. Example (fictional): `Did you pick up the books?` The field is display-only, bounded to 96 characters, ends in a question mark or Greek question punctuation, and excludes digits, links, instructions and sensitive details. It is generated in the same curator call and validated independently at storage and rendering boundaries. An invalid or null replacement clears the question; a changed title without a replacement clears a stale question. Resolved items do not need a question. Older envelopes remain valid. No schema migration or backfill is required.
+
+This field does not confer delivery authorization. Compatible Bridge versions may use it only under explicit owner opt-in and their existing verified source/recipient checks. Actual generation quality requires a real owner turn; lexical validation cannot guarantee semantic accuracy or detect every sensitive detail.

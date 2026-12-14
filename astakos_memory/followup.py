@@ -178,6 +178,18 @@ def clean_notification_title(value: Any) -> Optional[str]:
     return title
 
 
+def clean_notification_question(value: Any) -> Optional[str]:
+    """A bounded display-only question; reuse title hygiene and reject embedded times."""
+    if not isinstance(value, str) or not 2 <= len(value) <= 96:
+        return None
+    if value[-1] not in "?;\u037e" or any(c.isdigit() for c in value):
+        return None
+    body = clean_notification_title(value[:-1])
+    if not body:
+        return None
+    return body + ("?" if value[-1] == "?" else ";")
+
+
 def sanitize_followup_v1(
     raw: Any,
     *,
@@ -231,6 +243,13 @@ def sanitize_followup_v1(
         elif allow_partial_update or allow_null_schedule:
             # Explicit removal or invalid replacement never revives a stale title.
             clean["notification_title"] = None
+
+    if "notification_question" in raw:
+        question = clean_notification_question(raw["notification_question"])
+        if question is not None:
+            clean["notification_question"] = question
+        elif allow_partial_update or allow_null_schedule:
+            clean["notification_question"] = None
 
     for key in FOLLOWUP_SCHEDULE_KEYS:
         if key in raw:
@@ -514,6 +533,17 @@ def reconcile_followup_patch(
                 merged_fv.pop("notification_title")
             else:
                 merged_fv["notification_title"] = title
+        # A changed subject must not retain an old question.
+        if ("notification_title" in new_fv and "notification_question" not in new_fv
+                and isinstance(old_fv, dict)
+                and new_fv["notification_title"] != old_fv.get("notification_title")):
+            merged_fv.pop("notification_question", None)
+        if "notification_question" in merged_fv:
+            question = clean_notification_question(merged_fv["notification_question"])
+            if question is None or new_status in FOLLOWUP_RESOLVED:
+                merged_fv.pop("notification_question", None)
+            else:
+                merged_fv["notification_question"] = question
         out["followup_v1"] = merged_fv
         return out
 
@@ -537,6 +567,7 @@ def reconcile_followup_patch(
             cur_fv = out.get("followup_v1")
             merged_fv = dict(cur_fv) if isinstance(cur_fv, dict) else dict(old_fv)
             merged_fv["status"] = resolved_status
+            merged_fv.pop("notification_question", None)
             _strip_schedule_keys(merged_fv)
             out["followup_v1"] = merged_fv
 

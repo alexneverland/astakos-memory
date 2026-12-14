@@ -29,7 +29,7 @@ from .authz import (
     sql_retrieval_filter,
 )
 from .embedder import Embedder
-from .followup import clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
+from .followup import clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
     build_phonetic_vocab_from_texts,
     contains_secret,
@@ -945,6 +945,13 @@ class AstakosStore:
             else:
                 envelope["notification_title"] = title
 
+        if isinstance(envelope, dict) and "notification_question" in envelope:
+            question = clean_notification_question(envelope["notification_question"])
+            if question is None:
+                envelope.pop("notification_question")
+            else:
+                envelope["notification_question"] = question
+
         vis = normalize_visibility(visibility, scope)
         eff_sid = eff_ctx.session_id or session_id
         eff_owner = eff_ctx.user_id if owner_user_id is None else str(owner_user_id).strip()
@@ -1228,6 +1235,13 @@ class AstakosStore:
                 envelope.pop("notification_title")
             else:
                 envelope["notification_title"] = title
+
+        if isinstance(envelope, dict) and "notification_question" in envelope:
+            question = clean_notification_question(envelope["notification_question"])
+            if question is None and replace_structured_value:
+                envelope.pop("notification_question")
+            else:
+                envelope["notification_question"] = question
 
         folded = fold_greek(clean)
         now_iso = _utc_now(now)
