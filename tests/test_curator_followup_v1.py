@@ -104,6 +104,28 @@ class CuratorFollowupV1Tests(unittest.TestCase):
             {"category": "reply", "status": "σε_αναμονη", "episode_key": "office_reply_dec"},
         )
 
+    def test_natural_question_stored_in_existing_curator_call(self) -> None:
+        envelope = {"category": "task", "status": "pending", "episode_key": "test-watercolors",
+                    "notification_title": "Painting supplies",
+                    "notification_question": "Did you find the watercolors?"}
+        calls = []
+        def judge(*args):
+            calls.append(args)
+            return json.dumps({"ops": [{
+                "action": "ADD", "content": "Need to check if we have watercolors.",
+                "memory_type": "fact", "visibility": "user_private",
+                "verification_state": "user_confirmed",
+                "structured_value": {"followup_v1": envelope},
+            }]})
+        result = AstakosCurator(self.store, llm_fn=judge).curate_turn(
+            "I will check if we have watercolors.", "Check what you have first.",
+            ctx=self.ctx, now=self._now(),
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["ops_applied"], 1, result)
+        [fact] = self.store.list_active(ctx=self.ctx, now=self._now())
+        self.assertEqual(fact["structured_value"]["followup_v1"], envelope)
+
     def test_pending_confirmation_add_keeps_calendar_metadata(self) -> None:
         envelope = {"category": "confirmation", "status": "pending"}
         calendar = {"approximate_time": "11:00", "date": "2026-12-12",
