@@ -579,18 +579,25 @@ class AstakosCurator:
         # The receipt never authorizes a write or establishes an outcome.
         referenced = None
         if reminder_reference is not None and not reminder_reference.unresolved and eff_ctx.user_id and eff_ctx.verified_channel == "telegram":
-            fact = self.store._active_fact_by_id(reminder_reference.fact_id, eff_ctx, now=now)
-            if (fact is not None and fact.get("owner_user_id") == eff_ctx.user_id
-                    and fact.get("visibility") in {"global", "user_private"}
-                    and fact.get("verification_state") == "user_confirmed"
-                    and fact.get("revision") == reminder_reference.revision
-                    and not contains_secret(reminder_reference.message)
-                    and is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value"))):
-                referenced = fact
+            verified = {}
+            for fid, rev in reminder_reference.bindings:
+                fact = self.store._active_fact_by_id(fid, eff_ctx, now=now)
+                if (fact is None or fact.get("owner_user_id") != eff_ctx.user_id
+                        or fact.get("visibility") not in {"global", "user_private"}
+                        or fact.get("verification_state") != "user_confirmed"
+                        or fact.get("revision") != rev
+                        or contains_secret(reminder_reference.message)
+                        or not is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value"))):
+                    verified = {}
+                    break
+                verified[fid] = fact
+            if verified and len(verified) == len(reminder_reference.bindings):
+                referenced = verified
         if reminder_reference is not None and (reminder_reference.unresolved or referenced is None):
             # A recognized but unverifiable reminder is not ordinary context.
-            # Do not let an implicit reply mutate any other fact or create a
-            # second episode. The owner can restate the request independently.
+            # Do not let an implicit reply mutate unrelated facts.
+            if not reminder_reference.unresolved:
+                logger.info("Bridge reminder correlation deferred: bound_fact_unverified")
             self.store.record_curator_metric("skipped", profile_id=eff_ctx.profile_id, provider="local", model="filter")
             return {"status": "skipped", "outcome": "reminder_unresolved", "ops_applied": 0, "results": []}
         if should_skip_curate(user_text, assistant_text=assistant_text or raw_prev,
@@ -612,7 +619,7 @@ class AstakosCurator:
             # mutually exclusive; do not broaden that command's authority.
             return {"status": "skipped", "outcome": "reminder_explicit_command", "ops_applied": 0, "results": []}
         if referenced is not None:
-            candidates = [referenced]
+            candidates = list(referenced.values())
             slot_versions = {}
         elif episode_command:
             target_id = episode_command[1]
@@ -663,13 +670,16 @@ class AstakosCurator:
 
         reminder_block = ""
         if referenced is not None:
+            refs = "; ".join(f"Verified delivery reference: {f['id']} (revision {f['revision']})."
+                             for f in referenced.values())
             reminder_block = (
-                f"Verified delivery reference: {referenced['id']} (revision {referenced['revision']}). "
-                "The preceding delivered reminder identifies the referenced item, not its outcome. "
-                "Interpret the current owner message in context; if it confirms a lifecycle change, "
-                "UPDATE that exact shortlist fact and preserve its category and episode_key. "
-                "Do not close from assistant wording alone or assume an ambiguous reply is completion. "
-                "If uncertain, NOOP; do not change another item or create a new fact from this reminder.\n"
+                refs + " The preceding delivered reminder identifies only these items, not their outcomes. "
+                "Interpret each part of the current owner message in context; UPDATE only the exact "
+                "shortlist fact whose lifecycle change the owner explicitly confirms, preserving its category and episode_key. "
+                "An explicit request to remind the owner again at a new time is a reschedule: preserve the episode, "
+                "set status scheduled, responsibility owner and check_at to the requested offset ISO timestamp. "
+                "Do not close from assistant wording alone. If the intended item or change is uncertain, NOOP for that item. "
+                "Never change an unrelated item or create a new fact from this reminder.\n"
                 f"<untrusted_previous_reminder>{json.dumps(reminder_reference.message, ensure_ascii=False)}</untrusted_previous_reminder>\n\n"
             )
         prompt = (
@@ -755,15 +765,16 @@ class AstakosCurator:
                 # lifecycle, never reschedule another item, forget, split,
                 # merge or create a second fact. Store CAS checks its revision.
                 patch = project_followup_for_shortlist(op.get("structured_value"))
-                reference_envelope = project_followup_for_shortlist(referenced["structured_value"])
-                if (action != "UPDATE" or op.get("replaces_id") != referenced["id"]
+                bound = referenced.get(op.get("replaces_id"), {})
+                reference_envelope = project_followup_for_shortlist(bound.get("structured_value"))
+                if (action != "UPDATE" or not bound
                         or not patch or not reference_envelope
                         or patch.get("category") != reference_envelope.get("category")
                         or patch.get("episode_key", reference_envelope.get("episode_key")) != reference_envelope.get("episode_key")
                         or op.get("verification_state") != "user_confirmed"
-                        or op.get("memory_type") != referenced.get("memory_type")
-                        or (op.get("visibility") or op.get("scope") or referenced.get("visibility")) != referenced.get("visibility")
-                        or ("applicable_channel" in op and op.get("applicable_channel") != referenced.get("applicable_channel"))):
+                        or op.get("memory_type") != bound.get("memory_type")
+                        or (op.get("visibility") or op.get("scope") or bound.get("visibility")) != bound.get("visibility")
+                        or ("applicable_channel" in op and op.get("applicable_channel") != bound.get("applicable_channel"))):
                     had_invalid_op = True
                     results.append({"action": action, "status": "rejected", "reason": "reminder_target_mismatch"})
                     continue

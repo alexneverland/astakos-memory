@@ -128,7 +128,7 @@ class ReceiptContextTests(unittest.TestCase):
     def test_ambiguous_intent_can_noop_without_writes(self):
         self.run_turn("?", "Could you clarify?")
         self.assertEqual(len(self.calls), 1)
-        self.assertIn("If uncertain, NOOP", self.calls[0])
+        self.assertIn("uncertain, NOOP", self.calls[0])
         self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
 
     def test_wrong_target_rejected_even_when_retrieved(self):
@@ -156,7 +156,7 @@ class ReceiptContextTests(unittest.TestCase):
         self.assertIsNone(self.resolve(messages=[{"role":"user","content":NOTICE}, *transcript()[1:]]))
 
     def test_batch_and_stale_or_failed_receipt(self):
-        self.seed_receipt(self.other_id, ident="followup-2")
+        self.seed_receipt(self.other_id, ident="followup-2", message_id="200")
         self.assertTrue(self.resolve().unresolved)
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute("DELETE FROM followups WHERE id='followup-2'")
@@ -166,6 +166,42 @@ class ReceiptContextTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute("UPDATE followups SET bound_revision=1")
             c.execute("UPDATE delivery_attempts SET status='uncertain_sent'")
+        self.assertTrue(self.resolve().unresolved)
+
+    def test_verified_batch_can_update_only_named_member(self):
+        self.seed_receipt(self.other_id, ident="followup-2")
+        ref = self.resolve()
+        self.assertFalse(ref.unresolved)
+        self.assertEqual(set(ref.bindings), {(self.fact_id, 1), (self.other_id, 1)})
+        outside = self.add_fact("unrelated-third")
+        self.ops = [
+            self.op(self.other_id, "unrelated-order", "scheduled"),
+            self.op(outside, "unrelated-third"),
+        ]
+        self.ops[0]["structured_value"]["followup_v1"].update({
+            "responsibility": "owner",
+            "check_at": (self.now + timedelta(hours=4)).isoformat(),
+        })
+        self.ops[0]["content"] = "Owner will check the synthetic order again in four hours."
+        self.run_turn("Remind me about the order in four hours.", "Understood.")
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn(self.fact_id, self.calls[0])
+        self.assertIn(self.other_id, self.calls[0])
+        facts = {f["structured_value"]["followup_v1"]["episode_key"]: f
+                 for f in self.store.list_active(ctx=self.ctx)}
+        self.assertEqual(facts["equipment-check"]["revision"], 1)
+        self.assertEqual(facts["unrelated-third"]["revision"], 1)
+        self.assertEqual(facts["unrelated-order"]["revision"], 2)
+        self.assertEqual(facts["unrelated-order"]["structured_value"]["followup_v1"]["status"], "scheduled")
+
+    def test_batch_with_stale_member_fails_closed(self):
+        self.seed_receipt(self.other_id, ident="followup-2")
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE followups SET bound_revision=2 WHERE id='followup-2'")
+        self.assertTrue(self.resolve().unresolved)
+
+    def test_batch_with_different_message_summary_fails_closed(self):
+        self.seed_receipt(self.other_id, ident="followup-2", message="Other text")
         self.assertTrue(self.resolve().unresolved)
 
     def test_missing_database_does_not_create_file(self):
@@ -204,7 +240,7 @@ class ReceiptContextTests(unittest.TestCase):
         self.assertTrue(self.resolve(messages=transcript()).unresolved)
 
     def test_unresolved_receipt_blocks_all_curator_writes(self):
-        self.seed_receipt(self.other_id, ident="followup-2")
+        self.seed_receipt(self.other_id, ident="followup-2", message_id="200")
         self.ops = [self.op(self.other_id, "unrelated-order")]
         self.run_turn()
         self.assertEqual(self.calls, [])
@@ -218,6 +254,28 @@ class ReceiptContextTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
         self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+
+    def test_missing_projected_timestamp_recovers_exact_durable_uid(self):
+        uid = "a" * 32
+        with closing(sqlite3.connect(self.home / "state.db")) as c, c:
+            c.execute("""CREATE TABLE messages (session_id TEXT, message_uid TEXT,
+                      role TEXT, active INTEGER, compacted INTEGER, content TEXT,
+                      timestamp REAL, tool_calls TEXT)""")
+            c.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?)",
+                      (self.ctx.session_id, uid, "assistant", 1, 0, NOTICE, self.stamp, None))
+        rows = transcript()
+        rows[0]["message_uid"] = uid
+        self.assertEqual(self.resolve(messages=rows), ReminderReference(self.fact_id, 1, NOTICE))
+        # The same text and UID in another session or an inactive row are not proof.
+        with closing(sqlite3.connect(self.home / "state.db")) as c, c:
+            c.execute("UPDATE messages SET session_id='other-session'")
+        self.assertTrue(self.resolve(messages=rows).unresolved)
+        with closing(sqlite3.connect(self.home / "state.db")) as c, c:
+            c.execute("UPDATE messages SET session_id=?, active=0", (self.ctx.session_id,))
+        self.assertTrue(self.resolve(messages=rows).unresolved)
+        with closing(sqlite3.connect(self.home / "state.db")) as c, c:
+            c.execute("UPDATE messages SET active=1, content='Different content'")
+        self.assertTrue(self.resolve(messages=rows).unresolved)
 
     def test_bad_timestamps_fail_closed(self):
         for value in (float("nan"), float("inf"), 10**400, True, "1234"):
