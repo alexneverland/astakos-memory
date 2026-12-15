@@ -5,7 +5,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import contextvars
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
+import hashlib
 import json
 import logging
 import os
@@ -21,17 +22,22 @@ from .authz import (
     normalize_visibility,
     resolve_verified_channel,
 )
+from .batch_intent import exact_future_time
 from .curator import AstakosCurator, CuratorConfig, LLMCallable
-from .reminder_context import resolve_reminder_reference
+from .reminder_context import current_steered_turn, resolve_reminder_reference
 from .batch_confirmation import (
     BatchTurn, capture_batch_turn, recheck_batch_turn, prepare_proposal,
     ask_human, commit_proposal, host_interrupted, _MAX_ROUNDS, _CONFIRM_TTL_SECONDS,
-    publish_turn_policy, turn_allows_ordinary_write, verified_batch_facts, confirmation_subjects,
+    publish_turn_policy, turn_allows_ordinary_write, verified_batch_facts, confirmation_subjects, owner_link_matches,
+    clear_schedule_commit, publish_schedule_commit, _host_message_id,
 )
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
 from .gates import select_prefetch_facts
-from .followup import is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist
-from .store import AstakosStore, _expiry_is_current, _utc_now
+from .followup import (
+    clean_notification_title, clean_notification_question, is_pending_tracked_followup,
+    is_tracked_followup_fact, project_followup_for_shortlist,
+)
+from .store import AstakosStore, _expiry_is_current, _utc_now, lifecycle_schedule_allowed
 from .text_norm import contains_secret, memory_validity, redact_secrets, should_skip_prefetch
 
 logger = logging.getLogger(__name__)
@@ -87,6 +93,11 @@ class _TurnSlot:
     batch_rounds: int = 0
     batch_finished: bool = False
     batch_correction: Optional[str] = None
+    started_at: Optional[datetime] = None
+    turn_number: int = 0
+    schedule_attempted: bool = False
+    schedule_request: str = ""
+    schedule_receipt: Optional[Dict[str, Any]] = None
 
 
 def _schema(name: str, description: str, properties: Dict[str, Any], required: tuple = ()) -> Dict[str, Any]:
@@ -122,6 +133,28 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "replace_structured_value": _prop("For explicit UPDATE only: replace the entire structured_value object instead of patching it.", "boolean"),
         },
         ("content",),
+    ),
+    _schema(
+        "astakos_schedule_reminder",
+        "Commit one explicitly requested owner-facing reminder or reschedule to Astakos Memory now. "
+        "Use only for an explicit request to remind the owner at a stated time, not implicit pending items, "
+        "agent-owned work, general chat, or grouped reminder replies. Use delay_seconds for relative requests "
+        "(computed from turn start), or check_at for an explicit offset-aware datetime. For a reply to a single "
+        "verified Bridge reminder, action=reschedule binds that exact reminder; otherwise use its recalled fact_id "
+        "and expected_revision. A committed result verifies durable registration, not delivery; Bridge reconciles it "
+        "under its existing policy. Never use terminal sleep/date or a parallel cron for this same reminder.",
+        {
+            "action": _prop("create or reschedule", enum=["create", "reschedule"]),
+            "content": _prop("For create: self-contained owner task, without credentials or invented details."),
+            "title": _prop("For create: short notification subject in the owner's language."),
+            "question": _prop("Optional natural outcome question ending in ? or ;, no dates/digits."),
+            "delay_seconds": _prop("Relative delay in seconds from the beginning of this user turn.", "integer",
+                                   minimum=1, maximum=31536000),
+            "check_at": _prop("Alternatively: exact future ISO 8601 datetime with UTC offset."),
+            "fact_id": _prop("For reschedule without a verified single reminder: exact recalled fact ID."),
+            "expected_revision": _prop("Current revision of that fact.", "integer", minimum=1),
+        },
+        ("action",),
     ),
     _schema(
         "astakos_recall",
@@ -484,7 +517,19 @@ class AstakosMemoryProvider(MemoryProvider):
         return (
             "# Astakos Memory\n"
             "Structured long-term memory storing curated atomic facts (never raw chat transcripts or secrets). "
-            "Owner-facing pending items are handled by the automatic curator and Bridge owner policy, not manual bridge_create. Agent-owned scheduled actions and their result reports belong to cron; do not make parallel owner reminders. Read the actual cron result when asked for execution status, not a memory of the plan. "
+            "Implicit owner-facing pending items are handled by the automatic curator and Bridge owner policy, not manual bridge_create. "
+            "For an explicit request to remind the owner at a stated time, or explicitly remind them again, call astakos_schedule_reminder "
+            "in that turn and use its actual result. For a relative delay pass delay_seconds; do not calculate it with terminal/date, "
+            "wait with terminal sleep, start a separate timer, or create a parallel cron for the same owner reminder. "
+            "A committed result means the reminder is durably registered; say so naturally with the time from the receipt. "
+            "If bridge_confirm_schedule is available, call it with the committed receipt ID and revision only for this explicit "
+            "request, before the final answer; it checks/enrolls under the existing policy without sending a message. "
+            "If not available, report the verified Memory registration, not a fictional Bridge confirmation. "
+            "Do not tell the owner to set their own timer merely because automatic Bridge reconciliation is asynchronous. "
+            "Distinguish registration from actual delivery or exact arrival time; Bridge policy, polling and quiet hours still apply. "
+            "Only use these scheduling/verification tools for explicit reminder requests or status questions, never ordinary replies. "
+            "On failure report the real reason, do not claim success or invent a parallel reminder. "
+            "Agent-owned scheduled actions and their result reports belong to cron; do not make parallel owner reminders. Read the actual cron result when asked for execution status, not a memory of the plan. "
             "Do not call astakos_remember or create a plain event merely to obtain a Bridge fact ID. "
             "If explicitly asked to save the pending item in memory, use one fact with followup_v1 and responsibility owner/agent/unknown; use check_at for recheck, eta for expected reply, start_at for the event, and deadline only for a real hard deadline. "
             "Never claim a follow-up is enrolled unless Bridge confirms it. "
@@ -509,7 +554,7 @@ class AstakosMemoryProvider(MemoryProvider):
             return self._last_recall_status
 
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
-        del turn_number
+        clear_schedule_commit()
         with self._lock:
             if self._closed or self._ctx is None:
                 return
@@ -533,7 +578,8 @@ class AstakosMemoryProvider(MemoryProvider):
 
         turn_ctx = base.with_turn(session_id=sid, user_id=uid, caller_gsk=gsk, origin_channel=plat)
         prev_slot = self._turn_slot_var.get()
-        slot = _TurnSlot(ctx=turn_ctx, has_author=bool(clean_aid) and not is_bot, is_bot=is_bot)
+        slot = _TurnSlot(ctx=turn_ctx, has_author=bool(clean_aid) and not is_bot, is_bot=is_bot,
+                         started_at=datetime.now().astimezone(), turn_number=turn_number)
         self._turn_slot_var.set(slot)
         linked = self._turn_ctx()
         linked_telegram = (slot.has_author and linked.verified_channel == "telegram"
@@ -669,12 +715,24 @@ class AstakosMemoryProvider(MemoryProvider):
             try:
                 reminder = None
                 slot = self._turn_slot_var.get()
+                steered = current_steered_turn(messages, raw_user, raw_asst, tctx, actor)
+                if steered is not None:
+                    if (steered.unresolved or not linked_actor or not owner_link_matches(home, actor, tctx.user_id)):
+                        return
+                    messages = list(steered.reference_messages)
+                committed_schedule = None
+                scheduling_handled = bool(slot is not None and slot.ctx.session_id == tctx.session_id
+                                          and slot.schedule_attempted)
+                if scheduling_handled and slot.schedule_receipt is not None:
+                    committed_schedule = (slot.schedule_receipt["id"], slot.schedule_receipt["revision"])
                 # Even if the confirmed write changed the original revision, this
                 # remains a grouped turn, not an ordinary extraction opportunity.
-                if slot is not None and slot.batch_turn is not None and slot.ctx.session_id == tctx.session_id:
+                if scheduling_handled:
+                    pass
+                elif slot is not None and slot.batch_turn is not None and slot.ctx.session_id == tctx.session_id:
                     if slot.batch_turn.requires_confirmation:
                         return
-                    if recheck_batch_turn(home, tctx, slot.batch_turn) is None:
+                    if recheck_batch_turn(home, tctx, slot.batch_turn, current_steer=steered is not None) is None:
                         return
                     reminder = slot.batch_turn.reference
                 elif linked_actor and not turn_has_secret:
@@ -688,6 +746,11 @@ class AstakosMemoryProvider(MemoryProvider):
                     default_scope=self._default_visibility,
                     previous_assistant_text=prev_asst,
                     **({"reminder_reference": reminder} if reminder is not None else {}),
+                    **({"steering_updates": steered.updates} if steered is not None else {}),
+                    **({"committed_schedule": committed_schedule} if committed_schedule is not None else {}),
+                    **({"scheduling_handled": True} if scheduling_handled else {}),
+                    **({"request_time": slot.started_at} if slot is not None
+                       and slot.ctx.session_id == tctx.session_id and slot.started_at is not None else {}),
                 )
             except Exception as exc:
                 logger.warning("Astakos sync_turn error: %s", type(exc).__name__)
@@ -824,6 +887,137 @@ class AstakosMemoryProvider(MemoryProvider):
                 return rejected("batch_confirmation_expired")
             return commit_proposal(self._store, proposal, ctx, now, expires=expires)
 
+    def _schedule_reminder_tool(self, args, ctx, slot):
+        """One authoritative, user-scoped schedule write; no sleep or Bridge write."""
+        def reject(reason):
+            return {"status": "rejected", "reason": reason}
+
+        if (slot is None or not slot.has_author or slot.is_bot or not ctx.is_primary_context
+                or not ctx.user_id or ctx.user_id not in self._linked_owners
+                or ctx.verified_channel not in {"telegram", "desktop", "local"}
+                or slot.ctx.session_id != ctx.session_id
+                or slot.ctx.gateway_session_key != ctx.gateway_session_key or slot.started_at is None):
+            return reject("unverified_owner_turn")
+        if not turn_allows_ordinary_write(slot.batch_turn):
+            return reject("batch_requires_confirmation")
+        slot.schedule_attempted = True
+        if not isinstance(args, dict) or set(args) - {
+            "action", "content", "title", "question", "delay_seconds", "check_at", "fact_id", "expected_revision"
+        }:
+            return reject("invalid_arguments")
+        try:
+            request_key = hashlib.sha256(json.dumps(args, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        except (TypeError, ValueError):
+            return reject("invalid_arguments")
+        if slot.schedule_receipt is not None:
+            if slot.schedule_request == request_key:
+                return dict(slot.schedule_receipt)
+            return reject("one_explicit_reminder_per_turn")
+        if ("delay_seconds" in args) == ("check_at" in args):
+            return reject("exactly_one_time_required")
+        now = datetime.now().astimezone()
+        if "delay_seconds" in args:
+            delay = args["delay_seconds"]
+            if type(delay) is not int or not 1 <= delay <= 31536000 or slot.started_at is None:
+                return reject("invalid_delay")
+            check_at = (slot.started_at + timedelta(seconds=delay)).isoformat(timespec="seconds")
+        else:
+            check_at = args["check_at"]
+        if not isinstance(check_at, str) or exact_future_time(check_at, now) is None:
+            return reject("future_offset_time_required")
+        action = args.get("action")
+        if action not in {"create", "reschedule"}:
+            return reject("invalid_action")
+        actor = slot.ctx.user_id
+        if not owner_link_matches(self._hermes_home, actor, ctx.user_id, channel=ctx.origin_channel):
+            return reject("owner_link_changed")
+
+        with self._write_lock:
+            # Recheck after acquiring the lock for parallel tool calls.
+            if slot.schedule_receipt is not None:
+                if slot.schedule_request == request_key:
+                    return dict(slot.schedule_receipt)
+                return reject("one_explicit_reminder_per_turn")
+            if action == "create":
+                if slot.batch_turn is not None or "fact_id" in args or "expected_revision" in args:
+                    return reject("existing_reminder_requires_reschedule")
+                content = args.get("content")
+                title = clean_notification_title(args.get("title"))
+                question = clean_notification_question(args.get("question")) if "question" in args else None
+                if (not isinstance(content, str) or not content.strip() or len(content) > 800
+                        or contains_secret(content) or not title or ("question" in args and not question)):
+                    return reject("invalid_reminder_content")
+                turn_identity = _host_message_id() or (str(slot.turn_number) + "|" + slot.started_at.isoformat())
+                episode = "explicit-reminder-" + hashlib.sha256(
+                    (ctx.session_id + "|" + turn_identity).encode()
+                ).hexdigest()[:32]
+                # Exact per-inbound-message slot, not topic/similarity. A
+                # replay cannot create a fresh episode after completion.
+                prior = self._store.history(ctx=ctx, slot_key=episode, limit=2)
+                if prior:
+                    current = next((f for f in prior if f.get("status") == "active"), None)
+                    env = project_followup_for_shortlist(current.get("structured_value")) if current else None
+                    if (not current or current.get("owner_user_id") != ctx.user_id or not env
+                            or current.get("provenance_ref") != request_key
+                            or env.get("episode_key") != episode or env.get("status") != "scheduled"
+                            or env.get("responsibility") != "owner" or env.get("check_at") is None
+                            or exact_future_time(env["check_at"], now) is None):
+                        return reject("previous_schedule_not_current")
+                    receipt = {"status": "committed", "id": current["id"], "revision": current["revision"],
+                               "check_at": env["check_at"], "bridge_enrollment": "awaiting_reconciliation"}
+                    slot.schedule_request, slot.schedule_receipt = request_key, receipt
+                    publish_schedule_commit(ctx, receipt)
+                    return dict(receipt)
+                envelope = {"category": "task", "status": "scheduled", "responsibility": "owner",
+                            "episode_key": episode, "notification_title": title, "check_at": check_at}
+                if question:
+                    envelope["notification_question"] = question
+                res = self._store.add_fact(content, ctx=ctx, memory_type="fact", slot_key=episode,
+                    visibility="user_private", structured_value={"followup_v1": envelope},
+                    verification_state="user_confirmed", origin_channel=ctx.origin_channel,
+                    provenance_source="tool", provenance_ref=request_key, source="tool")
+            else:
+                fid = args.get("fact_id")
+                rev = args.get("expected_revision")
+                if slot.batch_turn is not None:
+                    if recheck_batch_turn(self._hermes_home, ctx, slot.batch_turn) is None:
+                        return reject("reminder_reference_unverified")
+                    exact_id, exact_rev = slot.batch_turn.reference.bindings[0]
+                    if (fid is not None and fid != exact_id) or (rev is not None and rev != exact_rev):
+                        return reject("reminder_target_mismatch")
+                    fid, rev = exact_id, exact_rev
+                if not isinstance(fid, str) or type(rev) is not int or rev < 1:
+                    return reject("exact_reminder_revision_required")
+                fact = self._store._active_fact_by_id(fid, ctx, now=now)
+                if (not fact or fact.get("owner_user_id") != ctx.user_id or fact.get("revision") != rev
+                        or fact.get("verification_state") != "user_confirmed"
+                        or fact.get("visibility") not in {"global", "user_private"}
+                        or not is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"),
+                                                           fact.get("structured_value"))):
+                    return reject("reminder_unavailable_or_stale")
+                old = project_followup_for_shortlist(fact.get("structured_value"))
+                if not old or old.get("responsibility") == "agent" or not lifecycle_schedule_allowed(fact, check_at, now):
+                    return reject("reminder_schedule_not_allowed")
+                envelope = {"category": old["category"], "episode_key": old["episode_key"],
+                            "status": "scheduled", "responsibility": "owner", "check_at": check_at}
+                # Preserve the subject and all other structured anchors; the
+                # new structured time is authoritative over any older prose.
+                res = self._store.update_fact(fact["content"], ctx=ctx, replaces_id=fid,
+                    expected_revision=rev, memory_type="fact", structured_value={"followup_v1": envelope},
+                    verification_state="user_confirmed", source="tool")
+            saved = self._store._active_fact_by_id(res.get("id", ""), ctx) if res.get("id") else None
+            saved_env = project_followup_for_shortlist(saved.get("structured_value")) if saved else None
+            if (not saved or saved.get("owner_user_id") != ctx.user_id or not saved_env
+                    or saved_env.get("episode_key") != envelope["episode_key"]
+                    or saved_env.get("status") != "scheduled" or saved_env.get("check_at") != check_at
+                    or saved_env.get("responsibility") != "owner"):
+                return reject(res.get("reason") or "schedule_commit_not_verified")
+            receipt = {"status": "committed", "id": saved["id"], "revision": saved["revision"],
+                       "check_at": check_at, "bridge_enrollment": "awaiting_reconciliation"}
+            slot.schedule_request, slot.schedule_receipt = request_key, receipt
+            publish_schedule_commit(ctx, receipt)
+            return dict(receipt)
+
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         with self._lock:
             if self._closed or not self._store or not self._ctx:
@@ -848,6 +1042,8 @@ class AstakosMemoryProvider(MemoryProvider):
         slot = self._turn_slot_var.get()
         if tool_name == "astakos_confirm_batch":
             return json.dumps(self._confirm_batch_tool(args, tctx, slot), ensure_ascii=False)
+        if tool_name == "astakos_schedule_reminder":
+            return json.dumps(self._schedule_reminder_tool(args, tctx, slot), ensure_ascii=False)
         if (slot is not None and not turn_allows_ordinary_write(slot.batch_turn) and tool_name in {
             "astakos_remember", "astakos_forget", "astakos_merge", "astakos_archive_stale"
         }):

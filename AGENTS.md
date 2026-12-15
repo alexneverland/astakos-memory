@@ -62,7 +62,7 @@ Every read, prefetch, history lookup, curator candidate query, relationship expa
 - Contradictory numeric/port/time/polarity updates (`_signals_conflict`) must never deduplicate as `noop_duplicate`.
 - Only positive, active, authorized rows in `entity_relationships` may participate in 1-hop bridge retrieval.
 - Eligible curator ADD/UPDATE output requires `followup_v1`. A new pending item about a protected event gets its own fact and episode key in ordinary turns. Existing event UPDATE authorization still applies. Preserve date-only anchors as dates.
-- For ordinary pending items and rechecks, the automatic curator owns capture; do not make a parallel event solely for Bridge. Explicit changes to an existing tracked item preserve episode identity and use its current fact ID/revision. Never infer a hard deadline from ETA or a check time.
+- For implicit pending items and rechecks, the automatic curator owns capture; explicit single owner reminders use astakos_schedule_reminder, with a durable receipt and separate Bridge verification. Do not use parallel timers for that explicit request; do not make a parallel event solely for Bridge. Explicit changes to an existing tracked item preserve episode identity and use its current fact ID/revision. Never infer a hard deadline from ETA or a check time.
 - Optional `structured_value.followup_v1` metadata is validated and reconciled by `astakos_memory/followup.py` in the existing curator call (`0` extra LLM calls, schema v3 unchanged) for Bridge M5 interoperability; invalid envelopes are dropped safely without discarding valid facts, and semantic category/`episode_key` guards prevent cross-episode closure.
 
 ## 6. Testing Commands & Regression Expectations

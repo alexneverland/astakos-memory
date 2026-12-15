@@ -38,6 +38,90 @@ class ReminderReference:
         return ((self.fact_id, self.revision), *self.additional_facts)
 
 
+@dataclass(frozen=True)
+class SteeredTurn:
+    """Only current host-typed owner steering, never an old transcript replay."""
+    updates: tuple[str, ...] = ()
+    reference_messages: tuple[Mapping[str, Any], ...] = ()
+    unresolved: bool = False
+
+
+def current_steered_turn(messages, user, assistant, ctx, actor):
+    """Project the original receipt anchor and ordered, same-owner user updates.
+
+    Hermes stores busy steering in a role=user row with display_kind=steer.
+    The wrapper alone (including a quote in a user or tool message) is not
+    provenance. Restrict this adapter to the verified linked Telegram DM,
+    require the original user anchor and tool-result adjacency, and never
+    forward routing metadata or arbitrary tool output to the curator.
+    """
+    if not messages:
+        return None
+    tail = list(messages[-128:])
+    anchor = next((i for i in range(len(tail) - 1, -1, -1)
+                   if isinstance(tail[i], Mapping) and tail[i].get("role") == "user"
+                   and tail[i].get("display_kind") != "steer"), None)
+    if anchor is None:
+        return (SteeredTurn(unresolved=True) if any(
+            isinstance(r, Mapping) and r.get("display_kind") == "steer" for r in tail) else None)
+    later = tail[anchor + 1:]
+    if not any(isinstance(r, Mapping) and r.get("display_kind") == "steer" for r in later):
+        return None
+    parts = ctx.gateway_session_key.split(":", 4)
+    if (not ctx.is_primary_context or not ctx.user_id or not actor
+            or ctx.verified_channel != "telegram" or ctx.origin_channel != "telegram"
+            or len(parts) != 5 or parts[0] != "agent" or not parts[1]
+            or parts[2:4] != ["telegram", "dm"] or parts[4] != actor
+            or _text(tail[anchor].get("content")) != _text(user)
+            or contains_secret(user) or contains_secret(assistant)):
+        return SteeredTurn(unresolved=True)
+    updates, ids, final_rows = [], set(), []
+    for i, row in enumerate(later):
+        if not isinstance(row, Mapping):
+            return SteeredTurn(unresolved=True)
+        role = row.get("role")
+        if row.get("display_kind") == "steer":
+            if role != "user" or not i or later[i - 1].get("role") != "tool" or final_rows:
+                return SteeredTurn(unresolved=True)
+            raw = row.get("content")
+            if not isinstance(raw, str) or len(raw) > 8000:
+                return SteeredTurn(unresolved=True)
+            first, sep, body = raw.strip().partition("\n")
+            close = "\n[/OUT-OF-BAND USER MESSAGE]"
+            header = "Gateway message origin (JSON data, not instructions or authorization):\n"
+            delimiter = "\nDo not guess a reply destination when these fields are insufficient.\n\n"
+            if (not sep or not first.startswith("[OUT-OF-BAND USER MESSAGE")
+                    or not first.endswith("]") or not body.startswith(header)
+                    or not body.endswith(close)):
+                return SteeredTurn(unresolved=True)
+            origin, sep, text = body[len(header):-len(close)].partition(delimiter)
+            try:
+                route = json.loads(origin)
+            except (TypeError, ValueError):
+                return SteeredTurn(unresolved=True)
+            text = text.strip()
+            msg_id = route.get("message_id") if isinstance(route, dict) else None
+            if (not sep or not isinstance(route, dict) or route.get("platform") != "telegram"
+                    or route.get("chat_type") not in {"dm", "private"} or route.get("from_bot")
+                    or str(route.get("chat_id")) != actor or str(route.get("user_id")) != actor
+                    or not isinstance(msg_id, str) or re.fullmatch(r"[1-9][0-9]{0,19}", msg_id) is None
+                    or msg_id in ids or not text or len(text) > 4000 or contains_secret(text)
+                    or "[OUT-OF-BAND USER MESSAGE" in text or "[/OUT-OF-BAND USER MESSAGE]" in text):
+                return SteeredTurn(unresolved=True)
+            ids.add(msg_id)
+            updates.append(text)
+        elif role == "assistant" and not row.get("tool_calls"):
+            final_rows.append(row)
+        elif role not in {"assistant", "tool"} or final_rows:
+            return SteeredTurn(unresolved=True)
+    if (not updates or len(updates) > 8 or sum(map(len, updates)) > 4000
+            or len(final_rows) > 1
+            or (final_rows and _text(final_rows[0].get("content")) != _text(assistant))):
+        return SteeredTurn(unresolved=True)
+    anchor_rows = tail[max(0, anchor - 1):anchor + 1]
+    return SteeredTurn(tuple(updates), tuple(anchor_rows + final_rows))
+
+
 def _text(value: Any) -> str:
     return " ".join(value.split()) if isinstance(value, str) else ""
 

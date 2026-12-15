@@ -4,6 +4,7 @@ description: "Astakos Memory — multilingual Greek/Greeklish/English curated SQ
 author: "Lazaros Avramidis (alexneverland)"
 provides_tools:
   - astakos_remember
+  - astakos_schedule_reminder
   - astakos_recall
   - astakos_forget
   - astakos_history
