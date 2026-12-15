@@ -26,6 +26,7 @@ from .reminder_context import resolve_reminder_reference
 from .batch_confirmation import (
     BatchTurn, capture_batch_turn, recheck_batch_turn, prepare_proposal,
     ask_human, commit_proposal, host_interrupted, _MAX_ROUNDS, _CONFIRM_TTL_SECONDS,
+    publish_turn_policy, turn_allows_ordinary_write, verified_batch_facts, confirmation_subjects,
 )
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
 from .gates import select_prefetch_facts
@@ -181,7 +182,8 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "complete/cancel/reschedule, exact future offset-aware ISO datetime for reschedule (null otherwise), "
         "and separate verbatim target/action/time evidence from the user's current reply or host-returned correction. "
         "Do not guess an ambiguous target or time; ask the user to clarify. The tool shows a native human confirmation card "
-        "and applies ALL approved changes atomically. Do not promise success before a committed tool result. "
+        "and applies ALL approved Memory changes atomically. A committed Memory change does not verify delivery enrollment. "
+        "Do not claim enrollment without a separate verified Bridge outcome. "
         "If the tool returns a correction, interpret that human correction and propose again if clear. "
         "Never use astakos_remember, merge, or forget instead to bypass a grouped-reminder confirmation.",
         {"decisions": {"type": "array", "minItems": 1, "maxItems": 8, "items": {
@@ -533,10 +535,12 @@ class AstakosMemoryProvider(MemoryProvider):
         prev_slot = self._turn_slot_var.get()
         slot = _TurnSlot(ctx=turn_ctx, has_author=bool(clean_aid) and not is_bot, is_bot=is_bot)
         self._turn_slot_var.set(slot)
-        if slot.has_author and self._hermes_home is not None:
-            linked = self._turn_ctx()
-            if self._owner_links.get("telegram", {}).get(clean_aid) == linked.user_id:
-                slot.batch_turn = capture_batch_turn(self._hermes_home, linked, clean_aid, message)
+        linked = self._turn_ctx()
+        linked_telegram = (slot.has_author and linked.verified_channel == "telegram"
+                           and self._owner_links.get("telegram", {}).get(clean_aid) == linked.user_id)
+        if linked_telegram and self._hermes_home is not None:
+            slot.batch_turn = capture_batch_turn(self._hermes_home, linked, clean_aid, message)
+        publish_turn_policy(linked, slot.batch_turn, available=linked_telegram)
 
         if not uid or (
             prev_slot is not None
@@ -557,15 +561,19 @@ class AstakosMemoryProvider(MemoryProvider):
             if self._closed or not self._store or not self._ctx or not self._ctx.is_primary_context:
                 return ""
             tctx = self._turn_ctx(session_id=session_id)
-        if slot is not None and slot.batch_turn is not None:
+        if slot is not None and slot.batch_turn is not None and slot.batch_turn.requires_confirmation:
             ref = slot.batch_turn.reference
             if ref.unresolved:
                 return "Astakos: previous reminder is not verifiable. Do not claim or perform a lifecycle change."
+            facts = verified_batch_facts(self._store, ref, tctx, datetime.now().astimezone())
+            subjects = confirmation_subjects(facts or {})
+            display = [f"#{idx}: {subjects.get(fid, 'subject unavailable for confirmation')}"
+                       for idx, (fid, _) in enumerate(ref.bindings, 1)]
             return ("Astakos verified grouped reminder. Interpret the owner's natural reply and use "
                     "astakos_confirm_batch to show one confirmation for all proposed changes. "
                     "Do not call other memory write tools for these items. Current local time: "
                     + datetime.now().astimezone().isoformat(timespec="seconds")
-                    + "\n" + "\n".join(ref.member_texts))
+                    + "\n" + json.dumps(display, ensure_ascii=False))
         if is_trivial_prompt(query) or should_skip_prefetch(query):
             return ""
 
@@ -660,16 +668,18 @@ class AstakosMemoryProvider(MemoryProvider):
                 home = self._hermes_home
             try:
                 reminder = None
-                if linked_actor and not turn_has_secret:
-                    reminder = resolve_reminder_reference(home, tctx, actor=actor, messages=messages,
-                                                         user=raw_user, assistant=raw_asst)
                 slot = self._turn_slot_var.get()
                 # Even if the confirmed write changed the original revision, this
                 # remains a grouped turn, not an ordinary extraction opportunity.
-                if (slot is not None and slot.batch_turn is not None
-                        and slot.ctx.session_id == tctx.session_id
-                        and (slot.batch_turn.user == raw_user or slot.batch_turn.reference.unresolved)):
-                    return
+                if slot is not None and slot.batch_turn is not None and slot.ctx.session_id == tctx.session_id:
+                    if slot.batch_turn.requires_confirmation:
+                        return
+                    if recheck_batch_turn(home, tctx, slot.batch_turn) is None:
+                        return
+                    reminder = slot.batch_turn.reference
+                elif linked_actor and not turn_has_secret:
+                    reminder = resolve_reminder_reference(home, tctx, actor=actor, messages=messages,
+                                                         user=raw_user, assistant=raw_asst)
                 result = curator.curate_turn(
                     user_content,
                     assistant_content,
@@ -750,11 +760,12 @@ class AstakosMemoryProvider(MemoryProvider):
         """
         def rejected(reason):
             return {"status": "rejected", "reason": reason, "ops_applied": 0}
-        if (slot is None or slot.batch_turn is None or slot.batch_finished
+        if (slot is None or slot.batch_turn is None or not slot.batch_turn.requires_confirmation or slot.batch_finished
                 or slot.batch_rounds >= _MAX_ROUNDS or not ctx.user_id
                 or self._store is None or self._hermes_home is None):
             return rejected("batch_context_unavailable")
         turn = slot.batch_turn
+        round_at_proposal = slot.batch_rounds
         now = datetime.now().astimezone()
         user_uid = recheck_batch_turn(self._hermes_home, ctx, turn, now=now)
         if user_uid is None:
@@ -765,7 +776,7 @@ class AstakosMemoryProvider(MemoryProvider):
             raw = json.dumps(args, ensure_ascii=False, allow_nan=False)
         except (ValueError, TypeError, RecursionError):
             return rejected("invalid_batch_proposal")
-        user = slot.batch_correction if slot.batch_correction is not None else turn.user
+        user = slot.batch_correction if slot.batch_correction is not None else (turn.evidence or turn.user)
         titles = {}
         for fid, rev in turn.reference.bindings:
             fact = self._store._active_fact_by_id(fid, ctx, now=now)
@@ -779,14 +790,15 @@ class AstakosMemoryProvider(MemoryProvider):
         if proposal is None:
             return rejected("invalid_batch_proposal")
         with self._lock:
-            if (self._closed or slot.batch_finished or slot.batch_rounds >= _MAX_ROUNDS
-                    or self._turn_slot_var.get() is not slot):
+            if (self._closed or slot.batch_finished or slot.batch_rounds != round_at_proposal
+                    or slot.batch_rounds >= _MAX_ROUNDS or self._turn_slot_var.get() is not slot
+                    or self._turn_ctx() != ctx):
                 return rejected("batch_context_changed")
             slot.batch_rounds += 1
             # Reserve the one live confirmation attempt before yielding to the host.
             slot.batch_finished = True
         expires = time.monotonic() + _CONFIRM_TTL_SECONDS
-        outcome, correction = ask_human(proposal)
+        outcome, correction = ask_human(proposal, ctx, turn.actor)
         if time.monotonic() >= expires:
             return rejected("batch_confirmation_expired")
         if outcome == "correction" and slot.batch_rounds < _MAX_ROUNDS:
@@ -810,7 +822,7 @@ class AstakosMemoryProvider(MemoryProvider):
                 return rejected("batch_interrupted")
             if time.monotonic() >= expires:
                 return rejected("batch_confirmation_expired")
-            return commit_proposal(self._store, proposal, ctx, now)
+            return commit_proposal(self._store, proposal, ctx, now, expires=expires)
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         with self._lock:
@@ -836,9 +848,9 @@ class AstakosMemoryProvider(MemoryProvider):
         slot = self._turn_slot_var.get()
         if tool_name == "astakos_confirm_batch":
             return json.dumps(self._confirm_batch_tool(args, tctx, slot), ensure_ascii=False)
-        if slot is not None and slot.batch_turn is not None and tool_name in {
+        if (slot is not None and not turn_allows_ordinary_write(slot.batch_turn) and tool_name in {
             "astakos_remember", "astakos_forget", "astakos_merge", "astakos_archive_stale"
-        }:
+        }):
             return json.dumps({"status": "rejected", "reason": "batch_requires_confirmation"})
 
         if tool_name == "astakos_remember":

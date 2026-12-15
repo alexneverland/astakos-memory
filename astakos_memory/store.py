@@ -13,6 +13,9 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .batch_intent import exact_future_time
 
 import numpy as np
 
@@ -68,6 +71,52 @@ class _BatchRollback(Exception):
     def __init__(self, result: Dict[str, Any]) -> None:
         super().__init__(result.get("reason") or "batch_rollback")
         self.result = result
+
+
+def lifecycle_schedule_allowed(fact: Mapping[str, Any], value: str, now: datetime) -> bool:
+    """Check hard bounds known to Memory. Bridge owns delivery eligibility and policy."""
+    requested = exact_future_time(value, now)
+    if requested is None:
+        return False
+    structured = fact.get("structured_value") or {}
+    envelope = structured.get("followup_v1") or {}
+    event = envelope.get("event") or {}
+    if not isinstance(event, dict):
+        return False
+    starts = []
+    bounds = [fact.get("valid_until"), envelope.get("due_at"), envelope.get("deadline")]
+    if (project_followup_for_shortlist(structured) or {}).get("category") == "appointment":
+        starts = [v for v in (envelope.get("start_at"), event.get("start_at")) if v is not None]
+        if not starts:
+            return False  # A check-in cannot serve as its own event boundary.
+        bounds.extend(starts)
+    try:
+        instant = datetime.fromisoformat(requested)
+        event_bounds = []
+        for index, value in enumerate(bounds):
+            if value is None:
+                continue
+            boundary = datetime.fromisoformat(value)
+            if boundary.tzinfo is None:
+                if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                    return False
+                zone = ZoneInfo(envelope.get("timezone") or structured.get("timezone") or "")
+                possibilities = [boundary.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
+                                 for fold in (0, 1)]
+                if any(dt.astimezone(zone).replace(tzinfo=None) != boundary for dt in possibilities):
+                    return False
+                boundary = min(possibilities)
+            if instant >= boundary:
+                return False
+            if index >= 3:
+                event_bounds.append(boundary)
+        return len(set(event_bounds)) <= 1
+    except (ValueError, TypeError, OverflowError, ZoneInfoNotFoundError):
+        return False
+
+
+def _confirmation_wall_clock() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _utc_now(now: Optional[datetime] = None) -> str:
@@ -330,7 +379,8 @@ class AstakosStore:
         if self._closed:
             raise RuntimeError("AstakosStore is closed")
 
-    def _write_tx(self, op_name: str, fn: Callable[[sqlite3.Connection], Any], *, max_retries: int = 5) -> Any:
+    def _write_tx(self, op_name: str, fn: Callable[[sqlite3.Connection], Any], *,
+                  max_retries: int = 5, before_commit: Optional[Callable[[], None]] = None) -> Any:
         """Execute mutating work inside an atomic BEGIN IMMEDIATE transaction with busy retry/backoff."""
         self._ensure_open()
         for attempt in range(max_retries):
@@ -344,6 +394,8 @@ class AstakosStore:
                     self._conn.execute(
                         "UPDATE schema_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'mutation_seq'"
                     )
+                    if before_commit is not None:
+                        before_commit()
                     self._conn.execute("COMMIT")
                     self._identity_cache.clear()
                     return res
@@ -1573,6 +1625,8 @@ class AstakosStore:
         ctx: Optional[AccessContext] = None,
         now: Optional[datetime] = None,
         expected_bindings: Optional[Sequence[Tuple[str, int]]] = None,
+        confirmation_deadline: Optional[float] = None,
+        interrupted: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Atomically apply lifecycle-only followup_v1 updates across >=1 tracked facts.
 
@@ -1623,9 +1677,37 @@ class AstakosStore:
                 bindings[binding[0]] = binding[1]
             if any(bindings.get(rid) != rev for rid, rev, _ in validated):
                 return {"status": "rejected", "reason": "invalid_batch_bindings"}
-        now_iso = _utc_now(now)
+        checked_members = []
+        checked_schedules = []
+
+        def confirmation_now():
+            if confirmation_deadline is None:
+                return now or datetime.now(timezone.utc)
+            if interrupted is None or interrupted():
+                raise _BatchRollback({"status": "rejected", "reason": "batch_interrupted"})
+            if time.monotonic() >= confirmation_deadline:
+                raise _BatchRollback({"status": "rejected", "reason": "batch_confirmation_expired"})
+            return _confirmation_wall_clock()
+
+        def validate_current(fact, now_iso):
+            if (not _expiry_is_current(fact["valid_until"], now_iso)
+                    or _expiry_instant(fact["valid_from"]) > _expiry_instant(now_iso)):
+                raise _BatchRollback({"status": "rejected", "reason": "target_not_current"})
+
+        def validate_commit():
+            current = confirmation_now()
+            for fact in checked_members:
+                validate_current(fact, _utc_now(current))
+            for fact, check_at in checked_schedules:
+                if not lifecycle_schedule_allowed(fact, check_at, current):
+                    raise _BatchRollback({"status": "rejected", "reason": "batch_schedule_infeasible"})
+            confirmation_now()
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            current = confirmation_now()
+            now_iso = _utc_now(current)
+            checked_members.clear()
+            checked_schedules.clear()
             clause, params = sql_retrieval_filter(eff_ctx, alias="")
             # Fence every receipt member, including members not selected in the card.
             for rid, revision in bindings.items():
@@ -1634,6 +1716,7 @@ class AstakosStore:
                 if row is None:
                     raise _BatchRollback({"status": "rejected", "reason": "batch_binding_changed"})
                 fact = self._row_to_dict(row)
+                checked_members.append(fact)
                 if (fact["status"] != "active" or fact["revision"] != revision
                         or fact["owner_user_id"] != eff_ctx.user_id
                         or fact["visibility"] not in {"global", "user_private"}
@@ -1641,6 +1724,8 @@ class AstakosStore:
                         or not _expiry_is_current(fact["valid_until"], now_iso)
                         or not is_pending_tracked_followup(fact["memory_type"], fact["relation_type"], fact["structured_value"])):
                     raise _BatchRollback({"status": "rejected", "reason": "batch_binding_changed"})
+            for fact in checked_members:
+                validate_current(fact, now_iso)
             results: List[Dict[str, Any]] = []
             wrote = 0
             for rid, exp_rev, patch in validated:
@@ -1682,6 +1767,12 @@ class AstakosStore:
                 if patch.get("category") != prior["category"] or patch.get("episode_key") != prior["episode_key"]:
                     raise _BatchRollback({"status": "rejected", "reason": "tracked_followup_requires_matching_envelope", "failed_id": rid})
 
+                checked_members.append(primary)
+                if patch["status"] == "scheduled":
+                    check_at = patch.get("check_at")
+                    if not lifecycle_schedule_allowed(primary, check_at, current):
+                        raise _BatchRollback({"status": "rejected", "reason": "batch_schedule_infeasible"})
+                    checked_schedules.append((primary, check_at))
                 struct_val = {"followup_v1": dict(patch)}
                 eff_struct = _patch_structured(old_struct, struct_val)
                 eff_struct = reconcile_followup_patch(old_struct, struct_val, eff_struct)
@@ -1811,7 +1902,8 @@ class AstakosStore:
             return {"status": "updated" if wrote else "unchanged", "ops_applied": wrote, "results": results}
 
         try:
-            return self._write_tx("update_followup_lifecycles", _tx)
+            return self._write_tx("update_followup_lifecycles", _tx,
+                                  before_commit=validate_commit if confirmation_deadline is not None else None)
         except _BatchRollback as exc:
             return exc.result
 

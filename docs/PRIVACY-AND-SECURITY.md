@@ -33,3 +33,16 @@ When `allow_fallback: false`:
 - Every LLM-returned operation must pass deterministic validation (`_ALLOWED_OP_KEYS`, shortlisted `replaces_id` / `source_ids`, valid visibility/type ranges).
 - `text_norm.contains_secret()` blocks API keys (`sk-`, `AIza`, `ghp_`, `xox`, `AKIA`), OAuth/Bearer/Basic headers, JWTs, SSH/WireGuard private keys, credential URLs, and common `.env`/password patterns prior to persistence, logs, caches, or LLM transmission.
 - *Limitation*: Regex scrubbing is heuristic defense-in-depth and cannot identify unknown custom token formats.
+
+## Grouped reminder confirmation
+
+Grouped turns deny ordinary Memory writes and share their mutation verdict with
+Bridge's registered agent tools. A native reply must match the scoped delivery
+journal and a durable current user row. The confirmation card uses only
+verified subjects and specific proposed actions and times. The approved writes
+use one revision-fenced transaction. The native Hermes form callback is the
+trusted human authorization boundary: authorized host responders, including
+privileged attached session viewers, may approve. The text-only result does
+not attest the individual responder or distinguish a selected choice from
+typed text. Restrict host responder permissions to trusted operators. This is
+not owner-only attestation; see [Reminder context](REMINDER-CONTEXT.md).

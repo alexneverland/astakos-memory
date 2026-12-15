@@ -156,14 +156,16 @@ def _durable_stamp(home: Path, ctx: AccessContext, row: Mapping[str, Any]) -> Op
 def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
                                actor: str, messages: Optional[Sequence[Mapping[str, Any]]],
                                user: str, assistant: str,
-                               now: Optional[datetime] = None) -> Optional[ReminderReference]:
+                               now: Optional[datetime] = None,
+                               _native_reply: Optional[tuple[str, str]] = None) -> Optional[ReminderReference]:
     """Fail closed on missing, stale, ambiguous, or differently scoped receipts.
 
     Require a host or exact durable-UID timestamp and one successful
     transport receipt (possibly multiple batch members) in its bounded
-    window, plus the exact current receipt and summary. Recognized
-    but unresolved reminders are distinct from absent context. This is not
-    native Telegram reply-to identity. The owner link is checked by the host
+    window, plus the exact current receipt and summary. The trusted native
+    adapter may instead bind the exact Telegram message ID and full digest.
+    Recognized but unresolved reminders are distinct from absent context.
+    The owner link is checked by the host
     provider and the recipient and scoped fact are checked again.
     """
     parts = ctx.gateway_session_key.split(":", 4)
@@ -173,14 +175,21 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
             or parts[2:4] != ["telegram", "dm"]
             or not actor or actor != parts[4]):
         return None
-    row = _adjacent_assistant_row(messages, user, assistant)
-    if row is None or contains_secret(user) or contains_secret(assistant):
-        return None
+    native_id = None
+    if _native_reply is None:
+        row = _adjacent_assistant_row(messages, user, assistant)
+        if row is None or contains_secret(user) or contains_secret(assistant):
+            return None
+    else:
+        native_id, body = _native_reply
+        if not isinstance(native_id, str) or re.fullmatch(r"[1-9][0-9]{0,19}", native_id) is None:
+            return _unresolved("native_reply_id_unverified")
+        row = {"content": body}
     message = _text(row.get("content"))
     recognized = message.startswith(BRIDGE_PREFIX)
-    if not recognized:
+    if not recognized and native_id is None:
         return None
-    if contains_secret(message):
+    if native_id is None and contains_secret(message):
         return _unresolved("secret_screen")
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -208,7 +217,7 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
                 observed = datetime.fromtimestamp(stamp, timezone.utc)
         except (ValueError, OverflowError, OSError):
             pass
-    if observed is None or not cutoff <= observed <= now:
+    if native_id is None and (observed is None or not cutoff <= observed <= now):
         return _unresolved("timestamp_unverified")
     db = _safe_profile_file(home, "plugin-data", "astakos-followup-bridge", "bridge.db")
     try:
@@ -218,11 +227,20 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
         if db is None:
             return _unresolved("journal_unavailable")
         window = timedelta(seconds=_RECEIPT_WINDOW_SECONDS)
+        if native_id is not None:
+            criterion = "a.message_id=?"
+            receipt_args = (native_id,)
+        else:
+            criterion = """julianday(a.created_at_utc)<=julianday(?)
+                AND (julianday(a.finished_at_utc)>=julianday(?)
+                     OR (a.finished_at_utc IS NULL AND julianday(a.created_at_utc)>=julianday(?)))"""
+            receipt_args = ((observed + window).isoformat(), (observed - window).isoformat(),
+                            (observed - timedelta(seconds=_UNFINISHED_CLAIM_WINDOW_SECONDS)).isoformat())
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")  # One read snapshot for attempts and receipt events.
             rows = conn.execute(
-                """
+                f"""
                 SELECT f.bound_fact_id, f.bound_revision, f.last_sent_fact_id,
                        f.last_sent_revision, f.status, f.last_sent_at_utc,
                        a.bound_fact_id, a.bound_revision, a.finished_at_utc,
@@ -234,15 +252,15 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
                   AND f.delivery_channel='telegram' AND a.target_channel='telegram'
                   AND a.target_recipient=?
                   AND a.status IN ('sent','uncertain','uncertain_sent','claimed')
-                  AND julianday(a.created_at_utc)<=julianday(?)
-                  AND (julianday(a.finished_at_utc)>=julianday(?)
-                       OR (a.finished_at_utc IS NULL
-                           AND julianday(a.created_at_utc)>=julianday(?)))
+                  AND {criterion}
                 LIMIT 21
-                """, (ctx.profile_id, ctx.user_id, "telegram:" + actor,
-                      (observed + window).isoformat(), (observed - window).isoformat(),
-                      (observed - timedelta(seconds=_UNFINISHED_CLAIM_WINDOW_SECONDS)).isoformat()),
+                """, (ctx.profile_id, ctx.user_id, "telegram:" + actor, *receipt_args),
             ).fetchall()
+            if native_id is not None:
+                if not rows and not recognized:
+                    return None
+                if not recognized or contains_secret(message):
+                    return _unresolved("native_reply_body_unverified")
             positions = []
             event_digests = []
             for receipt in rows:
@@ -288,6 +306,8 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
         receipt_id = rows[0][10]
         message_sha = hashlib.sha256(message.encode("utf-8")).hexdigest()
         expected_digest = event_digests[0]
+        if native_id is not None and expected_digest is None and len(rows) > 1:
+            return _unresolved("native_reply_digest_required")
         bindings = []
         for (fid, rev, sent_id, sent_rev, status, sent_at, attempt_id, attempt_rev,
              finished, attempt_status, message_id, latest_id, summary, visibility, channel, _, _) in rows:
@@ -310,7 +330,7 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
                     or visibility not in {"global", "user_private"} or channel not in {None, "telegram"}):
                 return _unresolved("receipt_mismatch")
             sent = datetime.fromisoformat(sent_at)
-            if sent.tzinfo is None or not cutoff <= sent <= now or abs(sent-observed)>window:
+            if sent.tzinfo is None or not cutoff <= sent <= now or (observed is not None and abs(sent-observed)>window):
                 return _unresolved("receipt_time_mismatch")
             if sent_at != rows[0][5] or any(existing == fid for existing, _ in bindings):
                 return _unresolved("batch_mismatch")

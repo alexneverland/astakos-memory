@@ -217,14 +217,15 @@ class ReceiptContextTests(unittest.TestCase):
 
     def invoke_batch_tool(self, decisions, *, answer="approved", correction="", hook=None):
         prompts = []
-        def ask(proposal):
+        def ask(proposal, ctx, actor):
             prompts.append(proposal.question)
             if hook is not None:
                 hook(proposal)
             return answer, correction
         with (patch("astakos_memory.batch_confirmation.host_dm_matches", return_value=True),
               patch("astakos_memory.ask_human", side_effect=ask),
-              patch("astakos_memory.host_interrupted", return_value=False)):
+              patch("astakos_memory.host_interrupted", return_value=False),
+              patch("astakos_memory.batch_confirmation.host_interrupted", return_value=False)):
             result = json.loads(self.provider.handle_tool_call(
                 "astakos_confirm_batch", {"decisions": decisions}, caller_gsk=KEY))
         return result, prompts
@@ -835,14 +836,14 @@ class ReceiptContextTests(unittest.TestCase):
         self.start_batch_tool(user)
         original_update = self.store.update_followup_lifecycles
         raced_id = []
-        def race_second(updates, *, ctx=None, now=None, expected_bindings=None):
+        def race_second(updates, *, ctx=None, now=None, expected_bindings=None, **fence):
             res = self.store.update_fact(
                 "Concurrent independent update on second item.",
                 ctx=self.ctx, replaces_id=self.fact_id, expected_revision=1, now=self.now,
             )
             self.assertEqual(res["status"], "updated")
             raced_id.append(res["id"])
-            return original_update(updates, ctx=ctx, now=now, expected_bindings=expected_bindings)
+            return original_update(updates, ctx=ctx, now=now, expected_bindings=expected_bindings, **fence)
         with patch.object(self.store, "update_followup_lifecycles", side_effect=race_second):
             res, prompts = self.invoke_batch_tool([
                 self.decision(1, "complete", "Both items", "are done"),
@@ -976,7 +977,7 @@ class ReceiptContextTests(unittest.TestCase):
     def test_real_hermes_bound_form_asker_and_memory_manager(self):
         from agent.memory_manager import MemoryManager
         from gateway.session_context import set_session_vars, clear_session_vars
-        from tools.mcp.elicitation import bound_form_asker
+        from tools.mcp import elicitation
         from hermes_constants import set_hermes_home_override, reset_hermes_home_override
         home_token = set_hermes_home_override(self.home)
         self.addCleanup(reset_hermes_home_override, home_token)
@@ -1001,7 +1002,7 @@ class ReceiptContextTests(unittest.TestCase):
                 self.decision(2, "complete", "Equipment check", "is done"),
                 self.decision(1, "cancel", "order shipment", "cancel")]}
             self.assertIn("astakos_confirm_batch", mgr.prefetch_all(user, session_id=self.ctx.session_id))
-            with bound_form_asker(human):
+            with elicitation.bound_form_asker(human):
                 result = json.loads(mgr.handle_tool_call("astakos_confirm_batch", args, caller_gsk=KEY))
             self.assertEqual(result.get("ops_applied"), 2, result)
             self.assertEqual(len(captured), 1)
@@ -1009,7 +1010,7 @@ class ReceiptContextTests(unittest.TestCase):
             self.assertIn("Order shipment", captured[0]["question"])
             self.assertEqual(captured[0]["choices"], ["Cancel", "Confirm all"])
             self.assertEqual(self.calls, [])
-            with bound_form_asker(human):
+            with elicitation.bound_form_asker(human):
                 again = json.loads(mgr.handle_tool_call("astakos_confirm_batch", args, caller_gsk=KEY))
             self.assertEqual(again["ops_applied"], 0)
             self.assertEqual(len(captured), 1)
@@ -1018,21 +1019,170 @@ class ReceiptContextTests(unittest.TestCase):
             mgr.shutdown_all()
 
     @unittest.skipUnless(os.environ.get("HERMES_WORKSPACE"), "requires Hermes host")
-    def test_native_form_callback_must_submit_exact_choice(self):
-        from tools.mcp.elicitation import bound_form_asker
+    def test_native_form_trusts_bound_host_answer_only(self):
+        from tools.mcp import elicitation
         from astakos_memory.batch_confirmation import Proposal, ask_human
         proposal = Proposal((), (), "Confirm the synthetic repair.")
-        with bound_form_asker(None):
-            self.assertEqual(ask_human(proposal), ("unavailable", ""))
-        for raw in ({"outcome": "timed_out", "answers": {"q0": "Confirm all"}},
-                    {"outcome": "submitted", "answers": {"q0": None}},
-                    {"outcome": "submitted", "answers": {"q0": "Confirm all", "extra": True}}):
-            with bound_form_asker(lambda _: raw):
-                self.assertEqual(ask_human(proposal), ("cancelled", ""))
-        with bound_form_asker(lambda _: {"outcome": "submitted", "answers": {"q0": "Confirm all"}}):
-            self.assertEqual(ask_human(proposal), ("approved", ""))
-        with bound_form_asker(lambda _: {"outcome": "submitted", "answers": {"q0": "Change the time"}}):
-            self.assertEqual(ask_human(proposal), ("correction", "Change the time"))
+        with elicitation.bound_form_asker(None):
+            self.assertEqual(ask_human(proposal, self.ctx, ACTOR), ("unavailable", ""))
+
+        def answer(**changes):
+            reply = {"outcome": "submitted", "answers": {"q0": "Confirm all"}, **changes}
+            with elicitation.bound_form_asker(lambda _: reply):
+                return ask_human(proposal, self.ctx, ACTOR)
+
+        self.assertEqual(answer(), ("approved", ""))
+        self.assertEqual(answer(outcome="timed_out"), ("cancelled", ""))
+        self.assertEqual(answer(answers={"q0": "Cancel"}), ("cancelled", ""))
+        self.assertEqual(answer(answers={"q0": "Confirm all", "extra": True}), ("cancelled", ""))
+        self.assertEqual(answer(answers={"q0": "Use a different time"}),
+                         ("correction", "Use a different time"))
+        self.assertEqual(answer(answers={"q0": ["Confirm all"]}), ("cancelled", ""))
+
+    @unittest.skipUnless(os.environ.get("HERMES_WORKSPACE"), "requires Hermes host")
+    def test_native_event_is_bound_by_actual_hermes_gateway_context(self):
+        from gateway.config import Platform
+        from gateway.platforms.event import MessageEvent
+        from gateway.session import SessionSource
+        from gateway.session_context import set_session_vars, clear_session_vars
+        from astakos_memory.batch_confirmation import _native_event
+        source = SessionSource(platform=Platform.TELEGRAM, chat_id=ACTOR, chat_type="dm", user_id=ACTOR)
+        event = MessageEvent(text="Equipment check is done.", source=source, message_id="200",
+                             reply_to_message_id="100", reply_to_text=BATCH_NOTICE, reply_to_is_own_message=True)
+        for inbound_id, expected in (("200", event), ("201", None)):
+            tokens = set_session_vars(platform="telegram", chat_id=ACTOR, user_id=ACTOR,
+                actor_id=ACTOR, message_id=inbound_id, session_id=self.ctx.session_id,
+                session_key=KEY, turn_event=event)
+            try:
+                self.assertIs(_native_event(ACTOR), expected)
+                self.assertIsNone(_native_event("different-actor"))
+            finally:
+                clear_session_vars(tokens)
+
+    def test_native_reply_uses_exact_receipt_without_mirror_and_rejects_stale_or_altered(self):
+        import hashlib
+        from types import SimpleNamespace
+        from astakos_memory.batch_confirmation import capture_batch_turn, recheck_batch_turn
+
+        self.seed_batch()
+        digest = hashlib.sha256(" ".join(self.notice.split()).encode()).hexdigest()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE followup_events SET detail_json=json_set(detail_json,'$.message_sha256',?)", (digest,))
+        event = SimpleNamespace(reply_to_message_id="100", reply_to_text=self.notice,
+                                reply_to_is_own_message=True, text="Complete the equipment check.")
+        db = self.home / "state.db"
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("""CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT,
+                message_uid TEXT, role TEXT, active INTEGER, compacted INTEGER, content TEXT,
+                timestamp REAL, tool_calls TEXT, platform_message_id TEXT)""")
+            conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         (1, self.ctx.session_id, "a"*32, "assistant", 1, 0,
+                          "Unrelated newer reply", self.now.timestamp(), None, None))
+        with (patch("astakos_memory.batch_confirmation._native_event", return_value=event),
+              patch("astakos_memory.batch_confirmation._host_message_id", return_value="200"),
+              patch("astakos_memory.batch_confirmation.host_dm_matches", return_value=True)):
+            turn = capture_batch_turn(self.home, self.ctx, ACTOR, event.text, now=self.now)
+            self.assertTrue(turn.requires_confirmation)
+            self.assertEqual(turn.reference.bindings, ((self.other_id, 1), (self.fact_id, 1)))
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)",
+                             (2, self.ctx.session_id, "b"*32, "user", 1, 0,
+                              event.text, self.now.timestamp(), None, "200"))
+            self.assertEqual(recheck_batch_turn(self.home, self.ctx, turn, now=self.now), "b"*32)
+            stale = capture_batch_turn(self.home, self.ctx, ACTOR, event.text, now=self.now + timedelta(days=2))
+            self.assertTrue(stale.reference.unresolved)
+            event.reply_to_text = self.notice + " altered"
+            self.assertIsNone(recheck_batch_turn(self.home, self.ctx, turn, now=self.now))
+            self.assertTrue(capture_batch_turn(self.home, self.ctx, ACTOR, event.text, now=self.now).reference.unresolved)
+
+    def test_confirmation_transaction_fences_actual_sqlite_writer_contention(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import time
+
+        entered = threading.Event()
+        patch_ = {"replaces_id": self.fact_id, "expected_revision": 1,
+                  "followup_patch": {"category": "task", "episode_key": "equipment-check", "status": "completed"}}
+        with closing(sqlite3.connect(self.store.db_path, isolation_level=None)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            deadline = time.monotonic() + 0.15
+            def interrupted():
+                return False
+            def update():
+                entered.set()
+                return self.store.update_followup_lifecycles([patch_], ctx=self.ctx,
+                    confirmation_deadline=deadline, interrupted=interrupted)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(update)
+                try:
+                    self.assertTrue(entered.wait(2))
+                    time.sleep(max(0, deadline - time.monotonic()) + 0.05)
+                    self.assertFalse(future.done())
+                finally:
+                    other.execute("ROLLBACK")
+                self.assertEqual(future.result(5)["reason"], "batch_confirmation_expired")
+        self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+        self.store._fault_hook = lambda _: interrupted_in_tx.set()
+        interrupted_in_tx = threading.Event()
+        try:
+            result = self.store.update_followup_lifecycles([patch_], ctx=self.ctx,
+                confirmation_deadline=time.monotonic() + 5, interrupted=interrupted_in_tx.is_set)
+            self.assertEqual(result["reason"], "batch_interrupted")
+        finally:
+            self.store._fault_hook = None
+        self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+        result = self.store.update_followup_lifecycles([patch_], ctx=self.ctx,
+            confirmation_deadline=time.monotonic() + 5, interrupted=interrupted)
+        self.assertEqual(result["ops_applied"], 1)
+
+    def test_confirmation_subject_uses_authorized_title_and_rejects_duplicate(self):
+        from astakos_memory.batch_confirmation import prepare_proposal
+        from dataclasses import replace
+        self.seed_batch()
+        ref = self.resolve()
+        ref = replace(ref, member_texts=("Generic delivery", "Generic delivery"))
+        user = "Equipment check is done"
+        raw = json.dumps({"decisions": [self.decision(2, "complete", "Equipment check", "is done")]})
+        proposal = prepare_proposal(self.store, ref, raw, user, self.ctx, self.now)
+        self.assertIn("#2: Equipment check", proposal.question)
+        self.assertNotIn("Generic delivery", proposal.question)
+
+        real_lookup = self.store._active_fact_by_id
+        def lookup(fid, *args, **kwargs):
+            found = real_lookup(fid, *args, **kwargs)
+            found["structured_value"]["followup_v1"]["notification_title"] = "Equipment check"
+            return found
+        with patch.object(self.store, "_active_fact_by_id", side_effect=lookup):
+            self.assertIsNone(prepare_proposal(self.store, ref, raw, user, self.ctx, self.now))
+
+    def test_appointment_feasibility_before_card_and_in_transaction(self):
+        from astakos_memory.batch_confirmation import prepare_proposal
+        from dataclasses import replace
+        start = self.now + timedelta(hours=2)
+        env = {"category": "appointment", "episode_key": "synthetic-appointment",
+               "notification_title": "Workshop visit", "status": "pending", "responsibility": "owner",
+               "requires_preparation": True, "start_at": start.isoformat()}
+        fid = self.store.add_fact("Synthetic appointment", ctx=self.ctx, visibility="user_private",
+            verification_state="user_confirmed", structured_value={"followup_v1": env}, now=self.now)["id"]
+        self.seed_batch()
+        ref = replace(self.resolve(), fact_id=fid)
+        user = "Remind me about the workshop visit in three hours"
+        def proposal(when):
+            dec = self.decision(1, "reschedule", "workshop visit", "Remind me",
+                                when.isoformat(timespec="seconds"), "in three hours")
+            return prepare_proposal(self.store, ref, json.dumps({"decisions": [dec]}),
+                                    user, self.ctx, self.now)
+        self.assertIsNone(proposal(start + timedelta(hours=1)))
+        valid = proposal(self.now + timedelta(hours=1))
+        self.assertIsNotNone(valid)
+        updates = valid.updates()
+        updates[0]["followup_patch"]["check_at"] = (start + timedelta(hours=1)).isoformat(timespec="seconds")
+        result = self.store.update_followup_lifecycles(updates, ctx=self.ctx, now=self.now,
+                                                        expected_bindings=valid.bindings)
+        self.assertEqual(result["reason"], "batch_schedule_infeasible")
+        self.assertEqual(self.store._active_fact_by_id(fid, self.ctx)["revision"], 1)
+        self.assertEqual(self.store.update_followup_lifecycles(valid.updates(), ctx=self.ctx, now=self.now,
+                         expected_bindings=valid.bindings)["ops_applied"], 1)
 
     def test_batch_verifier_configuration_is_removed(self):
         from astakos_memory.curator import CuratorConfig
