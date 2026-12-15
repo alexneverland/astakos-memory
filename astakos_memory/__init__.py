@@ -808,6 +808,8 @@ class AstakosMemoryProvider(MemoryProvider):
                 return rejected("batch_receipt_changed")
             if host_interrupted():
                 return rejected("batch_interrupted")
+            if time.monotonic() >= expires:
+                return rejected("batch_confirmation_expired")
             return commit_proposal(self._store, proposal, ctx, now)
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:

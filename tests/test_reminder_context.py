@@ -355,6 +355,29 @@ class ReceiptContextTests(unittest.TestCase):
             self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
             self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
 
+    def test_confirmation_expiring_while_waiting_for_write_lock(self):
+        self.seed_batch()
+        self.start_batch_tool("Equipment check is done")
+        clock = [100.0]
+        real_lock = self.provider._write_lock
+        class DelayedLock:
+            def __enter__(self):
+                real_lock.acquire()
+                clock[0] = 401.0
+                return self
+            def __exit__(self, *exc):
+                real_lock.release()
+        def approve(_):
+            clock[0] = 399.0
+        with (patch("astakos_memory.time.monotonic", side_effect=lambda: clock[0]),
+              patch.object(self.provider, "_write_lock", DelayedLock())):
+            result, prompts = self.invoke_batch_tool(
+                [self.decision(2, "complete", "Equipment check", "is done")], hook=approve)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(result["reason"], "batch_confirmation_expired")
+        self.assertEqual(result["ops_applied"], 0)
+        self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+
     def test_invalid_proposal_and_unverified_receipt_never_show_card(self):
         self.seed_batch()
         self.start_batch_tool("Equipment check is done")
