@@ -14,6 +14,7 @@ PLUGIN_FILES = (
     "embedder.py",
     "followup.py",
     "reminder_context.py",
+    "batch_intent.py",
     "gates.py",
     "migration.py",
     "store.py",

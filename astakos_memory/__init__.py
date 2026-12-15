@@ -300,6 +300,7 @@ class AstakosMemoryProvider(MemoryProvider):
             provider=str(kwargs.get("curator_provider") or file_cfg.get("curator_provider") or "openai-codex"),
             model=str(kwargs.get("curator_model") or file_cfg.get("curator_model") or "gpt-6.2-sol"),
             allow_fallback=bool(kwargs.get("allow_fallback", file_cfg.get("allow_fallback", False))),
+            batch_verifier_model=str(kwargs.get("batch_verifier_model") or file_cfg.get("batch_verifier_model") or ""),
         )
         self._curator = AstakosCurator(self._store, llm_fn=kwargs.get("llm_fn"), config=curator_cfg)
         self._closed = False
@@ -416,6 +417,7 @@ class AstakosMemoryProvider(MemoryProvider):
         return [
             {"key": "curator_provider", "description": "Curator LLM provider", "default": "openai-codex", "type": "text"},
             {"key": "curator_model", "description": "Curator LLM model", "default": "gpt-6.2-sol", "type": "text"},
+            {"key": "batch_verifier_model", "description": "Optional independent batch verifier model on the same curator provider (blank inherits curator model)", "default": "", "type": "text"},
             {"key": "allow_fallback", "description": "Allow fallback LLM providers on outage", "default": False, "type": "boolean"},
             {"key": "local_files_only", "description": "Use local cached MPNet ONNX only", "default": True, "type": "boolean"},
             {"key": "use_sqlite_vec", "description": "Optional sqlite-vec index", "default": False, "type": "boolean"},

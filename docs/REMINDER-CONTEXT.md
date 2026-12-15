@@ -32,28 +32,42 @@ request independently. Non-reminder turns retain ordinary curation. No guessed m
 
 Memory independently rechecks the active pending fact, owner, channel access,
 revision and lifecycle. The receipt is context, not evidence of completion.
-A single reminder retains normal semantic interpretation. For a batch, an
-independent deterministic selection gate requires exactly one owner-visible
-member, explicitly selected in a reply header at the beginning of the message
-and followed by a colon and nonempty lifecycle payload (e.g. "#2: remind me
-tomorrow"). A unique complete multiword display subject or explicitly quoted
-unique subject fragment may be used instead of the number. A negated marker
-mentioned in free prose is not a selection. Bare confirmation, bare
-rescheduling, natural-language ordinals without an explicit header, competing
-explicit markers/subjects, and unverifiable labels do not select a member.
-A valid header is only scope, not semantic confirmation; the existing curator
-must NOOP if the payload contradicts that scope or does not establish a
-lifecycle change. The post-turn adapter cannot itself issue a chat response;
-the batch header shows the required selection syntax, and the owner may
-restate the request when selection is unresolved.
-The other members are not shortlisted. The existing semantic curator can
-NOOP or issue a validated UPDATE of the selected lifecycle only; unrelated
-updates, new facts, split/merge and forget are rejected. This intentionally
-requires separate replies when several batch members are mentioned.
+A single reminder retains the normal one-call curator interpretation.
+For a verified batch, the curator receives only the ordered owner-visible
+delivery lines, current local time and complete owner reply. It produces a
+small structured decision set (member number, complete/cancel/reschedule,
+precise time if applicable, and exact separate target/action/time evidence
+spans from the owner reply). If there is a nonempty valid proposal, an
+independent skeptical verifier reads the same input without seeing the
+first proposal or the assistant reply. Both decisions must agree on the
+entire set of member, action and normalized UTC time. First-pass abstention
+does not spend a second call. Invalid output, disagreement, timeout or
+unavailable provider cause no writes. No retries or provider fallback on
+this batch path, and no subagents or tools. Model agreement is probabilistic,
+not proof of correct intent.
+
+Natural subject references, explicit ordinals, affirmative corrections and
+explicit collective answers do not require command syntax. Numbered headers
+remain optional and, if explicitly used, independently fence the target.
+Exact evidence spans cannot split a word or reuse the same span as both
+target and action. Evidence is not retained. Model outputs cannot rewrite
+source prose, scope, identity, arbitrary structured fields or other metadata.
+Only an agreed lifecycle patch is constructed by code; the old fact content
+is retained, with its structured followup envelope authoritative for current
+status. Multiple agreed members are preflighted before any write, then updated
+using the existing per-fact revision CAS (not an atomic multi-fact transaction).
+A concurrent change before preflight aborts the whole batch; a race during
+writes can result in only a subset being committed, never a stale overwrite.
+
+The optional batch_verifier_model setting pins a different model on the same
+configured curator provider; blank inherits the curator model. No implicit
+provider/model fallback is introduced. Use an explicitly supported compact
+model if available. The same-model default is two independent prompts, not
+two different model families.
 An explicit request to remind the owner again at a new time is a scheduled
 owner-facing recheck (check_at), preserving the episode. Ambiguous member
-selection or lifecycle intent remains NOOP. The store's existing transactional revision and authorization checks
-remain in force. No completion-word list and no second intent-model invocation.
+selection or lifecycle intent should cause abstention; agreement can still be wrong. The store's existing transactional revision and authorization checks
+remain in force. No completion-word list. A second intent-model invocation is confined to verified batches with valid nonempty proposals.
 A previously skipped short response may now qualify for the ordinary curator
 call; ambiguous intent must remain NOOP. This deliberately sacrifices unrelated
 same-turn curation to avoid accidental lifecycle changes. Existing explicit
@@ -63,4 +77,4 @@ through a reminder.
 Bridge uses numbered batch lines and immutable SENT-event position metadata;
 Autonomous delivery rules are unchanged by this adapter. No backfill,
 historical replay, live DB writes during development or schema migration.
-Mocked semantic decisions test the pipeline, not live model language accuracy.
+Mocked semantic decisions test the pipeline, not live model language accuracy. A separate bounded synthetic provider smoke test may check language handling without production writes.

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import json
 import logging
@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
 from .reminder_context import ReminderReference, select_batch_member
+from .batch_intent import BATCH_CURATOR_SYSTEM, BATCH_VERIFIER_SYSTEM, batch_prompt, parse_batch_intent
 from .followup import is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, sanitize_structured_value_for_curator
 from .gates import DEICTIC_CHANNEL_CUE_RE, extract_explicit_query_channels, fact_applicable_channel
 from .store import (
@@ -112,6 +113,7 @@ class CuratorConfig:
     max_user_chars: int = 4000
     max_assistant_chars: int = 1200
     max_ops_per_turn: int = 8
+    batch_verifier_model: str = ""  # Same pinned provider; blank inherits curator model.
 
 
 _DESKTOP_ONLY_RE = re.compile(
@@ -489,6 +491,115 @@ class AstakosCurator:
                 return None, {"outcome": _classify_llm_exception(exc), "provider": "custom", "model": "custom", "latency_ms": ms}
         return invoke_hermes_aux_llm(_CURATOR_SYSTEM_PROMPT, user_prompt, config=self.config)
 
+    def _call_batch_model(self, system, prompt, *, verifier=False):
+        # Both semantic passes stay on the configured provider, without fallback
+        # or retries. The verifier may explicitly pin a smaller model on it.
+        if self._custom_llm is not None:
+            t0 = time.perf_counter()
+            try:
+                raw = self._custom_llm(system, prompt)
+                outcome = "ok" if raw is not None else "invalid_json"
+            except Exception as exc:
+                raw, outcome = None, _classify_llm_exception(exc)
+            return raw, {"outcome": outcome, "provider": "custom", "model": "custom",
+                         "latency_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        cfg = replace(self.config, allow_fallback=False, max_retries=0,
+                      model=(self.config.batch_verifier_model or self.config.model)
+                      if verifier else self.config.model)
+        return invoke_hermes_aux_llm(system, prompt, config=cfg)
+
+    def _curate_verified_batch(self, reference, facts, user, ctx, now, *, host_local_time):
+        """Two independent semantic readings; only consensus lifecycle fields may be written."""
+        def result(outcome, *, telemetry=None, results=None, wrote=0):
+            telemetry = telemetry or {}
+            self.store.record_curator_metric(
+                outcome, profile_id=ctx.profile_id, provider=str(telemetry.get("provider") or "local"),
+                model=str(telemetry.get("model") or "batch"), latency_ms=float(telemetry.get("latency_ms") or 0),
+                ops_applied=wrote)
+            return {"status": "curated" if wrote or outcome == "ok_noop" else "skipped",
+                    "outcome": outcome, "ops_applied": wrote, "results": results or []}
+
+        # Never truncate the user reply or recover a partial selection from it.
+        if (now.tzinfo is None or not isinstance(user, str) or not user.strip()
+                or len(user) > self.config.max_user_chars or len(user) > 4000
+                or len(reference.bindings) < 2 or len(reference.bindings) > 20
+                or len(reference.member_texts) != len(reference.bindings)
+                or len(facts) != len(reference.bindings)):
+            return result("batch_input_unverified")
+        prompt = batch_prompt(reference, user, now)
+        if contains_secret(prompt):
+            return result("blocked_secret")
+        parse_args = {"user": user, "member_count": len(reference.bindings),
+                      "now": now, "max_ops": self.config.max_ops_per_turn}
+        raw, first_meta = self._call_batch_model(BATCH_CURATOR_SYSTEM, prompt)
+        first = parse_batch_intent(raw, **parse_args)
+        if first is None:
+            return result("batch_curator_invalid", telemetry=first_meta)
+        if not first:
+            # Abstention cannot mutate a fact and does not spend a second call.
+            return result("ok_noop", telemetry=first_meta)
+
+        # The second call receives exactly the same independent data, never the
+        # first result or the assistant's reply, nor unrelated stored memories.
+        raw, second_meta = self._call_batch_model(BATCH_VERIFIER_SYSTEM, prompt, verifier=True)
+        second = parse_batch_intent(raw, **parse_args)
+        self.store.record_curator_metric(
+            "batch_verifier_agreed" if first == second else "batch_verifier_disagreed",
+            profile_id=ctx.profile_id, provider=str(second_meta.get("provider") or ""),
+            model=str(second_meta.get("model") or ""), latency_ms=float(second_meta.get("latency_ms") or 0))
+        if second is None or second != first:
+            return result("batch_consensus_failed", telemetry=first_meta)
+
+        # Preserve the deterministic explicit-number fence as an optional input
+        # convention, not a requirement for free-form conversation.
+        if re.match(r"^\s*#[0-9]+\s*:", user):
+            titles = {fid: (project_followup_for_shortlist(fact.get("structured_value")) or {}).get("notification_title")
+                      for fid, fact in facts.items()}
+            selected = select_batch_member(reference, user, titles)
+            if len(first) != 1 or selected != reference.bindings[next(iter(first)) - 1][0]:
+                return result("batch_explicit_selection_conflict", telemetry=first_meta)
+
+        # Re-read all members before the first write. Each update additionally
+        # uses the original revision CAS; a racing mutation cannot be overwritten.
+        # The existing store provides per-fact transactions, not a batch transaction.
+        current = {}
+        for fid, revision in reference.bindings:
+            fact = self.store._active_fact_by_id(fid, ctx, now=now)
+            if (fact is None or fact.get("revision") != revision or fact.get("owner_user_id") != ctx.user_id
+                    or fact.get("visibility") not in {"global", "user_private"}
+                    or fact.get("verification_state") != "user_confirmed"
+                    or not is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value"))):
+                return result("batch_stale_revision", telemetry=first_meta)
+            current[fid] = fact
+
+        changes = []
+        for index, (action, check_at) in sorted(first.items()):
+            fid, revision = reference.bindings[index - 1]
+            fact = current[fid]
+            prior = project_followup_for_shortlist(fact["structured_value"])
+            # Never grant a new owner-facing reminder to an agent/unknown-owned
+            # source. Legacy absent responsibility is compatible.
+            if prior.get("responsibility", "owner") != "owner":
+                return result("batch_responsibility_conflict", telemetry=first_meta)
+            status = {"complete": "completed", "cancel": "cancelled", "reschedule": "scheduled"}[action]
+            patch = {"category": prior["category"], "episode_key": prior["episode_key"], "status": status}
+            if action == "reschedule":
+                patch.update(responsibility="owner", check_at=check_at)
+            changes.append((fact, revision, patch))
+
+        results, wrote = [], 0
+        for fact, revision, patch in changes:
+            # Preserve the original content and all non-lifecycle metadata.
+            # The structured envelope is authoritative for the new outcome.
+            updated = self.store.update_fact(
+                fact["content"], ctx=ctx, replaces_id=fact["id"], expected_revision=revision,
+                structured_value={"followup_v1": patch}, memory_type="fact",
+                verification_state="user_confirmed", origin_channel=ctx.origin_channel,
+                valid_until=fact.get("valid_until"), now=now, host_local_time=host_local_time)
+            results.append({"action": "UPDATE", **updated})
+            wrote += updated.get("status") == "updated"
+        return result("ok_write" if wrote else "batch_no_write", telemetry=first_meta, results=results, wrote=wrote)
+
     def _complete_split_partition(
         self, replacements: List[Dict[str, Any]], parent: Dict[str, Any], ctx: AccessContext, now: datetime,
     ) -> List[Dict[str, Any]]:
@@ -595,15 +706,15 @@ class AstakosCurator:
                 if len(verified) == 1:
                     referenced = verified
                 else:
-                    titles = {
-                        fid: (project_followup_for_shortlist(fact.get("structured_value")) or {}).get("notification_title")
-                        for fid, fact in verified.items()
-                    }
-                    selected = select_batch_member(reminder_reference, user_text, titles)
-                    if selected in verified:
-                        referenced = {selected: verified[selected]}
-                    else:
-                        logger.info("Bridge reminder correlation deferred: batch_selection_unverified")
+                    owner_message = " ".join((user_text or "").split())
+                    if (_EPISODE_RESCHEDULE.fullmatch(owner_message) or _EPISODE_CORRECTION.fullmatch(owner_message)):
+                        return {"status": "skipped", "outcome": "reminder_explicit_command", "ops_applied": 0, "results": []}
+                    if should_skip_curate(user_text, assistant_text=assistant_text or raw_prev,
+                                          has_reminder_reference=True):
+                        self.store.record_curator_metric("skipped", profile_id=eff_ctx.profile_id, provider="local", model="filter")
+                        return {"status": "skipped", "outcome": "skipped", "ops_applied": 0, "results": []}
+                    return self._curate_verified_batch(reminder_reference, verified, user_text, eff_ctx, now,
+                                                       host_local_time=host_local_time)
         if reminder_reference is not None and (reminder_reference.unresolved or referenced is None):
             # A recognized but unverifiable reminder is not ordinary context.
             # Do not let an implicit reply mutate unrelated facts.
