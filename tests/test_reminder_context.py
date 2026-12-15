@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -66,22 +67,10 @@ class ReceiptContextTests(unittest.TestCase):
             json.dumps({"telegram": {ACTOR: "owner-a"}}), encoding="utf-8")
         self.calls = []
         self.ops = []
-        self.batch_decisions = []
-        self.verifier_decisions = []
-        self.batch_prompts = []
         self.provider = AstakosMemoryProvider()
         self.addCleanup(self.provider.shutdown)
         def model(system, prompt):
             self.calls.append(prompt)
-            from astakos_memory.batch_intent import BATCH_CURATOR_SYSTEM, BATCH_VERIFIER_SYSTEM
-            if system in (BATCH_CURATOR_SYSTEM, BATCH_VERIFIER_SYSTEM):
-                self.batch_prompts.append((system, prompt))
-                response = self.batch_decisions if system == BATCH_CURATOR_SYSTEM else self.verifier_decisions
-                if isinstance(response, Exception):
-                    raise response
-                if isinstance(response, str) or response is None:
-                    return response
-                return json.dumps({"decisions": response})
             return json.dumps({"ops": self.ops})
         self.provider.initialize("test-session", hermes_home=str(self.home),
                                  platform="telegram", gateway_session_key=KEY,
@@ -205,35 +194,77 @@ class ReceiptContextTests(unittest.TestCase):
         return {"member": member, "action": action, "check_at": check_at,
                 "target_evidence": target, "action_evidence": evidence, "time_evidence": time_evidence}
 
-    def agree(self, *decisions):
-        self.batch_decisions = list(decisions)
-        self.verifier_decisions = list(decisions)
+    def start_batch_tool(self, user, *, notice=None, host_turn_start=None):
+        """Prior assistant durable at turn-start; current user durable at tool execution."""
+        notice = self.notice if notice is None else notice
+        db = self.home / "state.db"
+        with closing(sqlite3.connect(db)) as c, c:
+            c.execute("DROP TABLE IF EXISTS messages")
+            c.execute("""CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT,
+                message_uid TEXT, role TEXT, active INTEGER, compacted INTEGER, content TEXT,
+                timestamp REAL, tool_calls TEXT)""")
+            c.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?)",
+                      (1, self.ctx.session_id, "a"*32, "assistant", 1, 0, notice, self.stamp, None))
+        if host_turn_start is None:
+            with patch("astakos_memory.batch_confirmation.host_dm_matches", return_value=True):
+                self.provider.on_turn_start(1, user, author_id=ACTOR, platform="telegram")
+        else:
+            host_turn_start(1, user, author_id=ACTOR, platform="telegram")
+        with closing(sqlite3.connect(db)) as c, c:
+            c.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?)",
+                      (2, self.ctx.session_id, "b"*32, "user", 1, 0, user, self.now.timestamp(), None))
+        return self.provider._turn_slot_var.get()
+
+    def invoke_batch_tool(self, decisions, *, answer="approved", correction="", hook=None):
+        prompts = []
+        def ask(proposal):
+            prompts.append(proposal.question)
+            if hook is not None:
+                hook(proposal)
+            return answer, correction
+        with (patch("astakos_memory.batch_confirmation.host_dm_matches", return_value=True),
+              patch("astakos_memory.ask_human", side_effect=ask),
+              patch("astakos_memory.host_interrupted", return_value=False)):
+            result = json.loads(self.provider.handle_tool_call(
+                "astakos_confirm_batch", {"decisions": decisions}, caller_gsk=KEY))
+        return result, prompts
 
     def test_verified_batch_can_update_only_named_member(self):
         self.seed_batch()
         ref = self.resolve()
-        self.assertFalse(ref.unresolved)
         self.assertEqual(ref.bindings, ((self.other_id, 1), (self.fact_id, 1)))
         outside = self.add_fact("unrelated-third")
         old = self.store._active_fact_by_id(self.other_id, self.ctx)
         check = (self.now + timedelta(hours=4)).isoformat(timespec="seconds")
         user = "Remind me about the order shipment in four hours."
-        self.agree(self.decision(1, "reschedule", "order shipment", "Remind me", check, "in four hours"))
-        self.run_turn(user, "Understood.")
-        self.assertEqual(len(self.calls), 2)
-        self.assertEqual(self.calls[0], self.calls[1])
-        self.assertNotIn(self.other_id, self.calls[0])
-        self.assertNotIn(outside, self.calls[0])
-        self.assertNotIn("Pending synthetic", self.calls[0])
-        self.assertNotIn("Understood.", self.calls[0])
+        slot = self.start_batch_tool(user)
+        self.assertIsNotNone(slot.batch_turn)
+        self.assertEqual(slot.batch_turn.reference.bindings, ref.bindings)
+        prefetch = self.provider.prefetch(user)
+        self.assertIn("astakos_confirm_batch", prefetch)
+        self.assertNotIn(outside, prefetch)
+        dec = self.decision(1, "reschedule", "order shipment", "Remind me", check, "in four hours")
+        result, prompts = self.invoke_batch_tool([dec])
+        self.assertEqual(result["ops_applied"], 1, result)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("Order shipment", prompts[0])
+        self.assertIn(datetime.fromisoformat(check).astimezone().isoformat(sep=" ", timespec="seconds"), prompts[0])
+        self.assertNotIn("Equipment check", prompts[0])
+        self.assertEqual(self.calls, [])
         facts = {f["structured_value"]["followup_v1"]["episode_key"]: f
                  for f in self.store.list_active(ctx=self.ctx)}
         self.assertEqual(facts["equipment-check"]["revision"], 1)
         self.assertEqual(facts["unrelated-third"]["revision"], 1)
         self.assertEqual(facts["unrelated-order"]["revision"], 2)
         self.assertEqual(facts["unrelated-order"]["content"], old["content"])
-        self.assertEqual(facts["unrelated-order"]["structured_value"]["followup_v1"]["status"], "scheduled")
         self.assertEqual(facts["unrelated-order"]["structured_value"]["followup_v1"]["check_at"], check)
+        again, prompts = self.invoke_batch_tool([dec])
+        self.assertEqual(again["status"], "rejected")
+        self.assertEqual(prompts, [])
+        self.provider.sync_turn(user, "Updated.", session_id=self.ctx.session_id,
+            messages=transcript(user, "Updated.", notice=self.notice, stamp=self.stamp),
+            turn_author={"id": ACTOR})
+        self.assertEqual(self.calls, [])
 
     def test_batch_with_stale_member_fails_closed(self):
         self.seed_batch()
@@ -247,118 +278,98 @@ class ReceiptContextTests(unittest.TestCase):
             c.execute("UPDATE followups SET last_sent_summary='Other text' WHERE id='followup-2'")
         self.assertTrue(self.resolve().unresolved)
 
-    def test_ambiguous_batch_cannot_use_model_selected_member(self):
+    def test_post_turn_batch_cannot_mutate_without_host_confirmation(self):
         self.seed_batch()
-        for user in ("Done", "Remind me tomorrow", "the second one", "#1 #2 done",
-                     "#1 equipment check done", "Not #1, the second one is done."):
-            with self.subTest(user=user):
-                self.calls.clear()
-                # An overconfident first model cannot override the independent
-                # verifier's abstention, even if its proposed member is valid.
-                self.batch_decisions = [self.decision(1, "complete", user, user)]
-                self.verifier_decisions = self.batch_decisions
-                self.run_turn(user, "Understood.")
-                self.assertEqual(len(self.calls), 1)
+        self.ops = [self.op(self.other_id, "unrelated-order")]
+        self.run_turn("Both items are done.", "Understood.")
+        self.assertEqual(self.calls, [])
         self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
         self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
 
-    def test_negated_marker_model_disagreement_blocks_mutation(self):
+    def test_unsupported_semantic_proposals_require_owner_approval(self):
         self.seed_batch()
-        self.batch_decisions = [self.decision(1, "complete", "#1", "is done")]
-        self.verifier_decisions = [self.decision(2, "complete", "the second one", "is done")]
-        self.run_turn("Not #1, the second one is done.", "Understood.")
-        self.assertEqual(len(self.calls), 2)
-        self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
-        self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+        for user, dec in (
+            ("Not #1, the second one is done.", self.decision(1, "complete", "#1", "is done")),
+            ("Order shipment is not yet done", self.decision(1, "complete", "Order shipment", "done")),
+            ("Remind me about equipment in 2 hours", self.decision(2, "reschedule", "equipment", "Remind me",
+                (self.now + timedelta(days=5)).isoformat(timespec="seconds"), "hours")),
+            ("Equipment check at 8:30", self.decision(2, "reschedule", "Equipment check", "at",
+                (self.now + timedelta(days=5)).replace(hour=20, minute=30).isoformat(timespec="seconds"), "8:30")),
+        ):
+            with self.subTest(user=user):
+                self.start_batch_tool(user)
+                result, prompts = self.invoke_batch_tool([dec], answer="cancelled")
+                self.assertEqual(result["ops_applied"], 0)
+                self.assertEqual(len(prompts), 1)
+                self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
+                self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+        self.assertEqual(self.calls, [])
 
     def test_explicit_number_uses_verified_rendered_order(self):
         self.seed_batch()
-        user = "#2: done"
-        self.agree(self.decision(2, "complete", "#2", "done"))
-        self.run_turn(user, "Understood.")
-        self.assertEqual(len(self.calls), 2)
+        self.start_batch_tool("#2: done")
+        result, prompts = self.invoke_batch_tool([self.decision(2, "complete", "#2", "done")])
+        self.assertEqual(result["ops_applied"], 1, result)
+        self.assertEqual(len(prompts), 1)
         self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
-        active = {r["structured_value"]["followup_v1"]["episode_key"]: r for r in self.store.list_active(ctx=self.ctx)}
-        self.assertEqual(active["equipment-check"]["revision"], 2)
 
-    def test_matching_models_cannot_override_explicit_number(self):
+    def test_explicit_number_cannot_be_overridden_by_model(self):
         self.seed_batch()
-        self.agree(self.decision(1, "complete", "#2", "done"))
-        self.run_turn("#2: done", "Understood.")
-        self.assertEqual(len(self.calls), 2)
-        self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
-        self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+        self.start_batch_tool("#2: done")
+        result, prompts = self.invoke_batch_tool([self.decision(1, "complete", "#2", "done")])
+        self.assertEqual(result["ops_applied"], 0)
+        self.assertEqual(prompts, [])
 
     def test_natural_negative_correction_selects_affirmed_member(self):
         self.seed_batch()
-        user = "Not #1, the second one is done."
-        self.agree(self.decision(2, "complete", "the second one", "is done"))
-        self.run_turn(user, "Understood.")
-        self.assertEqual(len(self.calls), 2)
-        self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
-        active = {r["structured_value"]["followup_v1"]["episode_key"]: r for r in self.store.list_active(ctx=self.ctx)}
-        self.assertEqual(active["equipment-check"]["structured_value"]["followup_v1"]["status"], "completed")
+        self.start_batch_tool("Not #1, the second one is done.")
+        result, prompts = self.invoke_batch_tool([self.decision(2, "complete", "the second one", "is done")])
+        self.assertEqual(result["ops_applied"], 1, result)
+        self.assertIn("Equipment check", prompts[0])
+        self.assertNotIn("Order shipment", prompts[0])
 
-    def test_collective_reply_can_close_both_on_exact_consensus(self):
+    def test_collective_reply_can_close_both_on_one_confirmation(self):
         self.seed_batch()
-        user = "Both items are done."
-        self.agree(self.decision(1, "complete", "Both items", "are done"),
-                   self.decision(2, "complete", "Both items", "are done"))
-        self.verifier_decisions.reverse()
-        self.run_turn(user, "Understood.")
-        self.assertEqual(len(self.calls), 2)
-        active = self.store.list_active(ctx=self.ctx)
-        self.assertEqual(len(active), 2)
-        self.assertTrue(all(f["revision"] == 2 and f["structured_value"]["followup_v1"]["status"] == "completed" for f in active))
+        self.start_batch_tool("Both items are done.")
+        result, prompts = self.invoke_batch_tool([
+            self.decision(1, "complete", "Both items", "are done"),
+            self.decision(2, "complete", "Both items", "are done")])
+        self.assertEqual(result.get("ops_applied"), 2, result)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("Order shipment", prompts[0])
+        self.assertIn("Equipment check", prompts[0])
+        self.assertTrue(all(f["revision"] == 2 and f["structured_value"]["followup_v1"]["status"] == "completed"
+                            for f in self.store.list_active(ctx=self.ctx)))
 
-    def test_first_abstention_does_not_spend_second_call(self):
-        self.seed_batch()
-        self.run_turn("Done", "Which item?")
-        self.assertEqual(len(self.calls), 1)
-        self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
-
-    def test_batch_disagreement_on_action_time_target_or_subset_blocks_all(self):
+    def test_cancellation_unavailable_or_timeout_never_mutates_any_member(self):
         self.seed_batch()
         user = "Equipment check tomorrow and order shipment done"
         future = (self.now + timedelta(days=1)).isoformat(timespec="seconds")
-        first = self.decision(2, "reschedule", "Equipment check", "tomorrow", future, "tomorrow")
-        self.batch_decisions = [first, self.decision(1, "complete", "order shipment", "done")]
-        variants = [
-            [first],
-            [{**first, "check_at": (self.now+timedelta(days=2)).isoformat(timespec="seconds")}, self.batch_decisions[1]],
-            [{**first, "member": 1}, {**self.batch_decisions[1], "member": 2}],
-            [first, {**self.batch_decisions[1], "action": "cancel"}],
-            None, TimeoutError("timeout"),
-            '{"decisions":[],"decisions":[]}',
-            [first, {**self.batch_decisions[1], "target_evidence": "invented"}],
-        ]
-        for response in variants:
-            with self.subTest(response=response):
-                self.calls.clear()
-                self.verifier_decisions = response
-                self.run_turn(user, "Understood.")
-                self.assertEqual(len(self.calls), 2)
-                self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
-                self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+        decisions = [self.decision(2, "reschedule", "Equipment check", "tomorrow", future, "tomorrow"),
+                     self.decision(1, "complete", "order shipment", "done")]
+        for outcome in ("cancelled", "unavailable", "timed_out"):
+            self.start_batch_tool(user)
+            result, prompts = self.invoke_batch_tool(decisions, answer=outcome)
+            self.assertEqual(result["ops_applied"], 0)
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
+            self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
 
-    def test_batch_invalid_first_response_and_unverified_receipt_never_call_verifier(self):
+    def test_invalid_proposal_and_unverified_receipt_never_show_card(self):
         self.seed_batch()
-        user = "Equipment check is done"
+        self.start_batch_tool("Equipment check is done")
         good = self.decision(2, "complete", "Equipment check", "is done")
         for bad in ([{**good, "member": True}], [{**good, "member": 3}], [good, good],
                     [{**good, "action": "delete"}], [{**good, "target_evidence": "fabricated"}],
                     [{**good, "check_at": self.now.isoformat()}], [{**good, "extra": "value"}]):
-            self.calls.clear()
-            self.batch_decisions = bad
-            self.run_turn(user, "Understood.")
-            self.assertEqual(len(self.calls), 1)
-        self.calls.clear()
+            result, prompts = self.invoke_batch_tool(bad)
+            self.assertEqual(result["ops_applied"], 0)
+            self.assertEqual(prompts, [])
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute("DELETE FROM followup_events")
-        self.agree(good)
-        self.run_turn(user, "Understood.")
-        self.assertEqual(self.calls, [])
-        self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+        result, prompts = self.invoke_batch_tool([good])
+        self.assertEqual(result["ops_applied"], 0)
+        self.assertEqual(prompts, [])
 
     def test_batch_time_normalization_and_missing_time_evidence(self):
         from astakos_memory.batch_intent import parse_batch_intent
@@ -377,49 +388,75 @@ class ReceiptContextTests(unittest.TestCase):
                     {"action_evidence": "equipment"}):
             self.assertIsNone(parse({**valid, **bad}))
 
-    def test_mixed_batch_agreement_applies_only_agreed_lifecycles(self):
+    def test_mixed_batch_applies_all_confirmed_lifecycles(self):
         self.seed_batch()
-        user = "Equipment check is done; cancel the order shipment."
-        self.agree(self.decision(2, "complete", "Equipment check", "is done"),
-                   self.decision(1, "cancel", "order shipment", "cancel"))
-        self.run_turn(user, "Understood.")
-        self.assertEqual(len(self.calls), 2)
-        active = {f["structured_value"]["followup_v1"]["episode_key"]: f
-                  for f in self.store.list_active(ctx=self.ctx)}
+        self.start_batch_tool("Equipment check is done; cancel the order shipment.")
+        result, prompts = self.invoke_batch_tool([
+            self.decision(2, "complete", "Equipment check", "is done"),
+            self.decision(1, "cancel", "order shipment", "cancel")])
+        self.assertEqual(result.get("ops_applied"), 2, result)
+        self.assertEqual(len(prompts), 1)
+        active = {f["structured_value"]["followup_v1"]["episode_key"]: f for f in self.store.list_active(ctx=self.ctx)}
         self.assertEqual(active["equipment-check"]["structured_value"]["followup_v1"]["status"], "completed")
         self.assertEqual(active["unrelated-order"]["structured_value"]["followup_v1"]["status"], "cancelled")
 
-    def test_batch_revision_race_after_verifier_aborts_before_any_write(self):
+    def test_batch_revision_race_during_human_approval_aborts_all_writes(self):
         self.seed_batch()
-        user = "Both items are done."
-        self.agree(self.decision(1, "complete", "Both items", "are done"),
-                   self.decision(2, "complete", "Both items", "are done"))
-        curator = self.provider._curator
-        original = curator._call_batch_model
-        def race(system, prompt, *, verifier=False):
-            response = original(system, prompt, verifier=verifier)
-            if verifier:
-                updated = self.store.update_fact("Synthetic independent update", ctx=self.ctx,
-                    replaces_id=self.fact_id, expected_revision=1, now=self.now)
-                self.assertEqual(updated["status"], "updated")
-            return response
-        with patch.object(curator, "_call_batch_model", side_effect=race):
-            self.run_turn(user, "Understood.")
-        self.assertEqual(len(self.calls), 2)
+        self.start_batch_tool("Both items are done.")
+        def race(_proposal):
+            updated = self.store.update_fact("Synthetic independent update", ctx=self.ctx,
+                replaces_id=self.fact_id, expected_revision=1, now=self.now)
+            self.assertEqual(updated["status"], "updated")
+        result, prompts = self.invoke_batch_tool([
+            self.decision(1, "complete", "Both items", "are done"),
+            self.decision(2, "complete", "Both items", "are done")], hook=race)
+        self.assertEqual(result["ops_applied"], 0)
+        self.assertEqual(len(prompts), 1)
         self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
 
-    def test_batch_routes_both_calls_to_pinned_provider_without_fallback(self):
-        from astakos_memory.curator import CuratorConfig, AstakosCurator
-        curator = AstakosCurator(self.store, config=CuratorConfig(
-            provider="openai-codex", model="primary-model", batch_verifier_model="small-model",
-            allow_fallback=True, max_retries=4))
-        with patch("astakos_memory.curator.invoke_hermes_aux_llm", return_value=("{}", {})) as invoke:
-            curator._call_batch_model("primary", "synthetic input")
-            curator._call_batch_model("verifier", "synthetic input", verifier=True)
-        configs = [call.kwargs["config"] for call in invoke.call_args_list]
-        self.assertEqual([c.model for c in configs], ["primary-model", "small-model"])
-        self.assertTrue(all(c.provider == "openai-codex" and not c.allow_fallback and c.max_retries == 0
-                            for c in configs))
+    def test_human_correction_requires_new_card_and_uses_new_evidence(self):
+        self.seed_batch()
+        self.start_batch_tool("Both items are done.")
+        first, prompts = self.invoke_batch_tool([
+            self.decision(1, "complete", "Both items", "are done"),
+            self.decision(2, "complete", "Both items", "are done")],
+            answer="correction", correction="Only equipment check is done")
+        self.assertEqual(first["status"], "correction_required")
+        self.assertEqual(first["ops_applied"], 0)
+        result, prompts = self.invoke_batch_tool([self.decision(2, "complete", "equipment check", "is done")])
+        self.assertEqual(result["ops_applied"], 1, result)
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn("Order shipment", prompts[0])
+
+    def test_direct_write_tools_cannot_bypass_batch_card(self):
+        self.seed_batch()
+        self.start_batch_tool("Both items are done.")
+        result = json.loads(self.provider.handle_tool_call(
+            "astakos_remember", {"content": "Both done", "replaces_id": self.fact_id}, caller_gsk=KEY))
+        self.assertEqual(result["reason"], "batch_requires_confirmation")
+        result = json.loads(self.provider.handle_tool_call("astakos_confirm_batch",
+            {"decisions": [], "approved": True}, caller_gsk=KEY))
+        self.assertEqual(result["ops_applied"], 0)
+
+    def test_durable_user_uid_changed_during_card_fails_closed(self):
+        self.seed_batch()
+        self.start_batch_tool("Equipment check is done")
+        def race(_proposal):
+            with closing(sqlite3.connect(self.home / "state.db")) as c, c:
+                c.execute("UPDATE messages SET message_uid=? WHERE role='user'", ("c"*32,))
+        result, prompts = self.invoke_batch_tool([
+            self.decision(2, "complete", "Equipment check", "is done")], hook=race)
+        self.assertEqual(result["ops_applied"], 0)
+        self.assertEqual(result["reason"], "batch_receipt_changed")
+
+    def test_owner_link_revoked_during_card_fails_closed(self):
+        self.seed_batch()
+        self.start_batch_tool("Equipment check is done")
+        def race(_proposal):
+            (self.memory_dir / "owner-links.json").write_text("{}", encoding="utf-8")
+        result, prompts = self.invoke_batch_tool([
+            self.decision(2, "complete", "Equipment check", "is done")], hook=race)
+        self.assertEqual(result["ops_applied"], 0)
 
     def test_explicit_quoted_subject_fragment_selects_only_unique_member(self):
         from astakos_memory.reminder_context import select_batch_member
@@ -576,3 +613,405 @@ class ReceiptContextTests(unittest.TestCase):
         self.run_turn(user, "The date has changed.")
         self.assertEqual(self.calls, [])
         self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+
+    def test_batch_intent_structural_validation_is_language_independent(self):
+        from astakos_memory import batch_intent
+        from astakos_memory.batch_intent import parse_batch_intent
+
+        # No hardcoded multilingual negation, number, or time-word regexes/dictionaries.
+        for forbidden in ("_NEG_PREFIX_RE", "_NEG_START_RE", "_ACTION_NEG_PREFIX_RE",
+                          "_NUM_WORDS", "_REL_TIME_RE", "_EXACT_DATE_RE", "_CLOCK_HM_RE", "_CLOCK_H_RE"):
+            self.assertFalse(hasattr(batch_intent, forbidden), forbidden)
+
+        now = datetime.fromisoformat("2026-12-11T17:00:00+02:00")
+        due_2h = (now + timedelta(hours=2)).isoformat(timespec="seconds")
+        too_far = (now + timedelta(days=731)).isoformat(timespec="seconds")
+        valid_el = parse_batch_intent(
+            json.dumps({"decisions": [self.decision(2, "reschedule", "έλεγχο", "Θύμισέ μου", due_2h, "σε 2 ώρες")]}, ensure_ascii=False),
+            user="Θύμισέ μου για τον έλεγχο σε 2 ώρες", member_count=2, now=now,
+        )
+        self.assertIsNotNone(valid_el)
+        # Arbitrary unsupported natural language (e.g. French) is not blocked by keyword lists.
+        valid_fr = parse_batch_intent(
+            json.dumps({"decisions": [self.decision(2, "reschedule", "la vérification", "Rappelle-moi", due_2h, "dans 2 heures")]}, ensure_ascii=False),
+            user="Rappelle-moi pour la vérification dans 2 heures", member_count=2, now=now,
+        )
+        self.assertIsNotNone(valid_fr)
+
+        # Structural invariants still reject bad timestamps, marker mismatches, and invalid spans.
+        bad_cases = (
+            ("Check tomorrow", self.decision(2, "reschedule", "Check", "tomorrow", too_far, "tomorrow")),
+            ("Check at 8:30", self.decision(2, "reschedule", "Check", "at", "2026-12-11T15:00:00+02:00", "8:30")),
+            ("Check at 8:30", self.decision(2, "reschedule", "Check", "at", "2026-12-12T08:30:00", "8:30")),
+            ("#1 done", self.decision(2, "complete", "#1", "done")),
+            ("Check done", self.decision(2, "complete", "Chec", "done")),
+            ("Check done", self.decision(2, "complete", "Check", "done", due_2h, None)),
+            ("Check done", self.decision(2, "complete", "Check", "done", None, "today")),
+        )
+        for user, dec in bad_cases:
+            with self.subTest(user=user, dec=dec):
+                self.assertIsNone(parse_batch_intent(
+                    json.dumps({"decisions": [dec]}, ensure_ascii=False),
+                    user=user, member_count=2, now=now,
+                ))
+
+    def test_numbered_clause_binding_rejects_duplicates_and_cross_clause_evidence(self):
+        self.seed_batch()
+        due = (self.now + timedelta(hours=4)).isoformat(timespec="seconds")
+        for user, decs in (
+            ("#1: done\n#1: cancel", [self.decision(1, "complete", "#1", "done")]),
+            ("#1: done; #1: cancel", [self.decision(1, "complete", "#1", "done")]),
+            ("#2: done\n#2: done", [self.decision(2, "complete", "#2", "done")]),
+            ("#1: done\n#0: cancel", [self.decision(1, "complete", "#1", "done")]),
+            ("#1: done\n#1.5: cancel", [self.decision(1, "complete", "#1", "done")]),
+            ("#1: done\n#2: ", [self.decision(1, "complete", "#1", "done")]),
+            ("#1: Equipment check is done\n#2: cancel", [self.decision(1, "complete", "#1", "done")]),
+            ("#1: done\n#2: cancel", [self.decision(2, "complete", "#2", "done")]),
+            ("#1: done\n#2: remind me at 20:00",
+                [self.decision(1, "reschedule", "#1", "remind me", due, "20:00")]),
+            ("#1: done", [self.decision(2, "complete", "#1", "done")]),
+        ):
+            with self.subTest(user=user):
+                self.start_batch_tool(user)
+                result, prompts = self.invoke_batch_tool(decs)
+                self.assertEqual(result["ops_applied"], 0)
+                self.assertEqual(prompts, [])
+        self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
+        self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+        self.start_batch_tool("#1: done\n#2: cancel")
+        result, prompts = self.invoke_batch_tool([
+            self.decision(1, "complete", "#1", "done"),
+            self.decision(2, "cancel", "#2", "cancel")])
+        self.assertEqual(result.get("ops_applied"), 2, result)
+        self.assertEqual(len(prompts), 1)
+
+    def test_lifecycle_only_update_preserves_relationships_without_top_level_entity(self):
+        rel_fact = self.store.add_fact(
+            "Invoice approval pending from finance for Acme Corp.",
+            ctx=self.ctx,
+            visibility="user_private",
+            applicable_channel="telegram",
+            verification_state="user_confirmed",
+            memory_type="fact",
+            entity="",
+            structured_value={"followup_v1": {
+                "category": "confirmation", "status": "pending",
+                "episode_key": "invoice-no-entity", "notification_title": "Invoice approval",
+            }},
+            relationships=[{"subject": "Alice", "predicate": "owes_invoice", "object": "Acme Corp"}],
+            now=self.now,
+        )
+        old_id = rel_fact["id"]
+        old_row = self.store._active_fact_by_id(old_id, self.ctx, now=self.now)
+        self.assertEqual(old_row["entity"], "")
+        self.assertEqual(old_row["entity_id"], "")
+        active_before = self.store._conn.execute(
+            "SELECT id, subject_name, predicate, object_name, visibility, owner_user_id, applicable_channel "
+            "FROM entity_relationships WHERE source_fact_id = ? AND status = 'active'",
+            (old_id,),
+        ).fetchall()
+        self.assertEqual(len(active_before), 1)
+        old_rel_id = active_before[0]["id"]
+
+        res = self.store.update_followup_lifecycles(
+            [{
+                "replaces_id": old_id,
+                "expected_revision": 1,
+                "followup_patch": {
+                    "category": "confirmation", "episode_key": "invoice-no-entity", "status": "completed",
+                },
+            }],
+            ctx=self.ctx,
+            now=self.now,
+        )
+        self.assertEqual(res["ops_applied"], 1)
+        new_id = res["results"][0]["id"]
+
+        old_rel_after = self.store._conn.execute(
+            "SELECT status FROM entity_relationships WHERE id = ?", (old_rel_id,),
+        ).fetchone()
+        self.assertEqual(old_rel_after["status"], "superseded")
+        active_after = self.store._conn.execute(
+            "SELECT subject_name, predicate, object_name, visibility, owner_user_id, applicable_channel "
+            "FROM entity_relationships WHERE source_fact_id = ? AND status = 'active'",
+            (new_id,),
+        ).fetchall()
+        self.assertEqual(len(active_after), 1)
+        self.assertEqual(dict(active_after[0]), {
+            "subject_name": "Alice",
+            "predicate": "owes_invoice",
+            "object_name": "Acme Corp",
+            "visibility": "user_private",
+            "owner_user_id": self.ctx.user_id,
+            "applicable_channel": "telegram",
+        })
+
+    def test_multilingual_natural_and_multiline_numbered_batch_replies_succeed(self):
+        self.seed_batch()
+        now = self.now.astimezone(timezone(timedelta(hours=2)))
+        due_2h = (now + timedelta(hours=2)).isoformat(timespec="seconds")
+        cases = (
+            ("Θύμισέ μου για τον έλεγχο εξοπλισμού σε 2 ώρες",
+             [self.decision(2, "reschedule", "έλεγχο εξοπλισμού", "Θύμισέ μου", due_2h, "σε 2 ώρες")]),
+            ("Thymise mou gia to equipment check se 2 wres",
+             [self.decision(2, "reschedule", "equipment check", "Thymise mou", due_2h, "se 2 wres")]),
+            ("#2:done", [self.decision(2, "complete", "#2:", "done")]),
+            ("#1: done\n#2: cancel",
+             [self.decision(1, "complete", "#1", "done"), self.decision(2, "cancel", "#2", "cancel")]),
+        )
+        for idx, (user, decs) in enumerate(cases, 1):
+            with self.subTest(user=user):
+                # Re-seed two fresh pending items for each subcase with distinct content.
+                f1 = self.store.add_fact(
+                    f"Pending synthetic unrelated-order-{idx}.", ctx=self.ctx, visibility="user_private",
+                    verification_state="user_confirmed", memory_type="fact",
+                    structured_value={"followup_v1": {"category": "task", "status": "pending",
+                                                      "episode_key": f"unrelated-order-{idx}",
+                                                      "notification_title": "Order shipment"}},
+                    now=self.now,
+                )["id"]
+                f2 = self.store.add_fact(
+                    f"Pending synthetic equipment-check-{idx}.", ctx=self.ctx, visibility="user_private",
+                    verification_state="user_confirmed", memory_type="fact",
+                    structured_value={"followup_v1": {"category": "task", "status": "pending",
+                                                      "episode_key": f"equipment-check-{idx}",
+                                                      "notification_title": "Equipment check"}},
+                    now=self.now,
+                )["id"]
+                with closing(sqlite3.connect(self.db)) as c, c:
+                    c.execute("DELETE FROM followups")
+                    c.execute("DELETE FROM delivery_attempts")
+                    c.execute("DELETE FROM followup_events")
+                self.seed_receipt(f1, ident="followup-2", message=BATCH_NOTICE)
+                self.seed_receipt(f2, ident="followup-1", message=BATCH_NOTICE)
+                with closing(sqlite3.connect(self.db)) as c, c:
+                    c.execute("UPDATE followups SET last_sent_summary=?", (" ".join(BATCH_NOTICE.split()),))
+                    sent = (self.now - timedelta(minutes=2)).isoformat()
+                    for ident, fid, pos in (("followup-2", f1, 1), ("followup-1", f2, 2)):
+                        c.execute("INSERT INTO followup_events VALUES (?,?,?,?,?)", (
+                            ident, "SENT", "telegram", sent, json.dumps({
+                                "attempt_id": "attempt-" + ident, "message_id": "100",
+                                "bound_fact_id": fid, "bound_revision": 1,
+                                "batch_index": pos, "batch_size": 2,
+                            }),
+                        ))
+                ref = resolve_reminder_reference(
+                    self.home, self.ctx, actor=ACTOR,
+                    messages=transcript(user, "Understood.", notice=BATCH_NOTICE, stamp=self.stamp),
+                    user=user, assistant="Understood.", now=now,
+                )
+                self.assertFalse(ref.unresolved)
+                self.start_batch_tool(user, notice=BATCH_NOTICE)
+                res, prompts = self.invoke_batch_tool(decs)
+                self.assertEqual(res["ops_applied"], len(decs), res)
+                self.assertEqual(len(prompts), 1)
+
+    def test_collective_batch_rolls_back_atomically_on_race_or_fault(self):
+        self.seed_batch()
+        user = "Both items are done."
+        self.start_batch_tool(user)
+        original_update = self.store.update_followup_lifecycles
+        raced_id = []
+        def race_second(updates, *, ctx=None, now=None, expected_bindings=None):
+            res = self.store.update_fact(
+                "Concurrent independent update on second item.",
+                ctx=self.ctx, replaces_id=self.fact_id, expected_revision=1, now=self.now,
+            )
+            self.assertEqual(res["status"], "updated")
+            raced_id.append(res["id"])
+            return original_update(updates, ctx=ctx, now=now, expected_bindings=expected_bindings)
+        with patch.object(self.store, "update_followup_lifecycles", side_effect=race_second):
+            res, prompts = self.invoke_batch_tool([
+                self.decision(1, "complete", "Both items", "are done"),
+                self.decision(2, "complete", "Both items", "are done")])
+        self.assertEqual(res["ops_applied"], 0)
+        self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
+        self.assertEqual(self.store._active_fact_by_id(raced_id[0], self.ctx)["revision"], 2)
+
+        # Also test mid-transaction fault rollback after first item SQL executes.
+        f1 = self.add_fact("unrelated-order-fault")
+        f2 = self.add_fact("equipment-check-fault")
+        self.store._fault_hook = lambda op: (_ for _ in ()).throw(RuntimeError("injected_fault")) if op == "update_followup_lifecycles" else None
+        try:
+            with self.assertRaises(RuntimeError):
+                self.store.update_followup_lifecycles([
+                    {"replaces_id": f1, "expected_revision": 1, "followup_patch": {"category": "task", "episode_key": "unrelated-order-fault", "status": "completed"}},
+                    {"replaces_id": f2, "expected_revision": 1, "followup_patch": {"category": "task", "episode_key": "equipment-check-fault", "status": "completed"}},
+                ], ctx=self.ctx, now=self.now)
+        finally:
+            self.store._fault_hook = None
+        self.assertEqual(self.store._active_fact_by_id(f1, self.ctx)["revision"], 1)
+        self.assertEqual(self.store._active_fact_by_id(f2, self.ctx)["revision"], 1)
+        replayed = self.store.update_followup_lifecycles([
+            {"replaces_id": f1, "expected_revision": 1, "followup_patch": {"category": "task", "episode_key": "unrelated-order-fault", "status": "completed"}},
+            {"replaces_id": f2, "expected_revision": 1, "followup_patch": {"category": "task", "episode_key": "equipment-check-fault", "status": "completed"}},
+        ], ctx=self.ctx, now=self.now)
+        self.assertEqual(replayed["ops_applied"], 2)
+
+    def test_lifecycle_only_completion_preserves_dated_repair_validity(self):
+        repair_id = self.store.add_fact(
+            "The equipment is offline since 2026-12-10.",
+            ctx=self.ctx, visibility="user_private", verification_state="user_confirmed",
+            memory_type="fact",
+            structured_value={"followup_v1": {
+                "category": "repair", "status": "pending",
+                "episode_key": "dated-repair", "notification_title": "Offline equipment",
+            }},
+            now=datetime.fromisoformat("2026-12-10T10:00:00+02:00"),
+        )["id"]
+        other = self.add_fact("unrelated-order")
+        now = self.now
+        notice = "Astakos · Follow-ups:\n• #1 Order shipment\n• #2 Offline equipment"
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("DELETE FROM followups")
+            c.execute("DELETE FROM delivery_attempts")
+            c.execute("DELETE FROM followup_events")
+        sent = (now - timedelta(minutes=2)).isoformat()
+        for ident, fid, pos in (("followup-1", other, 1), ("followup-2", repair_id, 2)):
+            with closing(sqlite3.connect(self.db)) as c, c:
+                c.execute("INSERT INTO followups VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (ident, self.ctx.profile_id, "owner-a", "telegram", "user_private",
+                           None, fid, 1, fid, 1, "active", sent, " ".join(notice.split()), "100"))
+                c.execute("INSERT INTO delivery_attempts VALUES (?,?,?,?,?,?,?,?,?,?)",
+                          (ident, "telegram", "telegram:" + ACTOR, "sent", "100", fid, 1, sent, sent, "att-" + ident))
+                c.execute("INSERT INTO followup_events VALUES (?,?,?,?,?)", (
+                    ident, "SENT", "telegram", sent, json.dumps({
+                        "attempt_id": "att-" + ident, "message_id": "100",
+                        "bound_fact_id": fid, "bound_revision": 1,
+                        "batch_index": pos, "batch_size": 2,
+                    }),
+                ))
+        ref = resolve_reminder_reference(
+            self.home, self.ctx, actor=ACTOR,
+            messages=transcript("Offline equipment is fixed.", "Understood.", notice=notice, stamp=(now - timedelta(minutes=2)).timestamp()),
+            user="Offline equipment is fixed.", assistant="Understood.", now=now,
+        )
+        self.assertFalse(ref.unresolved)
+        self.start_batch_tool("Offline equipment is fixed.", notice=notice)
+        res, prompts = self.invoke_batch_tool([self.decision(2, "complete", "Offline equipment", "is fixed")])
+        self.assertEqual(res["ops_applied"], 1)
+        updated = self.store._active_fact_by_id(res["results"][0]["id"], self.ctx)
+        self.assertIsNotNone(updated)
+        self.assertIsNone(updated["valid_until"])
+        self.assertEqual(updated["memory_type"], "fact")
+        self.assertEqual(updated["structured_value"]["followup_v1"]["status"], "completed")
+
+    def test_long_batch_digest_correlation_and_canonical_home_paths(self):
+        import hashlib
+        f1 = self.add_fact("unrelated-order")
+        f2 = self.add_fact("equipment-check")
+        f3 = self.add_fact("third-item")
+        long_notice = (
+            "Astakos · Μερικές εκκρεμότητες για έλεγχο:\n"
+            "• #1 Παραγγελία εξοπλισμού γραφείου — Υπάρχει εξέλιξη ή παραμένει σε αναμονή;\n"
+            "• #2 Έλεγχος εξοπλισμού εργαστηρίου — Ισχύει ακόμη ή άλλαξε κάτι;\n"
+            "• #3 Επιβεβαίωση ραντεβού τεχνικού — Υπάρχει εξέλιξη ή παραμένει σε αναμονή;"
+        )
+        self.assertGreater(len(long_notice), 240)
+        norm = " ".join(long_notice.split())
+        digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+        summary = norm[:237].rsplit(" ", 1)[0] + "\u2026"
+        sent = (self.now - timedelta(minutes=2)).isoformat()
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("DELETE FROM followups")
+            c.execute("DELETE FROM delivery_attempts")
+            c.execute("DELETE FROM followup_events")
+            for idx, (ident, fid) in enumerate((("f-1", f1), ("f-2", f2), ("f-3", f3)), 1):
+                c.execute("INSERT INTO followups VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (ident, self.ctx.profile_id, "owner-a", "telegram", "user_private",
+                           None, fid, 1, fid, 1, "active", sent, summary, "100"))
+                c.execute("INSERT INTO delivery_attempts VALUES (?,?,?,?,?,?,?,?,?,?)",
+                          (ident, "telegram", "telegram:" + ACTOR, "sent", "100", fid, 1, sent, sent, "att-" + ident))
+                c.execute("INSERT INTO followup_events VALUES (?,?,?,?,?)", (
+                    ident, "SENT", "telegram", sent, json.dumps({
+                        "attempt_id": "att-" + ident, "message_id": "100",
+                        "bound_fact_id": fid, "bound_revision": 1,
+                        "batch_index": idx, "batch_size": 3,
+                        "message_sha256": digest,
+                    }),
+                ))
+        # Non-canonical home path (e.g. '..' segment) should resolve cleanly when files inside are real.
+        non_canon_home = self.home / "astakos_memory" / ".."
+        ref = resolve_reminder_reference(
+            non_canon_home, self.ctx, actor=ACTOR,
+            messages=transcript(USER, ANSWER, notice=long_notice, stamp=self.stamp),
+            user=USER, assistant=ANSWER, now=self.now,
+        )
+        self.assertFalse(ref.unresolved)
+        self.assertEqual(ref.bindings, ((f1, 1), (f2, 1), (f3, 1)))
+        # Tampered digest fails closed.
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE followup_events SET detail_json = replace(detail_json, ?, ?)",
+                      (digest, "0" * 64))
+        self.assertTrue(resolve_reminder_reference(
+            self.home, self.ctx, actor=ACTOR,
+            messages=transcript(USER, ANSWER, notice=long_notice, stamp=self.stamp),
+            user=USER, assistant=ANSWER, now=self.now,
+        ).unresolved)
+
+    @unittest.skipUnless(os.environ.get("HERMES_WORKSPACE"), "requires Hermes host")
+    def test_real_hermes_bound_form_asker_and_memory_manager(self):
+        from agent.memory_manager import MemoryManager
+        from gateway.session_context import set_session_vars, clear_session_vars
+        from tools.mcp.elicitation import bound_form_asker
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+        home_token = set_hermes_home_override(self.home)
+        self.addCleanup(reset_hermes_home_override, home_token)
+        self.seed_batch()
+        mgr = MemoryManager()
+        mgr.add_provider(self.provider)
+        user = "Equipment check is done; cancel the order shipment."
+        captured = []
+        def human(questions):
+            captured.extend(questions)
+            self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+            self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
+            return {"outcome": "submitted", "answers": {"q0": "Confirm all"}}
+        tokens = set_session_vars(platform="telegram", source="telegram", chat_id=ACTOR,
+            chat_type="dm", user_id=ACTOR, actor_id=ACTOR, session_key=KEY,
+            session_id=self.ctx.session_id)
+        try:
+            slot = self.start_batch_tool(user, host_turn_start=mgr.on_turn_start)
+            self.assertIsNotNone(slot.batch_turn)
+            self.assertFalse(slot.batch_turn.reference.unresolved)
+            args = {"decisions": [
+                self.decision(2, "complete", "Equipment check", "is done"),
+                self.decision(1, "cancel", "order shipment", "cancel")]}
+            self.assertIn("astakos_confirm_batch", mgr.prefetch_all(user, session_id=self.ctx.session_id))
+            with bound_form_asker(human):
+                result = json.loads(mgr.handle_tool_call("astakos_confirm_batch", args, caller_gsk=KEY))
+            self.assertEqual(result.get("ops_applied"), 2, result)
+            self.assertEqual(len(captured), 1)
+            self.assertIn("Equipment check", captured[0]["question"])
+            self.assertIn("Order shipment", captured[0]["question"])
+            self.assertEqual(captured[0]["choices"], ["Cancel", "Confirm all"])
+            self.assertEqual(self.calls, [])
+            with bound_form_asker(human):
+                again = json.loads(mgr.handle_tool_call("astakos_confirm_batch", args, caller_gsk=KEY))
+            self.assertEqual(again["ops_applied"], 0)
+            self.assertEqual(len(captured), 1)
+        finally:
+            clear_session_vars(tokens)
+            mgr.shutdown_all()
+
+    @unittest.skipUnless(os.environ.get("HERMES_WORKSPACE"), "requires Hermes host")
+    def test_native_form_callback_must_submit_exact_choice(self):
+        from tools.mcp.elicitation import bound_form_asker
+        from astakos_memory.batch_confirmation import Proposal, ask_human
+        proposal = Proposal((), (), "Confirm the synthetic repair.")
+        with bound_form_asker(None):
+            self.assertEqual(ask_human(proposal), ("unavailable", ""))
+        for raw in ({"outcome": "timed_out", "answers": {"q0": "Confirm all"}},
+                    {"outcome": "submitted", "answers": {"q0": None}},
+                    {"outcome": "submitted", "answers": {"q0": "Confirm all", "extra": True}}):
+            with bound_form_asker(lambda _: raw):
+                self.assertEqual(ask_human(proposal), ("cancelled", ""))
+        with bound_form_asker(lambda _: {"outcome": "submitted", "answers": {"q0": "Confirm all"}}):
+            self.assertEqual(ask_human(proposal), ("approved", ""))
+        with bound_form_asker(lambda _: {"outcome": "submitted", "answers": {"q0": "Change the time"}}):
+            self.assertEqual(ask_human(proposal), ("correction", "Change the time"))
+
+    def test_batch_verifier_configuration_is_removed(self):
+        from astakos_memory.curator import CuratorConfig
+        self.assertFalse(hasattr(CuratorConfig(), "batch_verifier_model"))
+        self.assertNotIn("batch_verifier_model", [item["key"] for item in self.provider.get_config_schema()])

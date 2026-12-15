@@ -5,6 +5,5 @@
   "model_name": "sentence-transformers/paraphrase-multilingual-mpnet-base-v2",
   "local_files_only": true,
   "use_sqlite_vec": false,
-  "show_recall_notification": false,
-  "batch_verifier_model": ""
+  "show_recall_notification": false
 }

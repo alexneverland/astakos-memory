@@ -8,12 +8,14 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 from pathlib import Path
 import json
 import logging
 import math
 import re
 import sqlite3
+import stat
 from typing import Any, Mapping, Optional, Sequence
 
 from .authz import AccessContext
@@ -89,6 +91,7 @@ BRIDGE_PREFIX = "Astakos · "
 _RECEIPT_WINDOW_SECONDS = 5
 # Bridge validates max_batch_size in 1..20. Read one extra to detect overflow.
 _MAX_RECEIPT_BATCH = 20
+_MAX_RECEIPT_MESSAGE_CHARS = 1200
 # Companion uses a 120s delivery lease and a 120s transport timeout.
 # Retain a conservative five-minute overlap for unfinished claims only;
 # completed/uncertain historical receipts are never excluded by claim age.
@@ -98,6 +101,24 @@ _UNFINISHED_CLAIM_WINDOW_SECONDS = 300
 def _unresolved(reason: str) -> ReminderReference:
     logger.info("Bridge reminder correlation deferred: %s", reason)
     return ReminderReference("", 0, "", unresolved=True)
+
+
+def _safe_profile_file(home: Path, *parts: str) -> Optional[Path]:
+    """Verify a file under a resolved Hermes home without traversing symlinks/reparse points."""
+    try:
+        base = home.resolve()
+        cur = base
+        for part in parts:
+            cur = cur / part
+            info = cur.lstat()
+            if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return None
+        if not cur.is_file() or cur.resolve() != cur:
+            return None
+        return cur
+    except OSError:
+        return None
 
 
 def _durable_stamp(home: Path, ctx: AccessContext, row: Mapping[str, Any]) -> Optional[float]:
@@ -110,9 +131,9 @@ def _durable_stamp(home: Path, ctx: AccessContext, row: Mapping[str, Any]) -> Op
     uid = row.get("message_uid")
     if not isinstance(uid, str) or re.fullmatch(r"[a-fA-F0-9]{32}", uid) is None:
         return None
-    db = home / "state.db"
+    db = _safe_profile_file(home, "state.db")
     try:
-        if not db.is_file() or db.resolve() != db.absolute():
+        if db is None:
             return None
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
             conn.execute("PRAGMA query_only=ON")
@@ -189,12 +210,12 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
             pass
     if observed is None or not cutoff <= observed <= now:
         return _unresolved("timestamp_unverified")
-    db = home / "plugin-data" / "astakos-followup-bridge" / "bridge.db"
+    db = _safe_profile_file(home, "plugin-data", "astakos-followup-bridge", "bridge.db")
     try:
         # Count historical attempts before considering current labels/bindings.
         # An older reminder whose latest summary has since changed must not be
         # silently associated with a newer item having the same text.
-        if not db.is_file() or db.resolve() != db.absolute():
+        if db is None:
             return _unresolved("journal_unavailable")
         window = timedelta(seconds=_RECEIPT_WINDOW_SECONDS)
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
@@ -223,6 +244,7 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
                       (observed - timedelta(seconds=_UNFINISHED_CLAIM_WINDOW_SECONDS)).isoformat()),
             ).fetchall()
             positions = []
+            event_digests = []
             for receipt in rows:
                 details = conn.execute(
                     """SELECT detail_json FROM followup_events
@@ -235,6 +257,16 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
                 detail = json.loads(details[0][0]) if details else {}
                 if not isinstance(detail, dict):
                     return _unresolved("batch_receipt_event_invalid")
+                if "message_sha256" in detail:
+                    digest = detail.get("message_sha256")
+                    if (not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                            or detail.get("bound_fact_id") != receipt[0]
+                            or detail.get("bound_revision") != receipt[1]
+                            or detail.get("message_id") != receipt[10]):
+                        return _unresolved("batch_receipt_event_invalid")
+                    event_digests.append(digest)
+                else:
+                    event_digests.append(None)
                 if "batch_index" in detail or "batch_size" in detail:
                     position, size = detail.get("batch_index"), detail.get("batch_size")
                     if (type(position) is not int or type(size) is not int
@@ -248,14 +280,28 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
                     positions.append(None)
         if not rows or len(rows) > _MAX_RECEIPT_BATCH:
             return _unresolved("receipt_count")
+        if len(set(event_digests)) != 1:
+            return _unresolved("batch_receipt_event_invalid")
         # Multiple journal rows are one delivery only when every row proves
         # the same successful transport receipt. Separate sends with matching
         # text, uncertain attempts and partial/stale batches remain ambiguous.
         receipt_id = rows[0][10]
+        message_sha = hashlib.sha256(message.encode("utf-8")).hexdigest()
+        expected_digest = event_digests[0]
         bindings = []
         for (fid, rev, sent_id, sent_rev, status, sent_at, attempt_id, attempt_rev,
              finished, attempt_status, message_id, latest_id, summary, visibility, channel, _, _) in rows:
-            if (len(row["content"]) >= 240 or message != summary
+            if expected_digest is not None:
+                summary_ok = isinstance(summary, str) and (
+                    (len(message) <= 240 and summary == message)
+                    or (len(message) > 240 and len(summary) <= 240
+                        and summary.endswith("\u2026") and message.startswith(summary[:-1]))
+                )
+                content_ok = (len(row["content"]) <= _MAX_RECEIPT_MESSAGE_CHARS
+                              and expected_digest == message_sha and summary_ok)
+            else:
+                content_ok = len(row["content"]) < 240 and message == summary
+            if (not content_ok
                     or attempt_status != "sent" or not message_id
                     or message_id != latest_id or message_id != receipt_id
                     or not isinstance(fid, str) or not fid or type(rev) is not int or rev < 1

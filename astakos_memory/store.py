@@ -11,7 +11,7 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
 import numpy as np
@@ -60,6 +60,14 @@ _CORRECTION_RE = re.compile(
     r"\b(?:πλεον|αλλαξε|αντι\s+για|δεν\s+ειναι\s+πια|μεταφερθηκε|σταματησε|"
     r"changed\s+to|now\s+uses|switched\s+to|instead\s+of|no\s+longer|replaced\s+with)\b"
 )
+
+
+class _BatchRollback(Exception):
+    """Internal control flow to roll back an entire atomic lifecycle batch."""
+
+    def __init__(self, result: Dict[str, Any]) -> None:
+        super().__init__(result.get("reason") or "batch_rollback")
+        self.result = result
 
 
 def _utc_now(now: Optional[datetime] = None) -> str:
@@ -1557,6 +1565,255 @@ class AstakosStore:
             return {"status": "updated", "id": new_id, "revision": next_rev, "superseded_ids": superseded_ids}
 
         return self._write_tx("update_fact", _tx)
+
+    def update_followup_lifecycles(
+        self,
+        updates: Sequence[Mapping[str, Any]],
+        *,
+        ctx: Optional[AccessContext] = None,
+        now: Optional[datetime] = None,
+        expected_bindings: Optional[Sequence[Tuple[str, int]]] = None,
+    ) -> Dict[str, Any]:
+        """Atomically apply lifecycle-only followup_v1 updates across >=1 tracked facts.
+
+        Preserves each source fact's validated prose, validity interval, scope,
+        channel, and non-lifecycle metadata, rolling back all rows on any failed CAS.
+        """
+        eff_ctx = ctx or self._ctx()
+        if isinstance(updates, (str, bytes)) or not isinstance(updates, Sequence) or not 1 <= len(updates) <= 20:
+            return {"status": "rejected", "reason": "invalid_batch_updates"}
+        if not eff_ctx.user_id:
+            return {"status": "rejected", "reason": "missing_owner_context"}
+
+        validated: List[Tuple[str, int, Dict[str, Any]]] = []
+        seen_ids: Set[str] = set()
+        for spec in updates:
+            if not isinstance(spec, Mapping):
+                return {"status": "rejected", "reason": "invalid_batch_updates"}
+            rid = spec.get("replaces_id")
+            exp_rev = spec.get("expected_revision")
+            raw_patch = spec.get("followup_patch")
+            if (not isinstance(rid, str) or not rid or len(rid) > 256
+                    or any(c.isspace() or not c.isprintable() for c in rid) or rid in seen_ids):
+                return {"status": "rejected", "reason": "invalid_replaces_id"}
+            if type(exp_rev) is not int or exp_rev < 1:
+                return {"status": "rejected", "reason": "invalid_expected_revision"}
+            if (not isinstance(raw_patch, dict) or payload_contains_secret(raw_patch)
+                    or not set(raw_patch) <= {"category", "episode_key", "status", "responsibility", "check_at"}
+                    or raw_patch.get("status") not in {"completed", "cancelled", "scheduled"}
+                    or ("responsibility" in raw_patch and raw_patch["responsibility"] != "owner")
+                    or (raw_patch["status"] == "scheduled") != bool(raw_patch.get("check_at"))
+                    or (raw_patch["status"] != "scheduled" and "check_at" in raw_patch)):
+                return {"status": "rejected", "reason": "invalid_followup_patch"}
+            patch = sanitize_followup_v1(raw_patch, allow_null_schedule=True)
+            if patch is None or not patch.get("category") or not patch.get("episode_key"):
+                return {"status": "rejected", "reason": "invalid_followup_patch"}
+            seen_ids.add(rid)
+            validated.append((rid, exp_rev, patch))
+
+        bindings = {}
+        if expected_bindings is not None:
+            if not isinstance(expected_bindings, (tuple, list)) or not 1 <= len(expected_bindings) <= 20:
+                return {"status": "rejected", "reason": "invalid_batch_bindings"}
+            for binding in expected_bindings:
+                if (not isinstance(binding, (tuple, list)) or len(binding) != 2
+                        or not isinstance(binding[0], str) or not binding[0]
+                        or type(binding[1]) is not int or binding[1] < 1 or binding[0] in bindings):
+                    return {"status": "rejected", "reason": "invalid_batch_bindings"}
+                bindings[binding[0]] = binding[1]
+            if any(bindings.get(rid) != rev for rid, rev, _ in validated):
+                return {"status": "rejected", "reason": "invalid_batch_bindings"}
+        now_iso = _utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            clause, params = sql_retrieval_filter(eff_ctx, alias="")
+            # Fence every receipt member, including members not selected in the card.
+            for rid, revision in bindings.items():
+                row = conn.execute(f"SELECT * FROM facts WHERE id=? AND {clause}",
+                                   (rid, *params)).fetchone()
+                if row is None:
+                    raise _BatchRollback({"status": "rejected", "reason": "batch_binding_changed"})
+                fact = self._row_to_dict(row)
+                if (fact["status"] != "active" or fact["revision"] != revision
+                        or fact["owner_user_id"] != eff_ctx.user_id
+                        or fact["visibility"] not in {"global", "user_private"}
+                        or fact["verification_state"] != "user_confirmed"
+                        or not _expiry_is_current(fact["valid_until"], now_iso)
+                        or not is_pending_tracked_followup(fact["memory_type"], fact["relation_type"], fact["structured_value"])):
+                    raise _BatchRollback({"status": "rejected", "reason": "batch_binding_changed"})
+            results: List[Dict[str, Any]] = []
+            wrote = 0
+            for rid, exp_rev, patch in validated:
+                row = conn.execute(f"SELECT * FROM facts WHERE id = ? AND {clause}", (rid, *params)).fetchone()
+                if row is None:
+                    raise _BatchRollback({"status": "rejected", "reason": "target_not_found_or_unauthorized", "failed_id": rid})
+                if row["status"] != "active":
+                    raise _BatchRollback({"status": "rejected", "reason": f"target_not_active:{row['status']}", "failed_id": rid})
+                primary = self._row_to_dict(row)
+                if int(primary.get("revision") or 1) != exp_rev:
+                    raise _BatchRollback({
+                        "status": "rejected",
+                        "reason": "stale_revision",
+                        "failed_id": rid,
+                        "expected": exp_rev,
+                        "actual": primary.get("revision"),
+                    })
+                if (primary.get("owner_user_id") != eff_ctx.user_id
+                        or primary.get("visibility") not in {"global", "user_private"}
+                        or primary.get("verification_state") != "user_confirmed"):
+                    raise _BatchRollback({"status": "rejected", "reason": "unauthorized_batch_target", "failed_id": rid})
+                ok_m, m_reason = can_mutate_target(eff_ctx, primary)
+                if not ok_m:
+                    raise _BatchRollback({"status": "rejected", "reason": m_reason, "failed_id": rid})
+                try:
+                    if (_expiry_instant(primary["valid_from"]) > _expiry_instant(now_iso)
+                            or not _expiry_is_current(primary["valid_until"], now_iso)):
+                        raise _BatchRollback({"status": "rejected", "reason": "target_not_current", "failed_id": rid})
+                except (ValueError, TypeError, OverflowError):
+                    raise _BatchRollback({"status": "rejected", "reason": "target_not_current", "failed_id": rid})
+                if not is_pending_tracked_followup(primary.get("memory_type"), primary.get("relation_type"), primary.get("structured_value")):
+                    raise _BatchRollback({"status": "rejected", "reason": "not_pending_tracked_followup", "failed_id": rid})
+                old_struct = primary.get("structured_value")
+                if not isinstance(old_struct, dict):
+                    raise _BatchRollback({"status": "rejected", "reason": "invalid_existing_structured_value", "failed_id": rid})
+                prior = project_followup_for_shortlist(old_struct)
+                if prior is None or prior.get("responsibility", "owner") != "owner":
+                    raise _BatchRollback({"status": "rejected", "reason": "batch_responsibility_conflict", "failed_id": rid})
+                if patch.get("category") != prior["category"] or patch.get("episode_key") != prior["episode_key"]:
+                    raise _BatchRollback({"status": "rejected", "reason": "tracked_followup_requires_matching_envelope", "failed_id": rid})
+
+                struct_val = {"followup_v1": dict(patch)}
+                eff_struct = _patch_structured(old_struct, struct_val)
+                eff_struct = reconcile_followup_patch(old_struct, struct_val, eff_struct)
+                old_env = old_struct.get("followup_v1")
+                new_env = eff_struct.get("followup_v1")
+                if (isinstance(old_env, dict) and isinstance(new_env, dict)
+                        and "responsibility" in old_env and "responsibility" not in new_env
+                        and old_env.get("episode_key") == new_env.get("episode_key")):
+                    new_env["responsibility"] = normalize_followup_responsibility(old_env["responsibility"])
+                if "migration_batch_id" in old_struct:
+                    eff_struct["migration_batch_id"] = old_struct["migration_batch_id"]
+                if payload_contains_secret(eff_struct):
+                    raise _BatchRollback({"status": "rejected", "reason": "secret_detected", "failed_id": rid})
+
+                if _structured_equal(old_struct, eff_struct):
+                    self._log(
+                        conn, "NOOP_UNCHANGED",
+                        profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id,
+                        target_id=primary["id"], slot_key=primary.get("slot_key") or "",
+                        reason="identical_value", source="curator", ts=now_iso,
+                    )
+                    results.append({"action": "UPDATE", "status": "unchanged", "id": primary["id"], "revision": primary["revision"]})
+                    continue
+
+                clean = primary["content"]
+                folded = primary["content_folded"]
+                eff_until = primary["valid_until"]
+                eff_mtype = "fact"
+                eff_relation = ""
+                eff_vis = normalize_visibility(primary.get("visibility"), primary.get("scope"))
+                leg_scope = "global" if eff_vis == "global" else "session"
+                eff_owner = primary["owner_user_id"]
+                eff_sid = str(primary.get("session_id") or eff_ctx.session_id or "")
+                eff_ch = primary.get("applicable_channel")
+                eff_origin_ch = (eff_ctx.origin_channel or primary.get("origin_channel") or "").strip().lower()
+                eff_slot = str(primary.get("slot_key") or "").strip()
+                eff_entity = str(primary.get("entity") or "").strip()
+                eff_attr = str(primary.get("attribute") or "").strip()
+                eff_domain = str(primary.get("domain") or "").strip()
+                eff_imp = max(0.0, min(1.0, float(primary["importance"])))
+                eff_conf = max(0.0, min(1.0, float(primary.get("confidence", 0.9))))
+                eff_markers = list(primary.get("state_markers") or ())
+                vec_bytes = row["embedding"]
+                emb_model = row["embed_model"]
+                if vec_bytes is None or not emb_model:
+                    # No embedding/provider call while holding the write transaction.
+                    raise _BatchRollback({"status": "rejected", "reason": "missing_source_embedding", "failed_id": rid})
+
+                next_rev = int(primary["revision"]) + 1
+                new_id = uuid4().hex
+                superseded_ids = [primary["id"]]
+
+                eff_rels = [dict(r) for r in conn.execute(
+                    f"SELECT * FROM entity_relationships WHERE source_fact_id = ? AND status = 'active' "
+                    f"AND interval_is_current(valid_from, valid_until, ?) AND {clause}",
+                    (primary["id"], now_iso, *params),
+                ) if r["visibility"] == primary["visibility"] and r["owner_user_id"] == eff_owner
+                    and r["applicable_channel"] == primary["applicable_channel"]
+                    and (r["visibility"] != "session" or r["session_id"] == eff_sid)]
+
+                conn.execute(
+                    "UPDATE facts SET status = 'superseded', superseded_by = ?, superseded_by_ids_json = ?, valid_until = MIN(COALESCE(valid_until, ?), ?), updated_at = ? WHERE id = ?",
+                    (new_id, json.dumps([new_id]), now_iso, now_iso, now_iso, primary["id"]),
+                )
+                self._retire_relationships_for_sources(conn, superseded_ids, new_status="superseded", now_iso=now_iso)
+
+                conn.execute(
+                    """
+                    INSERT INTO facts (
+                        id, profile_id, owner_user_id, visibility, scope, session_id,
+                        applicable_channel, origin_channel, memory_type, slot_key, entity, entity_id,
+                        attribute, domain, structured_value_json, content, content_folded,
+                        provenance_source, provenance_ref, verification_state, confidence, importance,
+                        status, superseded_by, superseded_by_ids_json, merged_from_json, revision,
+                        observed_at, valid_from, valid_until, relation_type, state_markers_json,
+                        embedding, embed_model, recall_count, last_recalled_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+                    """,
+                    (
+                        new_id, eff_ctx.profile_id, eff_owner, eff_vis, leg_scope, eff_sid,
+                        eff_ch, eff_origin_ch,
+                        eff_mtype, eff_slot, eff_entity, canonical_entity_id(eff_entity), eff_attr, eff_domain,
+                        json.dumps(eff_struct, ensure_ascii=False),
+                        clean, folded, str(primary.get("provenance_source") or "curator"),
+                        str(primary.get("provenance_ref") or ""), "user_confirmed", eff_conf, eff_imp,
+                        json.dumps(superseded_ids), next_rev,
+                        now_iso, now_iso, eff_until, eff_relation,
+                        json.dumps(eff_markers, ensure_ascii=False),
+                        vec_bytes, emb_model, now_iso, now_iso,
+                    ),
+                )
+                inherited_aliases: List[str] = []
+                eff_eid = canonical_entity_id(eff_entity)
+                if eff_eid and eff_eid == str(primary.get("entity_id") or ""):
+                    alias_rows = conn.execute(
+                        "SELECT alias_raw FROM fact_entity_aliases WHERE profile_id = ? AND fact_id = ? AND entity_id = ?",
+                        (eff_ctx.profile_id, primary["id"], eff_eid),
+                    ).fetchall()
+                    inherited_aliases = [str(r["alias_raw"]) for r in alias_rows if r["alias_raw"]]
+                self._upsert_entity_and_rels(
+                    conn,
+                    profile_id=eff_ctx.profile_id,
+                    entity=eff_entity,
+                    aliases=inherited_aliases,
+                    fact_id=new_id,
+                    relationships=eff_rels,
+                    visibility=eff_vis,
+                    session_id=eff_sid,
+                    owner_user_id=eff_owner,
+                    applicable_channel=eff_ch,
+                    valid_from=now_iso,
+                    valid_until=eff_until,
+                    now_iso=now_iso,
+                )
+                if isinstance(self.vector_backend, SqliteVecBackend):
+                    self.vector_backend.sync_delete(conn, superseded_ids)
+                    self.vector_backend.sync_upsert(conn, new_id, vec_bytes, self.embedder.dim, emb_model)
+                self._log(
+                    conn, "UPDATE",
+                    profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id,
+                    target_id=new_id, slot_key=eff_slot,
+                    reason=f"superseded={primary['id']}", source="curator", ts=now_iso,
+                )
+                wrote += 1
+                results.append({"action": "UPDATE", "status": "updated", "id": new_id, "revision": next_rev, "superseded_ids": superseded_ids})
+
+            return {"status": "updated" if wrote else "unchanged", "ops_applied": wrote, "results": results}
+
+        try:
+            return self._write_tx("update_followup_lifecycles", _tx)
+        except _BatchRollback as exc:
+            return exc.result
 
     def split_update_fact(
         self,

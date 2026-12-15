@@ -15,6 +15,7 @@ PLUGIN_FILES = (
     "followup.py",
     "reminder_context.py",
     "batch_intent.py",
+    "batch_confirmation.py",
     "gates.py",
     "migration.py",
     "store.py",
