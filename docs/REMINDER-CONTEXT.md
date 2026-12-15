@@ -34,10 +34,18 @@ Memory independently rechecks the active pending fact, owner, channel access,
 revision and lifecycle. The receipt is context, not evidence of completion.
 A single reminder retains normal semantic interpretation. For a batch, an
 independent deterministic selection gate requires exactly one owner-visible
-member: a standalone numbered marker such as #2, a unique complete multiword
-display subject, or an explicitly quoted unique subject fragment. Bare
-confirmation, bare rescheduling, natural-language ordinals without an explicit
-marker, competing selections, and unverifiable labels do not select a member.
+member, explicitly selected in a reply header at the beginning of the message
+and followed by a colon and nonempty lifecycle payload (e.g. "#2: remind me
+tomorrow"). A unique complete multiword display subject or explicitly quoted
+unique subject fragment may be used instead of the number. A negated marker
+mentioned in free prose is not a selection. Bare confirmation, bare
+rescheduling, natural-language ordinals without an explicit header, competing
+explicit markers/subjects, and unverifiable labels do not select a member.
+A valid header is only scope, not semantic confirmation; the existing curator
+must NOOP if the payload contradicts that scope or does not establish a
+lifecycle change. The post-turn adapter cannot itself issue a chat response;
+the batch header shows the required selection syntax, and the owner may
+restate the request when selection is unresolved.
 The other members are not shortlisted. The existing semantic curator can
 NOOP or issue a validated UPDATE of the selected lifecycle only; unrelated
 updates, new facts, split/merge and forget are rejected. This intentionally

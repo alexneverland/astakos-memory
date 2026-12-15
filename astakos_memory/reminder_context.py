@@ -291,37 +291,54 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
 
 def select_batch_member(reference: ReminderReference, user: str,
                         titles: Mapping[str, Optional[str]]) -> Optional[str]:
-    """Select exactly one verified member using explicit owner-visible evidence.
+    """Accept an explicit selection header, never infer selection from prose.
 
-    No semantic guess, ordinal-word dictionary, or model-selected index.
-    A numbered marker or unique complete multiword subject is accepted; a
-    single-word title or subject fragment requires explicit quotation.
-    Conflicting/multiple references and legacy unordered batches fail closed.
+    A batch reply is a single owner-selected scope: "#2: update", or a unique
+    complete displayed subject followed by a colon. An explicitly quoted
+    unique subject fragment may also be used as the header. References in the
+    remaining prose cannot select a different item. No lifecycle word list.
     """
     if len(reference.bindings) < 2 or len(reference.member_texts) != len(reference.bindings):
         return None
+    header, separator, body = user.strip().partition(":")
+    if not separator or not body.strip() or "#" in body:
+        return None
+    header = header.strip()
 
     def includes(haystack, needle):
         return bool(needle) and any(haystack[i:i+len(needle)] == needle
                                     for i in range(len(haystack) - len(needle) + 1))
 
-    indices = set()
-    for raw in re.findall(r"(?<!\S)#([0-9]+)(?=$|\s|[,;:!?])", user):
-        if len(raw) > 2 or raw.startswith("0") or not 1 <= int(raw) <= len(reference.bindings):
-            return None
-        indices.add(int(raw) - 1)
-    message_tokens = folded_tokens(user)
     visible = [folded_tokens(line) for line in reference.member_texts]
-    quotes = [folded_tokens(part) for part in re.findall(r'[\u00ab"]([^\u00bb"\n]+)[\u00bb"]', user)]
-    for i, (fid, _) in enumerate(reference.bindings):
-        label = folded_tokens(titles.get(fid) or "")
-        if not label or not includes(visible[i], label):
-            continue
-        candidates = ([label] if len(label) >= 2 and includes(message_tokens, label) else [])
-        candidates += [q for q in quotes if includes(label, q)]
-        for candidate in candidates:
-            matches = {j for j, line in enumerate(visible) if includes(line, candidate)}
-            if len(matches) != 1:
-                return None
-            indices.update(matches)
-    return reference.bindings[next(iter(indices))][0] if len(indices) == 1 else None
+    labels = [folded_tokens(titles.get(fid) or "") for fid, _ in reference.bindings]
+    valid_labels = [label if includes(visible[i], label) else ()
+                    for i, label in enumerate(labels)]
+    numeric = re.fullmatch(r"#([1-9][0-9]?)", header)
+    if numeric:
+        index = int(numeric.group(1)) - 1
+        if not 0 <= index < len(reference.bindings):
+            return None
+    else:
+        quoted = re.fullmatch(r'(?:"([^"\n]+)"|\u00ab([^\u00bb\n]+)\u00bb)', header)
+        subject = folded_tokens((quoted.group(1) or quoted.group(2)) if quoted else header)
+        matches = {i for i, label in enumerate(valid_labels)
+                   if label and (includes(label, subject) if quoted else
+                                 len(label) >= 2 and subject == label)}
+        if len(matches) != 1:
+            return None
+        index = next(iter(matches))
+        if {i for i, line in enumerate(visible) if includes(line, subject)} != {index}:
+            return None
+    # Reject competing explicit subject references even when the header is valid.
+    # This is deliberately conservative; the payload still needs semantic
+    # confirmation of a lifecycle change to the selected item.
+    payload = folded_tokens(body)
+    if any(i != index and includes(payload, label)
+           for i, label in enumerate(valid_labels) if label):
+        return None
+    for part in re.findall(r'(?:"([^"\n]+)"|\u00ab([^\u00bb\n]+)\u00bb)', body):
+        subject = folded_tokens(part[0] or part[1])
+        if any(i != index and includes(label, subject)
+               for i, label in enumerate(valid_labels) if label):
+            return None
+    return reference.bindings[index][0]

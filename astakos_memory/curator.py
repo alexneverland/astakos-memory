@@ -685,8 +685,10 @@ class AstakosCurator:
                              for f in referenced.values())
             reminder_block = (
                 refs + " The preceding delivered reminder identifies only these items, not their outcomes. "
-                "Interpret each part of the current owner message in context; UPDATE only the exact "
+                "Interpret the current owner message in context; UPDATE only the exact "
                 "shortlist fact whose lifecycle change the owner explicitly confirms, preserving its category and episode_key. "
+                "A batch selection header scopes the reply but is not confirmation of any outcome. "
+                "If the payload negates or corrects that selection, refers to a different item, or is unclear, NOOP. "
                 "An explicit request to remind the owner again at a new time is a reschedule: preserve the episode, "
                 "set status scheduled, responsibility owner and check_at to the requested offset ISO timestamp. "
                 "Do not close from assistant wording alone. If the intended item or change is uncertain, NOOP for that item. "

@@ -204,7 +204,7 @@ class ReceiptContextTests(unittest.TestCase):
             "check_at": (self.now + timedelta(hours=4)).isoformat(),
         })
         self.ops[0]["content"] = "Owner will check the synthetic order again in four hours."
-        self.run_turn("Remind me about the order shipment in four hours.", "Understood.")
+        self.run_turn("Order shipment: Remind me in four hours.", "Understood.")
         self.assertEqual(len(self.calls), 1)
         self.assertNotIn(self.fact_id, self.calls[0])
         self.assertIn(self.other_id, self.calls[0])
@@ -231,7 +231,12 @@ class ReceiptContextTests(unittest.TestCase):
         self.seed_batch()
         self.ops = [self.op(self.other_id, "unrelated-order")]
         for user in ("Done", "Remind me tomorrow", "the second one", "#1 #2 done",
-                     "#1 equipment check done", "Equipment check and order shipment done"):
+                     "#1 equipment check done", "Equipment check and order shipment done",
+                     "Not #1, the second one is done.", "Not #1: the second one is done.",
+                     "Not order shipment: done", "Remind me about order shipment: tomorrow",
+                     "#1: #2 done", "#1: equipment check done",
+                     "#1: not this one, #2 is done", "#1: the \"equipment\" check is done",
+                     "#1: ", "#1.5: done", "#01: done"):
             with self.subTest(user=user):
                 self.run_turn(user, "Understood.")
                 self.assertEqual(self.calls, [])
@@ -241,7 +246,7 @@ class ReceiptContextTests(unittest.TestCase):
     def test_explicit_number_uses_verified_rendered_order(self):
         self.seed_batch()
         self.ops = [self.op(self.other_id, "unrelated-order"), self.op(self.fact_id, "equipment-check")]
-        self.run_turn("#2 done", "Understood.")
+        self.run_turn("#2: done", "Understood.")
         self.assertEqual(len(self.calls), 1)
         self.assertIn(self.fact_id, self.calls[0])
         self.assertNotIn(self.other_id, self.calls[0])
@@ -254,7 +259,7 @@ class ReceiptContextTests(unittest.TestCase):
         self.seed_batch()
         ref = self.resolve()
         titles = {self.fact_id: "Equipment check", self.other_id: "Order shipment"}
-        self.assertEqual(select_batch_member(ref, 'Remind me about "shipment" tomorrow', titles),
+        self.assertEqual(select_batch_member(ref, '"shipment": Remind me tomorrow', titles),
                          self.other_id)
         self.assertIsNone(select_batch_member(ref, "Remind me about shipment tomorrow", titles))
         self.assertIsNone(select_batch_member(ref, "https://example.test/#1", titles))
