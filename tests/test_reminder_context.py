@@ -17,6 +17,7 @@ from astakos_memory.reminder_context import (
 )
 
 NOTICE = "Astakos · Did you finish the test equipment check?"
+BATCH_NOTICE = "Astakos \u00b7 Follow-ups:\n\u2022 #1 Order shipment\n\u2022 #2 Equipment check"
 USER = "All sorted, thanks."
 ANSWER = "The equipment check is complete."
 ACTOR = "555000111"
@@ -36,6 +37,7 @@ class ReceiptContextTests(unittest.TestCase):
         self.home = Path(temp.name).resolve()
         self.now = datetime.now(timezone.utc)
         self.stamp = (self.now - timedelta(minutes=2)).timestamp()
+        self.notice = NOTICE
         self.ctx = AccessContext(profile_id=canonical_profile_id(self.home),
                                  user_id="owner-a", session_id="test-session",
                                  gateway_session_key=KEY, origin_channel="telegram",
@@ -52,8 +54,11 @@ class ReceiptContextTests(unittest.TestCase):
             );
             CREATE TABLE delivery_attempts (
               followup_id TEXT, target_channel TEXT, target_recipient TEXT, status TEXT,
-              message_id TEXT, bound_fact_id TEXT, bound_revision INTEGER, finished_at_utc TEXT, created_at_utc TEXT
+              message_id TEXT, bound_fact_id TEXT, bound_revision INTEGER, finished_at_utc TEXT, created_at_utc TEXT,
+              attempt_id TEXT
             );
+            CREATE TABLE followup_events (followup_id TEXT, event_type TEXT, source_channel TEXT,
+                                         ts_utc TEXT, detail_json TEXT);
             """)
         self.memory_dir = self.home / "astakos_memory"
         self.memory_dir.mkdir()
@@ -79,7 +84,9 @@ class ReceiptContextTests(unittest.TestCase):
             f"Pending synthetic {episode}.", ctx=self.ctx, visibility="user_private",
             verification_state="user_confirmed", memory_type="fact",
             structured_value={"followup_v1": {"category": "task", "status": "pending",
-                                             "episode_key": episode}}, now=self.now)["id"]
+                                             "episode_key": episode,
+                                             "notification_title": {"equipment-check": "Equipment check",
+                                                                    "unrelated-order": "Order shipment"}.get(episode, "Other item")}}, now=self.now)["id"]
 
     def seed_receipt(self, fact_id, *, ident="followup-1", owner="owner-a",
                      message=NOTICE, recipient="telegram:"+ACTOR, age=2, rev=1,
@@ -89,13 +96,27 @@ class ReceiptContextTests(unittest.TestCase):
             c.execute("INSERT INTO followups VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (ident, profile or self.ctx.profile_id, owner, "telegram", "user_private",
                        None, fact_id, rev, fact_id, rev, "active", sent, message, message_id))
-            c.execute("INSERT INTO delivery_attempts VALUES (?,?,?,?,?,?,?,?,?)",
-                      (ident, "telegram", recipient, status, message_id, fact_id, rev, sent, sent))
+            c.execute("INSERT INTO delivery_attempts VALUES (?,?,?,?,?,?,?,?,?,?)",
+                      (ident, "telegram", recipient, status, message_id, fact_id, rev, sent, sent, "attempt-"+ident))
+
+    def seed_batch(self):
+        self.notice = BATCH_NOTICE
+        self.seed_receipt(self.other_id, ident="followup-2", message=self.notice)
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE followups SET last_sent_summary=?", (" ".join(self.notice.split()),))
+            sent = (self.now - timedelta(minutes=2)).isoformat()
+            for ident, fid, position in (("followup-1", self.fact_id, 2),
+                                         ("followup-2", self.other_id, 1)):
+                detail = {"attempt_id": "attempt-"+ident, "message_id": "100",
+                          "bound_fact_id": fid, "bound_revision": 1,
+                          "batch_index": position, "batch_size": 2}
+                c.execute("INSERT INTO followup_events VALUES (?,?,?,?,?)",
+                          (ident, "SENT", "telegram", sent, json.dumps(detail)))
 
     def resolve(self, *, ctx=None, actor=ACTOR, messages=None, user=USER, answer=ANSWER, now=None):
         return resolve_reminder_reference(
             self.home, ctx or self.ctx, actor=actor,
-            messages=transcript(user, answer, stamp=self.stamp) if messages is None else messages,
+            messages=transcript(user, answer, notice=self.notice, stamp=self.stamp) if messages is None else messages,
             user=user, assistant=answer, now=now or self.now)
 
     def op(self, fact_id, episode, status="completed"):
@@ -108,7 +129,7 @@ class ReceiptContextTests(unittest.TestCase):
     def run_turn(self, user=USER, answer=ANSWER):
         self.provider.on_turn_start(1, user, author_id=ACTOR, platform="telegram")
         self.provider.sync_turn(user, answer, session_id="test-session",
-                                messages=transcript(user, answer, stamp=self.stamp), turn_author={"id": ACTOR})
+                                messages=transcript(user, answer, notice=self.notice, stamp=self.stamp), turn_author={"id": ACTOR})
 
     def test_exact_receipt_and_provider_sync_one_call(self):
         self.assertEqual(self.resolve(), ReminderReference(self.fact_id, 1, NOTICE))
@@ -169,10 +190,10 @@ class ReceiptContextTests(unittest.TestCase):
         self.assertTrue(self.resolve().unresolved)
 
     def test_verified_batch_can_update_only_named_member(self):
-        self.seed_receipt(self.other_id, ident="followup-2")
+        self.seed_batch()
         ref = self.resolve()
         self.assertFalse(ref.unresolved)
-        self.assertEqual(set(ref.bindings), {(self.fact_id, 1), (self.other_id, 1)})
+        self.assertEqual(ref.bindings, ((self.other_id, 1), (self.fact_id, 1)))
         outside = self.add_fact("unrelated-third")
         self.ops = [
             self.op(self.other_id, "unrelated-order", "scheduled"),
@@ -183,9 +204,9 @@ class ReceiptContextTests(unittest.TestCase):
             "check_at": (self.now + timedelta(hours=4)).isoformat(),
         })
         self.ops[0]["content"] = "Owner will check the synthetic order again in four hours."
-        self.run_turn("Remind me about the order in four hours.", "Understood.")
+        self.run_turn("Remind me about the order shipment in four hours.", "Understood.")
         self.assertEqual(len(self.calls), 1)
-        self.assertIn(self.fact_id, self.calls[0])
+        self.assertNotIn(self.fact_id, self.calls[0])
         self.assertIn(self.other_id, self.calls[0])
         facts = {f["structured_value"]["followup_v1"]["episode_key"]: f
                  for f in self.store.list_active(ctx=self.ctx)}
@@ -195,14 +216,62 @@ class ReceiptContextTests(unittest.TestCase):
         self.assertEqual(facts["unrelated-order"]["structured_value"]["followup_v1"]["status"], "scheduled")
 
     def test_batch_with_stale_member_fails_closed(self):
-        self.seed_receipt(self.other_id, ident="followup-2")
+        self.seed_batch()
         with closing(sqlite3.connect(self.db)) as c, c:
             c.execute("UPDATE followups SET bound_revision=2 WHERE id='followup-2'")
         self.assertTrue(self.resolve().unresolved)
 
     def test_batch_with_different_message_summary_fails_closed(self):
-        self.seed_receipt(self.other_id, ident="followup-2", message="Other text")
+        self.seed_batch()
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE followups SET last_sent_summary='Other text' WHERE id='followup-2'")
         self.assertTrue(self.resolve().unresolved)
+
+    def test_ambiguous_batch_cannot_use_model_selected_member(self):
+        self.seed_batch()
+        self.ops = [self.op(self.other_id, "unrelated-order")]
+        for user in ("Done", "Remind me tomorrow", "the second one", "#1 #2 done",
+                     "#1 equipment check done", "Equipment check and order shipment done"):
+            with self.subTest(user=user):
+                self.run_turn(user, "Understood.")
+                self.assertEqual(self.calls, [])
+        self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
+        self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+
+    def test_explicit_number_uses_verified_rendered_order(self):
+        self.seed_batch()
+        self.ops = [self.op(self.other_id, "unrelated-order"), self.op(self.fact_id, "equipment-check")]
+        self.run_turn("#2 done", "Understood.")
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn(self.fact_id, self.calls[0])
+        self.assertNotIn(self.other_id, self.calls[0])
+        self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
+        active = {r["structured_value"]["followup_v1"]["episode_key"]: r for r in self.store.list_active(ctx=self.ctx)}
+        self.assertEqual(active["equipment-check"]["revision"], 2)
+
+    def test_explicit_quoted_subject_fragment_selects_only_unique_member(self):
+        from astakos_memory.reminder_context import select_batch_member
+        self.seed_batch()
+        ref = self.resolve()
+        titles = {self.fact_id: "Equipment check", self.other_id: "Order shipment"}
+        self.assertEqual(select_batch_member(ref, 'Remind me about "shipment" tomorrow', titles),
+                         self.other_id)
+        self.assertIsNone(select_batch_member(ref, "Remind me about shipment tomorrow", titles))
+        self.assertIsNone(select_batch_member(ref, "https://example.test/#1", titles))
+        self.assertIsNone(select_batch_member(ref, "#1.5 done", titles))
+        self.assertIsNone(select_batch_member(ref, "#3 done", titles))
+
+    def test_partial_or_legacy_batch_has_no_positional_authority(self):
+        self.seed_batch()
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("DELETE FROM delivery_attempts WHERE followup_id='followup-2'")
+        self.assertTrue(self.resolve().unresolved)
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("DELETE FROM followup_events")
+        self.assertTrue(self.resolve().unresolved)
+        rows = transcript(notice=" ".join(self.notice.split()), stamp=self.stamp)
+        self.assertTrue(self.resolve(messages=rows).unresolved)
+
 
     def test_missing_database_does_not_create_file(self):
         self.db.unlink()
@@ -275,6 +344,23 @@ class ReceiptContextTests(unittest.TestCase):
         self.assertTrue(self.resolve(messages=rows).unresolved)
         with closing(sqlite3.connect(self.home / "state.db")) as c, c:
             c.execute("UPDATE messages SET active=1, content='Different content'")
+        self.assertTrue(self.resolve(messages=rows).unresolved)
+
+    def test_projected_timestamp_cannot_override_older_durable_uid(self):
+        uid = "b" * 32
+        self.seed_receipt(self.other_id, ident="followup-2", age=1, message_id="200")
+        with closing(sqlite3.connect(self.home / "state.db")) as c, c:
+            c.execute("""CREATE TABLE messages (session_id TEXT, message_uid TEXT,
+                      role TEXT, active INTEGER, compacted INTEGER, content TEXT,
+                      timestamp REAL, tool_calls TEXT)""")
+            c.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?)",
+                      (self.ctx.session_id, uid, "assistant", 1, 0, NOTICE, self.stamp, None))
+        rows = transcript(stamp=(self.now - timedelta(minutes=1)).timestamp())
+        rows[0]["message_uid"] = uid
+        self.assertTrue(self.resolve(messages=rows).unresolved)
+        rows[0]["timestamp"] = self.stamp
+        self.assertEqual(self.resolve(messages=rows), ReminderReference(self.fact_id, 1, NOTICE))
+        rows[0]["message_uid"] = "c" * 32
         self.assertTrue(self.resolve(messages=rows).unresolved)
 
     def test_bad_timestamps_fail_closed(self):

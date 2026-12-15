@@ -9,6 +9,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import json
 import logging
 import math
 import re
@@ -16,7 +17,7 @@ import sqlite3
 from typing import Any, Mapping, Optional, Sequence
 
 from .authz import AccessContext
-from .text_norm import contains_secret
+from .text_norm import contains_secret, folded_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,7 @@ class ReminderReference:
     message: str
     unresolved: bool = False
     additional_facts: tuple[tuple[str, int], ...] = ()
+    member_texts: tuple[str, ...] = ()
 
     @property
     def bindings(self) -> tuple[tuple[str, int], ...]:
@@ -165,8 +167,19 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
     now = now.astimezone(timezone.utc)
     cutoff = now - timedelta(hours=24)
     stamp = row.get("timestamp")
-    if stamp is None:
-        stamp = _durable_stamp(home, ctx, row)
+    # When durable identity is supplied, it is authoritative. Never use a
+    # projected timestamp to bind an older UID to a different delivery.
+    if "message_uid" in row:
+        durable = _durable_stamp(home, ctx, row)
+        if durable is None:
+            return _unresolved("durable_identity_unverified")
+        if stamp is not None:
+            try:
+                if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp != durable:
+                    return _unresolved("durable_timestamp_conflict")
+            except (TypeError, OverflowError):
+                return _unresolved("durable_timestamp_conflict")
+        stamp = durable
     observed = None
     if type(stamp) in (int, float):
         try:
@@ -186,13 +199,15 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
         window = timedelta(seconds=_RECEIPT_WINDOW_SECONDS)
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
             conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")  # One read snapshot for attempts and receipt events.
             rows = conn.execute(
                 """
                 SELECT f.bound_fact_id, f.bound_revision, f.last_sent_fact_id,
                        f.last_sent_revision, f.status, f.last_sent_at_utc,
                        a.bound_fact_id, a.bound_revision, a.finished_at_utc,
                        a.status, a.message_id, f.last_sent_msg_id,
-                       f.last_sent_summary, f.visibility, f.applicable_channel
+                       f.last_sent_summary, f.visibility, f.applicable_channel,
+                       a.attempt_id, f.id
                 FROM followups f JOIN delivery_attempts a ON a.followup_id=f.id
                 WHERE f.profile_id=? AND f.owner_user_id=?
                   AND f.delivery_channel='telegram' AND a.target_channel='telegram'
@@ -207,6 +222,30 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
                       (observed + window).isoformat(), (observed - window).isoformat(),
                       (observed - timedelta(seconds=_UNFINISHED_CLAIM_WINDOW_SECONDS)).isoformat()),
             ).fetchall()
+            positions = []
+            for receipt in rows:
+                details = conn.execute(
+                    """SELECT detail_json FROM followup_events
+                       WHERE followup_id=? AND event_type='SENT' AND source_channel='telegram'
+                         AND ts_utc=? AND json_extract(detail_json, '$.attempt_id')=? LIMIT 2""",
+                    (receipt[16], receipt[8], receipt[15]),
+                ).fetchall()
+                if len(details) > 1:
+                    return _unresolved("batch_receipt_events_ambiguous")
+                detail = json.loads(details[0][0]) if details else {}
+                if not isinstance(detail, dict):
+                    return _unresolved("batch_receipt_event_invalid")
+                if "batch_index" in detail or "batch_size" in detail:
+                    position, size = detail.get("batch_index"), detail.get("batch_size")
+                    if (type(position) is not int or type(size) is not int
+                            or not 1 <= position <= size <= _MAX_RECEIPT_BATCH
+                            or detail.get("bound_fact_id") != receipt[0]
+                            or detail.get("bound_revision") != receipt[1]
+                            or detail.get("message_id") != receipt[10]):
+                        return _unresolved("batch_receipt_position_invalid")
+                    positions.append((position, size))
+                else:
+                    positions.append(None)
         if not rows or len(rows) > _MAX_RECEIPT_BATCH:
             return _unresolved("receipt_count")
         # Multiple journal rows are one delivery only when every row proves
@@ -215,7 +254,7 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
         receipt_id = rows[0][10]
         bindings = []
         for (fid, rev, sent_id, sent_rev, status, sent_at, attempt_id, attempt_rev,
-             finished, attempt_status, message_id, latest_id, summary, visibility, channel) in rows:
+             finished, attempt_status, message_id, latest_id, summary, visibility, channel, _, _) in rows:
             if (len(row["content"]) >= 240 or message != summary
                     or attempt_status != "sent" or not message_id
                     or message_id != latest_id or message_id != receipt_id
@@ -230,9 +269,59 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
             if sent_at != rows[0][5] or any(existing == fid for existing, _ in bindings):
                 return _unresolved("batch_mismatch")
             bindings.append((fid, rev))
-        # Deterministic order, without assuming the SQL order is the message order.
-        bindings.sort()
+        # A partial receipt must never appear to be a single reminder.
+        raw_lines = row["content"].splitlines()
+        bullets = tuple(line.strip() for line in raw_lines[1:] if line.strip())
+        if len(rows) > 1 or bullets or " \u2022 " in message or any(pos and pos[1] > 1 for pos in positions):
+            if (any(pos is None or pos[1] != len(rows) for pos in positions)
+                    or {pos[0] for pos in positions if pos} != set(range(1, len(rows) + 1))
+                    or len(bullets) != len(rows) or len(raw_lines) != len(rows) + 1
+                    or any(not line.startswith(f"\u2022 #{i} ") for i, line in enumerate(bullets, 1))):
+                return _unresolved("batch_order_unverified")
+            bindings = [binding for _, binding in sorted(zip(positions, bindings))]
+            fid, rev = bindings[0]
+            return ReminderReference(fid, rev, message, additional_facts=tuple(bindings[1:]),
+                                     member_texts=bullets)
+        if positions[0] not in (None, (1, 1)):
+            return _unresolved("batch_order_unverified")
         fid, rev = bindings[0]
-        return ReminderReference(fid, rev, message, additional_facts=tuple(bindings[1:]))
+        return ReminderReference(fid, rev, message)
     except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
         return _unresolved("journal_read_failed")
+
+def select_batch_member(reference: ReminderReference, user: str,
+                        titles: Mapping[str, Optional[str]]) -> Optional[str]:
+    """Select exactly one verified member using explicit owner-visible evidence.
+
+    No semantic guess, ordinal-word dictionary, or model-selected index.
+    A numbered marker or unique complete multiword subject is accepted; a
+    single-word title or subject fragment requires explicit quotation.
+    Conflicting/multiple references and legacy unordered batches fail closed.
+    """
+    if len(reference.bindings) < 2 or len(reference.member_texts) != len(reference.bindings):
+        return None
+
+    def includes(haystack, needle):
+        return bool(needle) and any(haystack[i:i+len(needle)] == needle
+                                    for i in range(len(haystack) - len(needle) + 1))
+
+    indices = set()
+    for raw in re.findall(r"(?<!\S)#([0-9]+)(?=$|\s|[,;:!?])", user):
+        if len(raw) > 2 or raw.startswith("0") or not 1 <= int(raw) <= len(reference.bindings):
+            return None
+        indices.add(int(raw) - 1)
+    message_tokens = folded_tokens(user)
+    visible = [folded_tokens(line) for line in reference.member_texts]
+    quotes = [folded_tokens(part) for part in re.findall(r'[\u00ab"]([^\u00bb"\n]+)[\u00bb"]', user)]
+    for i, (fid, _) in enumerate(reference.bindings):
+        label = folded_tokens(titles.get(fid) or "")
+        if not label or not includes(visible[i], label):
+            continue
+        candidates = ([label] if len(label) >= 2 and includes(message_tokens, label) else [])
+        candidates += [q for q in quotes if includes(label, q)]
+        for candidate in candidates:
+            matches = {j for j, line in enumerate(visible) if includes(line, candidate)}
+            if len(matches) != 1:
+                return None
+            indices.update(matches)
+    return reference.bindings[next(iter(indices))][0] if len(indices) == 1 else None

@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
-from .reminder_context import ReminderReference
+from .reminder_context import ReminderReference, select_batch_member
 from .followup import is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, sanitize_structured_value_for_curator
 from .gates import DEICTIC_CHANNEL_CUE_RE, extract_explicit_query_channels, fact_applicable_channel
 from .store import (
@@ -592,7 +592,18 @@ class AstakosCurator:
                     break
                 verified[fid] = fact
             if verified and len(verified) == len(reminder_reference.bindings):
-                referenced = verified
+                if len(verified) == 1:
+                    referenced = verified
+                else:
+                    titles = {
+                        fid: (project_followup_for_shortlist(fact.get("structured_value")) or {}).get("notification_title")
+                        for fid, fact in verified.items()
+                    }
+                    selected = select_batch_member(reminder_reference, user_text, titles)
+                    if selected in verified:
+                        referenced = {selected: verified[selected]}
+                    else:
+                        logger.info("Bridge reminder correlation deferred: batch_selection_unverified")
         if reminder_reference is not None and (reminder_reference.unresolved or referenced is None):
             # A recognized but unverifiable reminder is not ordinary context.
             # Do not let an implicit reply mutate unrelated facts.
