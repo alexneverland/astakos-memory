@@ -8,13 +8,20 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 from pathlib import Path
+import json
+import logging
 import math
+import re
 import sqlite3
+import stat
 from typing import Any, Mapping, Optional, Sequence
 
 from .authz import AccessContext
-from .text_norm import contains_secret
+from .text_norm import contains_secret, folded_tokens
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -23,6 +30,12 @@ class ReminderReference:
     revision: int
     message: str
     unresolved: bool = False
+    additional_facts: tuple[tuple[str, int], ...] = ()
+    member_texts: tuple[str, ...] = ()
+
+    @property
+    def bindings(self) -> tuple[tuple[str, int], ...]:
+        return ((self.fact_id, self.revision), *self.additional_facts)
 
 
 def _text(value: Any) -> str:
@@ -76,26 +89,83 @@ def adjacent_assistant_message(messages: Optional[Sequence[Mapping[str, Any]]],
 # matcher. It identifies a possible reminder even when its receipt is stale.
 BRIDGE_PREFIX = "Astakos · "
 _RECEIPT_WINDOW_SECONDS = 5
+# Bridge validates max_batch_size in 1..20. Read one extra to detect overflow.
+_MAX_RECEIPT_BATCH = 20
+_MAX_RECEIPT_MESSAGE_CHARS = 1200
 # Companion uses a 120s delivery lease and a 120s transport timeout.
 # Retain a conservative five-minute overlap for unfinished claims only;
 # completed/uncertain historical receipts are never excluded by claim age.
 _UNFINISHED_CLAIM_WINDOW_SECONDS = 300
 
 
-def _unresolved() -> ReminderReference:
+def _unresolved(reason: str) -> ReminderReference:
+    logger.info("Bridge reminder correlation deferred: %s", reason)
     return ReminderReference("", 0, "", unresolved=True)
+
+
+def _safe_profile_file(home: Path, *parts: str) -> Optional[Path]:
+    """Verify a file under a resolved Hermes home without traversing symlinks/reparse points."""
+    try:
+        base = home.resolve()
+        cur = base
+        for part in parts:
+            cur = cur / part
+            info = cur.lstat()
+            if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return None
+        if not cur.is_file() or cur.resolve() != cur:
+            return None
+        return cur
+    except OSError:
+        return None
+
+
+def _durable_stamp(home: Path, ctx: AccessContext, row: Mapping[str, Any]) -> Optional[float]:
+    """Recover a canonical timestamp by exact host message identity, never text search.
+
+    Some host history projections omit or restamp metadata. The durable message
+    UID is a host field, not user prose. Require the exact active, uncompacted
+    assistant row in this session and the same normalized content.
+    """
+    uid = row.get("message_uid")
+    if not isinstance(uid, str) or re.fullmatch(r"[a-fA-F0-9]{32}", uid) is None:
+        return None
+    db = _safe_profile_file(home, "state.db")
+    try:
+        if db is None:
+            return None
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            rows = conn.execute(
+                """SELECT content, timestamp, tool_calls FROM messages
+                   WHERE session_id=? AND message_uid=? AND role='assistant'
+                     AND active=1 AND compacted=0 LIMIT 2""",
+                (ctx.session_id, uid),
+            ).fetchall()
+        if len(rows) != 1:
+            return None
+        content, stamp, calls = rows[0]
+        if _text(content) != _text(row.get("content")) or calls not in (None, "", "[]"):
+            return None
+        return float(stamp) if type(stamp) in (int, float) and math.isfinite(stamp) else None
+    except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
+        return None
 
 
 def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
                                actor: str, messages: Optional[Sequence[Mapping[str, Any]]],
                                user: str, assistant: str,
-                               now: Optional[datetime] = None) -> Optional[ReminderReference]:
+                               now: Optional[datetime] = None,
+                               _native_reply: Optional[tuple[str, str]] = None) -> Optional[ReminderReference]:
     """Fail closed on missing, stale, ambiguous, or differently scoped receipts.
 
-    Require host transcript timestamp and one historical attempt in its
-    bounded window, plus the exact current receipt and summary. Recognized
-    but unresolved reminders are distinct from absent context. This is not
-    native Telegram reply-to identity. The owner link is checked by the host
+    Require a host or exact durable-UID timestamp and one successful
+    transport receipt (possibly multiple batch members) in its bounded
+    window, plus the exact current receipt and summary. The trusted native
+    adapter may instead bind the exact Telegram message ID and full digest.
+    Recognized but unresolved reminders are distinct from absent context.
+    The owner link is checked by the host
     provider and the recipient and scoped fact are checked again.
     """
     parts = ctx.gateway_session_key.split(":", 4)
@@ -105,21 +175,41 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
             or parts[2:4] != ["telegram", "dm"]
             or not actor or actor != parts[4]):
         return None
-    row = _adjacent_assistant_row(messages, user, assistant)
-    if row is None or contains_secret(user) or contains_secret(assistant):
-        return None
+    native_id = None
+    if _native_reply is None:
+        row = _adjacent_assistant_row(messages, user, assistant)
+        if row is None or contains_secret(user) or contains_secret(assistant):
+            return None
+    else:
+        native_id, body = _native_reply
+        if not isinstance(native_id, str) or re.fullmatch(r"[1-9][0-9]{0,19}", native_id) is None:
+            return _unresolved("native_reply_id_unverified")
+        row = {"content": body}
     message = _text(row.get("content"))
     recognized = message.startswith(BRIDGE_PREFIX)
-    if not recognized:
+    if not recognized and native_id is None:
         return None
-    if contains_secret(message):
-        return _unresolved()
+    if native_id is None and contains_secret(message):
+        return _unresolved("secret_screen")
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
-        return _unresolved()
+        return _unresolved("clock_unverified")
     now = now.astimezone(timezone.utc)
     cutoff = now - timedelta(hours=24)
     stamp = row.get("timestamp")
+    # When durable identity is supplied, it is authoritative. Never use a
+    # projected timestamp to bind an older UID to a different delivery.
+    if "message_uid" in row:
+        durable = _durable_stamp(home, ctx, row)
+        if durable is None:
+            return _unresolved("durable_identity_unverified")
+        if stamp is not None:
+            try:
+                if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp != durable:
+                    return _unresolved("durable_timestamp_conflict")
+            except (TypeError, OverflowError):
+                return _unresolved("durable_timestamp_conflict")
+        stamp = durable
     observed = None
     if type(stamp) in (int, float):
         try:
@@ -127,55 +217,194 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
                 observed = datetime.fromtimestamp(stamp, timezone.utc)
         except (ValueError, OverflowError, OSError):
             pass
-    if observed is None or not cutoff <= observed <= now:
-        return _unresolved()
-    db = home / "plugin-data" / "astakos-followup-bridge" / "bridge.db"
+    if native_id is None and (observed is None or not cutoff <= observed <= now):
+        return _unresolved("timestamp_unverified")
+    db = _safe_profile_file(home, "plugin-data", "astakos-followup-bridge", "bridge.db")
     try:
         # Count historical attempts before considering current labels/bindings.
         # An older reminder whose latest summary has since changed must not be
         # silently associated with a newer item having the same text.
-        if not db.is_file() or db.resolve() != db.absolute():
-            return _unresolved()
+        if db is None:
+            return _unresolved("journal_unavailable")
         window = timedelta(seconds=_RECEIPT_WINDOW_SECONDS)
+        if native_id is not None:
+            criterion = "a.message_id=?"
+            receipt_args = (native_id,)
+        else:
+            criterion = """julianday(a.created_at_utc)<=julianday(?)
+                AND (julianday(a.finished_at_utc)>=julianday(?)
+                     OR (a.finished_at_utc IS NULL AND julianday(a.created_at_utc)>=julianday(?)))"""
+            receipt_args = ((observed + window).isoformat(), (observed - window).isoformat(),
+                            (observed - timedelta(seconds=_UNFINISHED_CLAIM_WINDOW_SECONDS)).isoformat())
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
             conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")  # One read snapshot for attempts and receipt events.
             rows = conn.execute(
-                """
+                f"""
                 SELECT f.bound_fact_id, f.bound_revision, f.last_sent_fact_id,
                        f.last_sent_revision, f.status, f.last_sent_at_utc,
                        a.bound_fact_id, a.bound_revision, a.finished_at_utc,
                        a.status, a.message_id, f.last_sent_msg_id,
-                       f.last_sent_summary, f.visibility, f.applicable_channel
+                       f.last_sent_summary, f.visibility, f.applicable_channel,
+                       a.attempt_id, f.id
                 FROM followups f JOIN delivery_attempts a ON a.followup_id=f.id
                 WHERE f.profile_id=? AND f.owner_user_id=?
                   AND f.delivery_channel='telegram' AND a.target_channel='telegram'
                   AND a.target_recipient=?
                   AND a.status IN ('sent','uncertain','uncertain_sent','claimed')
-                  AND julianday(a.created_at_utc)<=julianday(?)
-                  AND (julianday(a.finished_at_utc)>=julianday(?)
-                       OR (a.finished_at_utc IS NULL
-                           AND julianday(a.created_at_utc)>=julianday(?)))
-                LIMIT 2
-                """, (ctx.profile_id, ctx.user_id, "telegram:" + actor,
-                      (observed + window).isoformat(), (observed - window).isoformat(),
-                      (observed - timedelta(seconds=_UNFINISHED_CLAIM_WINDOW_SECONDS)).isoformat()),
+                  AND {criterion}
+                LIMIT 21
+                """, (ctx.profile_id, ctx.user_id, "telegram:" + actor, *receipt_args),
             ).fetchall()
-        if not rows:
-            return _unresolved()
-        if len(rows) != 1:
-            return _unresolved()
-        (fid, rev, sent_id, sent_rev, status, sent_at, attempt_id, attempt_rev,
-         finished, attempt_status, message_id, latest_id, summary, visibility, channel) = rows[0]
-        if (len(row["content"]) >= 240 or message != summary
-                or attempt_status != "sent" or not message_id or message_id != latest_id
-                or not isinstance(fid, str) or not fid or type(rev) is not int or rev < 1
-                or status != "active" or fid != sent_id or fid != attempt_id
-                or rev != sent_rev or rev != attempt_rev or sent_at != finished
-                or visibility not in {"global", "user_private"} or channel not in {None, "telegram"}):
-            return _unresolved()
-        sent = datetime.fromisoformat(sent_at)
-        if sent.tzinfo is None or not cutoff <= sent <= now or abs(sent-observed)>window:
-            return _unresolved()
+            if native_id is not None:
+                if not rows and not recognized:
+                    return None
+                if not recognized or contains_secret(message):
+                    return _unresolved("native_reply_body_unverified")
+            positions = []
+            event_digests = []
+            for receipt in rows:
+                details = conn.execute(
+                    """SELECT detail_json FROM followup_events
+                       WHERE followup_id=? AND event_type='SENT' AND source_channel='telegram'
+                         AND ts_utc=? AND json_extract(detail_json, '$.attempt_id')=? LIMIT 2""",
+                    (receipt[16], receipt[8], receipt[15]),
+                ).fetchall()
+                if len(details) > 1:
+                    return _unresolved("batch_receipt_events_ambiguous")
+                detail = json.loads(details[0][0]) if details else {}
+                if not isinstance(detail, dict):
+                    return _unresolved("batch_receipt_event_invalid")
+                if "message_sha256" in detail:
+                    digest = detail.get("message_sha256")
+                    if (not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                            or detail.get("bound_fact_id") != receipt[0]
+                            or detail.get("bound_revision") != receipt[1]
+                            or detail.get("message_id") != receipt[10]):
+                        return _unresolved("batch_receipt_event_invalid")
+                    event_digests.append(digest)
+                else:
+                    event_digests.append(None)
+                if "batch_index" in detail or "batch_size" in detail:
+                    position, size = detail.get("batch_index"), detail.get("batch_size")
+                    if (type(position) is not int or type(size) is not int
+                            or not 1 <= position <= size <= _MAX_RECEIPT_BATCH
+                            or detail.get("bound_fact_id") != receipt[0]
+                            or detail.get("bound_revision") != receipt[1]
+                            or detail.get("message_id") != receipt[10]):
+                        return _unresolved("batch_receipt_position_invalid")
+                    positions.append((position, size))
+                else:
+                    positions.append(None)
+        if not rows or len(rows) > _MAX_RECEIPT_BATCH:
+            return _unresolved("receipt_count")
+        if len(set(event_digests)) != 1:
+            return _unresolved("batch_receipt_event_invalid")
+        # Multiple journal rows are one delivery only when every row proves
+        # the same successful transport receipt. Separate sends with matching
+        # text, uncertain attempts and partial/stale batches remain ambiguous.
+        receipt_id = rows[0][10]
+        message_sha = hashlib.sha256(message.encode("utf-8")).hexdigest()
+        expected_digest = event_digests[0]
+        if native_id is not None and expected_digest is None and len(rows) > 1:
+            return _unresolved("native_reply_digest_required")
+        bindings = []
+        for (fid, rev, sent_id, sent_rev, status, sent_at, attempt_id, attempt_rev,
+             finished, attempt_status, message_id, latest_id, summary, visibility, channel, _, _) in rows:
+            if expected_digest is not None:
+                summary_ok = isinstance(summary, str) and (
+                    (len(message) <= 240 and summary == message)
+                    or (len(message) > 240 and len(summary) <= 240
+                        and summary.endswith("\u2026") and message.startswith(summary[:-1]))
+                )
+                content_ok = (len(row["content"]) <= _MAX_RECEIPT_MESSAGE_CHARS
+                              and expected_digest == message_sha and summary_ok)
+            else:
+                content_ok = len(row["content"]) < 240 and message == summary
+            if (not content_ok
+                    or attempt_status != "sent" or not message_id
+                    or message_id != latest_id or message_id != receipt_id
+                    or not isinstance(fid, str) or not fid or type(rev) is not int or rev < 1
+                    or status != "active" or fid != sent_id or fid != attempt_id
+                    or rev != sent_rev or rev != attempt_rev or sent_at != finished
+                    or visibility not in {"global", "user_private"} or channel not in {None, "telegram"}):
+                return _unresolved("receipt_mismatch")
+            sent = datetime.fromisoformat(sent_at)
+            if sent.tzinfo is None or not cutoff <= sent <= now or (observed is not None and abs(sent-observed)>window):
+                return _unresolved("receipt_time_mismatch")
+            if sent_at != rows[0][5] or any(existing == fid for existing, _ in bindings):
+                return _unresolved("batch_mismatch")
+            bindings.append((fid, rev))
+        # A partial receipt must never appear to be a single reminder.
+        raw_lines = row["content"].splitlines()
+        bullets = tuple(line.strip() for line in raw_lines[1:] if line.strip())
+        if len(rows) > 1 or bullets or " \u2022 " in message or any(pos and pos[1] > 1 for pos in positions):
+            if (any(pos is None or pos[1] != len(rows) for pos in positions)
+                    or {pos[0] for pos in positions if pos} != set(range(1, len(rows) + 1))
+                    or len(bullets) != len(rows) or len(raw_lines) != len(rows) + 1
+                    or any(not line.startswith(f"\u2022 #{i} ") for i, line in enumerate(bullets, 1))):
+                return _unresolved("batch_order_unverified")
+            bindings = [binding for _, binding in sorted(zip(positions, bindings))]
+            fid, rev = bindings[0]
+            return ReminderReference(fid, rev, message, additional_facts=tuple(bindings[1:]),
+                                     member_texts=bullets)
+        if positions[0] not in (None, (1, 1)):
+            return _unresolved("batch_order_unverified")
+        fid, rev = bindings[0]
         return ReminderReference(fid, rev, message)
     except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
-        return _unresolved()
+        return _unresolved("journal_read_failed")
+
+def select_batch_member(reference: ReminderReference, user: str,
+                        titles: Mapping[str, Optional[str]]) -> Optional[str]:
+    """Accept an explicit selection header, never infer selection from prose.
+
+    A batch reply is a single owner-selected scope: "#2: update", or a unique
+    complete displayed subject followed by a colon. An explicitly quoted
+    unique subject fragment may also be used as the header. References in the
+    remaining prose cannot select a different item. No lifecycle word list.
+    """
+    if len(reference.bindings) < 2 or len(reference.member_texts) != len(reference.bindings):
+        return None
+    header, separator, body = user.strip().partition(":")
+    if not separator or not body.strip() or "#" in body:
+        return None
+    header = header.strip()
+
+    def includes(haystack, needle):
+        return bool(needle) and any(haystack[i:i+len(needle)] == needle
+                                    for i in range(len(haystack) - len(needle) + 1))
+
+    visible = [folded_tokens(line) for line in reference.member_texts]
+    labels = [folded_tokens(titles.get(fid) or "") for fid, _ in reference.bindings]
+    valid_labels = [label if includes(visible[i], label) else ()
+                    for i, label in enumerate(labels)]
+    numeric = re.fullmatch(r"#([1-9][0-9]?)", header)
+    if numeric:
+        index = int(numeric.group(1)) - 1
+        if not 0 <= index < len(reference.bindings):
+            return None
+    else:
+        quoted = re.fullmatch(r'(?:"([^"\n]+)"|\u00ab([^\u00bb\n]+)\u00bb)', header)
+        subject = folded_tokens((quoted.group(1) or quoted.group(2)) if quoted else header)
+        matches = {i for i, label in enumerate(valid_labels)
+                   if label and (includes(label, subject) if quoted else
+                                 len(label) >= 2 and subject == label)}
+        if len(matches) != 1:
+            return None
+        index = next(iter(matches))
+        if {i for i, line in enumerate(visible) if includes(line, subject)} != {index}:
+            return None
+    # Reject competing explicit subject references even when the header is valid.
+    # This is deliberately conservative; the payload still needs semantic
+    # confirmation of a lifecycle change to the selected item.
+    payload = folded_tokens(body)
+    if any(i != index and includes(payload, label)
+           for i, label in enumerate(valid_labels) if label):
+        return None
+    for part in re.findall(r'(?:"([^"\n]+)"|\u00ab([^\u00bb\n]+)\u00bb)', body):
+        subject = folded_tokens(part[0] or part[1])
+        if any(i != index and includes(label, subject)
+               for i, label in enumerate(valid_labels) if label):
+            return None
+    return reference.bindings[index][0]
