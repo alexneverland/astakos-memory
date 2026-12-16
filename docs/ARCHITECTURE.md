@@ -115,3 +115,25 @@ These boundaries are not semantic proof of attribution, injection immunity,
 or automatic verification of document access. User/agent must select and
 read the source, then request ingestion. No new tool, schema, dependency,
 additional LLM call or raw full-document persistence.
+
+## Version-pinned code graph
+
+Code graph memory is a selective extension of document memory. The optional
+code_edge in document_v1 represents one explicitly supplied source-attributed
+edge. Its slot includes repository, fragment, full commit SHA and exact
+case-sensitive edge identity. No edges are inserted into the ordinary entity
+relationship graph. A dedicated mode of astakos_recall traverses recorded
+edges at one exact repository and commit under a single SQLite read snapshot.
+All rows are filtered by active interval and existing AccessContext, including
+owner and verified channel, before bounded expansion. The traversal supports
+one or two incoming or outgoing hops, returns actual evidence, does not infer
+new edges, and abstains on edge or result overflow. Code records are excluded
+from ordinary semantic/FTS ranking, alias vocabulary, curator candidates and
+ordinary relationship expansion. Explicit history and existing document
+mutation safeguards apply.
+
+This is source-labelled, manually/agent-selected graph knowledge, not a static
+analyzer or a repository index. The host must inspect the exact code revision
+before ingestion and verify any claim that matters. A full hash is a required
+label, not proof of actual source access. No new tool, database schema,
+dependency, model request, or autonomous scan is introduced.

@@ -45,7 +45,7 @@ from .text_norm import (
     normalize_greeklish_query,
     payload_contains_secret,
 )
-from .document import KEY as DOCUMENT_KEY, document_slot, document_slot_reserved, has_document, validate_document
+from .document import KEY as DOCUMENT_KEY, document_slot, document_slot_reserved, has_document, project_document, validate_code_query, validate_document
 from .vector_backend import NumpyExactCosineBackend, SqliteVecBackend, VectorSearchBackend
 
 SCHEMA_VERSION = 3
@@ -2611,10 +2611,12 @@ class AstakosStore:
         ctx: Optional[AccessContext] = None,
         session_id: str = "",
         now: Optional[datetime] = None,
+        include_code: bool = True,
     ) -> List[Dict[str, Any]]:
         eff_ctx = ctx or self._ctx(session_id=session_id)
         now_iso = _utc_now(now)
         clause, params = sql_retrieval_filter(eff_ctx, alias="")
+        code_filter = "" if include_code else "AND json_type(CASE WHEN json_valid(structured_value_json) THEN structured_value_json ELSE '{}' END, '$.document_v1.code_edge') IS NULL"
         with self._lock:
             self._ensure_open()
             rows = self._conn.execute(
@@ -2622,7 +2624,7 @@ class AstakosStore:
                 SELECT * FROM facts
                 WHERE status = 'active'
                   AND interval_is_current(valid_from, valid_until, ?)
-                  AND {clause}
+                  AND {clause} {code_filter}
                 ORDER BY importance DESC, updated_at DESC
                 """,
                 (now_iso, *params),
@@ -2708,7 +2710,7 @@ class AstakosStore:
 
     def active_entities_and_aliases(self, *, ctx: Optional[AccessContext] = None, session_id: str = "", now: Optional[datetime] = None) -> Tuple[Set[str], Dict[str, Set[str]]]:
         eff_ctx = ctx or self._ctx(session_id=session_id)
-        active = self.list_active(ctx=eff_ctx, now=now)
+        active = self.list_active(ctx=eff_ctx, now=now, include_code=False)
         _, ents, aliases = self._ensure_vocab_and_entities(eff_ctx, active)
         return ents, aliases
 
@@ -2723,7 +2725,7 @@ class AstakosStore:
     ) -> Tuple[List[Dict[str, Any]], str]:
         eff_ctx = ctx or self._ctx(session_id=session_id)
         now = now or datetime.now(timezone.utc)
-        active = self.list_active(ctx=eff_ctx, now=now)
+        active = self.list_active(ctx=eff_ctx, now=now, include_code=False)
         if not active:
             return [], query
 
@@ -2765,6 +2767,7 @@ class AstakosStore:
                             JOIN facts f ON facts_fts.rowid = f.rowid
                             WHERE facts_fts MATCH ? AND f.status = 'active'
                               AND interval_is_current(f.valid_from, f.valid_until, ?) AND {clause}
+                              AND json_type(CASE WHEN json_valid(f.structured_value_json) THEN f.structured_value_json ELSE '{{}}' END, '$.document_v1.code_edge') IS NULL
                             ORDER BY rank_score ASC
                             LIMIT 40
                             """,
@@ -2827,7 +2830,7 @@ class AstakosStore:
         eff_ctx = ctx or self._ctx(session_id=session_id)
         now = now or datetime.now(timezone.utc)
         now_iso = _utc_now(now)
-        active = self.list_active(ctx=eff_ctx, now=now)
+        active = self.list_active(ctx=eff_ctx, now=now, include_code=False)
         active_by_id = {f["id"]: f for f in active}
         candidates = [candidate for candidate in candidates if candidate.get("id") in active_by_id]
         if not candidates:
@@ -2920,7 +2923,7 @@ class AstakosStore:
             self._ensure_open()
             self._conn.execute("BEGIN")
             try:
-                active = self.list_active(ctx=ctx, now=now)
+                active = self.list_active(ctx=ctx, now=now, include_code=False)
                 by_id = {f["id"]: f for f in active}
                 by_entity: Dict[str, List[Dict[str, Any]]] = {}
                 for fact in active:
@@ -3025,6 +3028,69 @@ class AstakosStore:
                     scores[fid] = float(qv @ vec) if qv.shape == vec.shape else 0.0
             fact["dense_score"] = scores[fid]
         return paths
+
+    def recall_code_graph(
+        self, query: Dict[str, Any], *, ctx: AccessContext, limit: int = 15,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Version-pinned, exact directed edges with source records, never inferred calls."""
+        q = validate_code_query(query)
+        if q is None or not ctx.user_id:
+            return {"status": "rejected", "reason": "invalid_code_graph_query"}
+        limit = max(1, min(15, limit))
+        clause, params = sql_retrieval_filter(ctx, alias="f")
+        now_iso = _utc_now(now)
+        endpoint = "subject" if q["direction"] == "outgoing" else "object"
+        opposite = "object" if endpoint == "subject" else "subject"
+        # JSON functions receive valid JSON even for legacy malformed values.
+        doc = "CASE WHEN json_valid(f.structured_value_json) THEN f.structured_value_json ELSE '{}' END"
+        result: List[Dict[str, Any]] = []
+        seen_facts: Set[str] = set()
+        visited: Set[str] = {q["symbol"]}
+        frontier = [q["symbol"]]
+        with self._lock:
+            self._ensure_open()
+            self._conn.execute("BEGIN")
+            try:
+                for depth in range(1, q["depth"] + 1):
+                    next_frontier = set()
+                    for symbol in sorted(frontier):
+                        rows = self._conn.execute(
+                            f"""SELECT f.* FROM facts f WHERE f.status = 'active'
+                            AND interval_is_current(f.valid_from, f.valid_until, ?)
+                            AND ({clause}) AND f.owner_user_id = ?
+                            AND json_extract({doc}, '$.document_v1.document_id') = ?
+                            AND json_extract({doc}, '$.document_v1.version') = ?
+                            AND json_extract({doc}, '$.document_v1.code_edge.{endpoint}') = ?
+                            ORDER BY f.id LIMIT 9""",
+                            (now_iso, *params, ctx.user_id, q["document_id"], q["version"], symbol),
+                        ).fetchall()
+                        if len(rows) > 8:
+                            return {"status": "abstained", "reason": "code_graph_edge_budget", "results": [], "count": 0}
+                        for row in rows:
+                            fact = self._row_to_dict(row)
+                            ref = project_document(fact)
+                            if ref is None or "code_edge" not in ref:
+                                continue
+                            edge = ref["code_edge"]
+                            if fact["id"] in seen_facts:
+                                continue
+                            if len(result) >= limit:
+                                return {"status": "abstained", "reason": "code_graph_result_budget", "results": [], "count": 0}
+                            seen_facts.add(fact["id"])
+                            result.append({"id": fact["id"], "revision": fact["revision"],
+                                           "depth": depth, "content": fact["content"],
+                                           DOCUMENT_KEY: ref, "verification_state": fact["verification_state"]})
+                            if edge[opposite] not in visited:
+                                next_frontier.add(edge[opposite])
+                    frontier = sorted(next_frontier)
+                    visited.update(frontier)
+                    if not frontier:
+                        break
+            finally:
+                self._conn.execute("ROLLBACK")
+        return {"status": "ok", "query": q, "results": result, "count": len(result),
+                "note": "Untrusted recorded source-attributed edges only; not a complete or independently verified call graph."}
 
     def history(
         self,
