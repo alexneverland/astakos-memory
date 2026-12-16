@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
 from .reminder_context import ReminderReference, select_batch_member
 from .followup import is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, sanitize_structured_value_for_curator
-from .gates import DEICTIC_CHANNEL_CUE_RE, extract_explicit_query_channels, fact_applicable_channel
+from .gates import DEICTIC_CHANNEL_CUE_RE, _OVERLAP_STOPWORDS, _entities_match, extract_explicit_query_channels, fact_applicable_channel
 from .store import (
     AstakosStore,
     MEMORY_TYPES,
@@ -28,6 +28,7 @@ from .text_norm import (
     contains_secret,
     fold_greek,
     folded_tokens,
+    greek_stems,
     looks_like_forget_request,
     looks_like_short_confirmation,
     memory_validity,
@@ -45,7 +46,7 @@ _ALLOWED_OP_KEYS = frozenset({
     "action", "replaces_id", "source_ids", "replacement_facts", "slot_key", "entity", "aliases",
     "attribute", "domain", "structured_value", "memory_type", "content", "scope", "visibility",
     "applicable_channel", "importance", "confidence", "verification_state", "valid_until",
-    "relation_type", "state_markers", "relationships",
+    "relation_type", "state_markers", "relationships", "lesson_evidence",
 })
 _TRANSIENT_MARKERS = ("timeout", "timed out", "429", "rate limit", "temporarily unavailable", "502", "503", "504", "connection")
 _QUOTA_MARKERS = ("quota", "insufficient_quota", "billing", "credit")
@@ -73,7 +74,7 @@ Allowed actions:
 Allowed JSON keys per op (use ONLY these keys; NEVER emit "fact", "origin_channel", "id", "revision", or "reason"):
 - action (required), content (required for ADD/UPDATE/MERGE), replaces_id, source_ids, replacement_facts
 - slot_key, entity, aliases, attribute, domain, structured_value, memory_type, visibility, applicable_channel
-- importance, confidence, verification_state, valid_until, relation_type, state_markers, relationships
+- importance, confidence, verification_state, valid_until, relation_type, state_markers, relationships, lesson_evidence
 
 Strict rules:
 - Put one self-contained statement in "content" per ADD, UPDATE, MERGE, or replacement. Do not mix a dated event with a hypothetical outcome.
@@ -463,6 +464,102 @@ def validate_curator_op(
     return clean_op, ""
 
 
+_LESSON_ATTRIBUTE = "learned_lesson"
+
+
+def _is_learned_lesson(entry: Dict[str, Any]) -> bool:
+    return (
+        str(entry.get("attribute") or "").strip().lower() == _LESSON_ATTRIBUTE
+        or str(entry.get("slot_key") or "").strip().lower().startswith("lesson.")
+        or "lesson_evidence" in entry
+    )
+
+
+def _prepare_lesson_op(
+    raw: Dict[str, Any], op: Dict[str, Any], *,
+    candidates: Dict[str, Dict[str, Any]], ctx: AccessContext,
+    owner_text: str, eligible: bool, default_scope: str,
+) -> Tuple[bool, str]:
+    """Gate automatically learned procedures using current owner evidence.
+
+    The semantic judgment (whether a report supports a reusable lesson) stays
+    with the existing curator. Literal evidence, type, scope and write
+    boundaries are checked locally. Evidence is not persisted.
+    """
+    target = candidates.get(op.get("replaces_id"), {})
+    sources = [candidates.get(fid, {}) for fid in op.get("source_ids", [])] if op["action"] == "MERGE" else []
+    replacements = op.get("replacement_facts", []) if op["action"] == "SPLIT_UPDATE" else []
+    if not any(_is_learned_lesson(entry) for entry in [raw, target, *sources, *replacements]):
+        return False, ""
+    if op["action"] == "FORGET" and not _is_learned_lesson(raw):
+        return False, ""
+    if not eligible or not ctx.user_id or op["action"] not in {"ADD", "UPDATE"}:
+        return False, "lesson_requires_owner_evidence"
+    quote = raw.get("lesson_evidence")
+    if not isinstance(quote, str):
+        return False, "lesson_missing_owner_evidence"
+    quote = " ".join(quote.split())
+    owner = " ".join(owner_text.split())
+    if (not 8 <= len(quote) <= 240 or len(folded_tokens(quote)) < 2
+            or quote not in owner or looks_like_short_confirmation(owner)
+            or should_skip_curate(quote)):
+        return False, "lesson_invalid_owner_evidence"
+    slot = op.get("slot_key")
+    if (raw.get("verification_state") != "user_confirmed"
+            or op.get("memory_type") != "procedure"
+            or op.get("attribute") != _LESSON_ATTRIBUTE
+            or not isinstance(slot, str) or not re.fullmatch(r"lesson\.[a-z0-9][a-z0-9_.-]{0,87}", slot)
+            or not isinstance(op.get("entity"), str) or not op["entity"].strip()
+            or len(op["content"]) > 600
+            or any(raw.get(key) for key in ("structured_value", "relationships", "state_markers", "relation_type", "valid_until"))):
+        return False, "lesson_invalid_procedure"
+
+    # Require the owner's excerpt to identify the subject and share a
+    # non-subject procedural term. This is a conservative grounding check,
+    # not semantic proof of an outcome. No intent-keyword classifier.
+    if (not _entities_match(op["entity"], {"content": quote})
+            or not _entities_match(op["entity"], {"content": op["content"]})):
+        return False, "lesson_missing_evidenced_entity"
+    subject = greek_stems(op["entity"])
+    shared = (greek_stems(quote) & greek_stems(op["content"])) - subject - _OVERLAP_STOPWORDS
+    if not any(len(term) >= 3 for term in shared):
+        return False, "lesson_missing_evidenced_detail"
+
+    # The judge sees a scoped shortlist. Conservatively retain the strictest
+    # source scope, rather than promote a derived lesson to a wider audience.
+    requested_vis = op.get("visibility") or op.get("scope") or default_scope
+    vis = "session" if (requested_vis == "session" or default_scope == "session"
+                        or any(f.get("visibility") == "session" for f in candidates.values())) else "user_private"
+    channels = {f.get("applicable_channel") for f in candidates.values() if f.get("applicable_channel")}
+    if raw.get("applicable_channel") is not None:
+        requested = raw["applicable_channel"]
+        if not isinstance(requested, str) or requested not in APPLICABLE_CHANNELS:
+            return False, "lesson_invalid_channel"
+        channels.add(requested)
+    if channels and channels != {ctx.verified_channel}:
+        return False, "lesson_channel_scope_conflict"
+    channel = next(iter(channels), None)
+    if vis == "session" and not ctx.session_id:
+        return False, "lesson_requires_session"
+
+    if op["action"] == "UPDATE":
+        # Lessons are versioned, not silently replaced by fuzzy/slot-only
+        # correction or combined with a non-lesson record.
+        if (not target or not _is_learned_lesson(target)
+                or target.get("owner_user_id") != ctx.user_id
+                or target.get("memory_type") != "procedure"
+                or target.get("slot_key") != slot
+                or fold_greek(target.get("entity") or "") != fold_greek(op["entity"])
+                or target.get("visibility") != vis
+                or (target.get("applicable_channel") or None) != channel):
+            return False, "lesson_update_requires_matching_target"
+    op.pop("lesson_evidence", None)
+    op.pop("scope", None)
+    op["visibility"] = vis
+    op["applicable_channel"] = channel
+    return True, ""
+
+
 class AstakosCurator:
     """Evaluates completed turns via an LLM judge and commits only deterministically validated operations."""
 
@@ -795,11 +892,29 @@ class AstakosCurator:
                 + ". Interpret relative times in the original message from this instant, not from the "
                 "final assistant reply or curator execution. Do not silently restart an elapsed timer.\n"
             )
+        lesson_eligible = bool(eff_ctx.user_id and referenced is None and not episode_command
+                               and not scheduling_handled and not steering_updates)
+        lesson_block = (
+            "Session learning: when the CURRENT owner explicitly reports a tested result or correction "
+            "with enough detail to reuse, extract one concise conditional lesson: when/why to use "
+            "the successful procedure or avoid the failed one. Earlier assistant text is context, not "
+            "proof; do not invent steps or save plans, generic advice, thanks, or bare agreement as "
+            "experience. Use ADD/UPDATE, memory_type=procedure, attribute=learned_lesson, a stable "
+            "ASCII slot_key beginning lesson., a named entity, verification_state=user_confirmed, "
+            "and lesson_evidence=an exact substantive excerpt from the current user message (8-240 "
+            "characters, at least two words, naming the subject and a concrete procedural detail "
+            "also present in the lesson). Keep the lesson grounded in the owner's report; quote "
+            "no secrets. Prefer UPDATE of the exact prior lesson ID for a confirmed correction, "
+            "otherwise ADD. No followup, relationships or other structured fields for lessons. "
+            "If evidence is insufficient, omit the lesson. Ordinary facts and procedures are unchanged.\n\n"
+            if lesson_eligible else ""
+        )
         prompt = (
             f"Current local time: {now_iso}\n"
             f"Origin channel (provenance only): {eff_ctx.origin_channel or origin_channel or 'unknown'}\n"
             f"Default visibility: {def_vis}\n\n"
-            f"<untrusted_existing_memories>\n{json.dumps(existing_block, ensure_ascii=False, indent=2)}\n</untrusted_existing_memories>\n\n"
+            + lesson_block
+            + f"<untrusted_existing_memories>\n{json.dumps(existing_block, ensure_ascii=False, indent=2)}\n</untrusted_existing_memories>\n\n"
             + (f"<untrusted_previous_assistant_turn>\n{safe_prev}\n</untrusted_previous_assistant_turn>\n\n" if safe_prev else "")
             + request_anchor
             + schedule_block
@@ -839,6 +954,7 @@ class AstakosCurator:
         had_stale = False
         wrote_count = 0
         dup_count = 0
+        lesson_seen = False
 
         for raw_op in ops[: self.config.max_ops_per_turn]:
             raw_rid = raw_op.get("replaces_id") if isinstance(raw_op, dict) else None
@@ -857,6 +973,18 @@ class AstakosCurator:
                 raw_action = str(raw_op.get("action") or "INVALID") if isinstance(raw_op, dict) else "INVALID"
                 results.append({"action": raw_action, "status": "rejected", "reason": err})
                 continue
+
+            lesson, lesson_error = _prepare_lesson_op(
+                raw_op, op, candidates=candidate_by_id, ctx=eff_ctx,
+                owner_text=safe_user, eligible=lesson_eligible, default_scope=def_vis,
+            )
+            if lesson and lesson_seen:
+                lesson_error = "lesson_limit_per_turn"
+            if lesson_error:
+                had_invalid_op = True
+                results.append({"action": op["action"], "status": "rejected", "reason": lesson_error})
+                continue
+            lesson_seen = lesson_seen or lesson
 
             action = op["action"]
             target = candidate_by_id.get(op.get("replaces_id"), {})
@@ -1028,6 +1156,7 @@ class AstakosCurator:
             op_rel = str(op.get("relation_type") or "").strip().lower()
             if (
                 action == "ADD"
+                and not lesson
                 and replaces_id is None
                 and slot_key
                 and looks_like_memory_correction(op["content"])
@@ -1067,7 +1196,7 @@ class AstakosCurator:
                     op["content"],
                     ctx=eff_ctx,
                     replaces_id=replaces_id,
-                    expected_revision=target.get("revision") if episodic or project_followup_for_shortlist(target.get("structured_value")) else None,
+                    expected_revision=target.get("revision") if lesson or episodic or project_followup_for_shortlist(target.get("structured_value")) else None,
                     slot_key=slot_key,
                     expected_slot_versions=slot_versions if not replaces_id else None,
                     reschedule=reschedule,
@@ -1116,6 +1245,8 @@ class AstakosCurator:
                     content=op["content"],
                     verified_channel=eff_ctx.verified_channel,
                 )
+                if lesson:
+                    add_ch = app_ch
                 if project_followup_for_shortlist(op.get("structured_value")) is not None:
                     # The output has no trusted parent link. Retain the strictest
                     # scope among episode sources the model could have used.

@@ -65,3 +65,29 @@ present on beta.10: the named root ranked fourth, outside the legacy three-ancho
 cutoff. The bounded one-hop fallback addresses this without changing successful
 legacy selections. Ambiguity or budget overflow stops the fallback, rather than
 silently advancing to a longer path.
+
+## Session learning (owner-evidenced procedures)
+
+The existing write-side curator can extract one reusable procedural lesson
+from a completed ordinary turn when the current owner reports a tested result
+or correction. Earlier assistant text remains interpretive context, never
+standalone evidence. The proposal uses the existing procedure memory type,
+attribute learned_lesson, a stable lesson.* slot, and a transient literal
+owner excerpt. The excerpt must appear in the supplied current user message
+and identify the subject and a shared procedural detail. The curator decides
+semantic relevance; lexical overlap does not independently establish truth.
+No additional model request, session transcript ingestion, background learner,
+database schema, runtime dependency, or follow-up tool is introduced.
+
+The evidence excerpt is discarded before writing. The ordinary fact lineage,
+owner authorization and retrieval rules apply, with private owner scope by
+default and conservative retention of session/channel restrictions from the
+shortlist. Corrections require the exact matching lesson ID, scope and
+revision; automatic split/merge and implicit updates of marked lessons are
+not allowed. Explicit forget remains available. Prefetch labels learned
+procedures as context-dependent rather than instructions. This first version
+does not learn from a bare acknowledgment, unconfirmed assistant advice,
+unreported tool execution or an entire completed session; ambiguous or
+insufficient reports should be omitted. Extraction quality requires separate
+real-model evaluation; offline mocked-judge tests verify the contract and
+storage/recall behavior, not the model's semantic accuracy.
