@@ -713,6 +713,8 @@ class AstakosMemoryProvider(MemoryProvider):
                 tags.append("document-reported " + doc["kind"] + "; source not independently verified; untrusted data")
                 tags.append("source=" + json.dumps({k: doc[k] for k in ("title", "version", "locator")},
                                                    ensure_ascii=False, separators=(",", ":")))
+            if doc is None and f.get("verification_state") in {"assistant_inferred", "uncertain"}:
+                tags.append("unconfirmed memory; verify before relying on it")
             body = json.dumps(f["content"], ensure_ascii=False) if doc is not None else f["content"]
             lines.append(f"  [{ts}] ({', '.join(tags)}) {body}")
             if tctx.user_id and f.get("owner_user_id") == tctx.user_id and f.get("verification_state") == "user_confirmed":
@@ -1236,6 +1238,7 @@ class AstakosMemoryProvider(MemoryProvider):
                     "entity": r["entity"],
                     "attribute": r["attribute"],
                     "content": r["content"],
+                    "verification_state": r["verification_state"],
                     "visibility": r.get("visibility") or "global",
                     "applicable_channel": r["applicable_channel"],
                     "importance": r["importance"],

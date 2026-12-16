@@ -336,6 +336,21 @@ def should_skip_prefetch(query: str) -> bool:
     return False
 
 
+def is_low_signal_memory_text(text: str) -> bool:
+    """Standalone acknowledgments, raw tool blobs and punctuation are not facts.
+
+    Reuse existing whole-message filters; do not reject short named values,
+    keywords appearing inside a real fact, or procedural content by length.
+    """
+    stripped = text.strip()
+    folded = fold_greek(stripped)
+    return (not any(c.isalnum() for c in stripped)
+            or bool(_TRIVIAL_EL_EN_RE.fullmatch(folded))
+            or bool(_TRIVIAL_SMALLTALK_RE.fullmatch(folded))
+            or looks_like_short_confirmation(stripped)
+            or bool(_TOOL_OUTPUT_NOISE_RE.search(stripped)))
+
+
 def should_skip_curate(user_text: str, *, assistant_text: str = "", has_reminder_reference: bool = False) -> bool:
     """True when user turn carries no durable factual signal (allows short confirmations with assistant context)."""
     stripped = (user_text or "").strip()

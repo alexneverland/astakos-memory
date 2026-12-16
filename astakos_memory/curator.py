@@ -30,6 +30,7 @@ from .text_norm import (
     fold_greek,
     folded_tokens,
     greek_stems,
+    is_low_signal_memory_text,
     looks_like_forget_request,
     looks_like_short_confirmation,
     memory_validity,
@@ -65,8 +66,8 @@ Return ONLY valid JSON matching this exact schema:
 {"ops": [ ... ]}
 
 Allowed actions:
-- "NOOP": Casual chat, noise, speculation, or already known AND any related followup_v1 is up to date.
-- "ADD": New durable atomic fact, preference, decision, event, procedure, or relationship. Use "content".
+- "NOOP": Casual chat, noise, questions, raw output, weak speculation, or already known AND any related followup_v1 is up to date.
+- "ADD": New useful durable atomic fact, preference, decision, event, procedure, or relationship. Use "content".
 - "UPDATE": Replace ONE existing active fact from the shortlist ("replaces_id" MUST be from the shortlist; put new fact text in "content").
 - "SPLIT_UPDATE": Partial correction of ONE compound existing fact ("replaces_id" + "replacement_facts": [{"content": "...", ...}]) keeping untouched clauses active.
 - "MERGE": Consolidate >=2 compatible active facts from the shortlist ("source_ids": [...], "content": "..."). Never merge distinct dated events!
@@ -328,13 +329,112 @@ def _parse_ops_json(raw: Optional[str]) -> Tuple[Optional[List[Dict[str, Any]]],
     end = cleaned.rfind("}")
     if start == -1 or end <= start:
         return None, "invalid_json"
+    def unique_object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate JSON key")
+            obj[key] = value
+        return obj
+
+    def finite_number(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("nonfinite JSON number")
+        return number
+
     try:
-        payload = json.loads(cleaned[start : end + 1])
-    except Exception:
+        payload = json.loads(cleaned[start : end + 1], object_pairs_hook=unique_object,
+                             parse_constant=finite_number, parse_float=finite_number)
+    except (ValueError, TypeError, RecursionError, OverflowError):
         return None, "invalid_json"
     if not isinstance(payload, dict) or not isinstance(payload.get("ops"), list):
         return None, "invalid_json"
     return list(payload["ops"]), ""
+
+
+# Only validate supplied fields here. The established optional-field defaults
+# and follow-up normalization remain compatible with existing curator outputs.
+_TEXT_FIELDS = frozenset({"action", "content", "replaces_id", "slot_key", "entity",
+    "attribute", "domain", "memory_type", "scope", "visibility", "applicable_channel",
+    "verification_state", "valid_until", "relation_type", "lesson_evidence"})
+_LIST_FIELDS = frozenset({"source_ids", "aliases", "state_markers", "relationships", "replacement_facts"})
+
+
+def _proposal_shape_error(op: Dict[str, Any]) -> str:
+    for key in sorted(_TEXT_FIELDS):
+        if key in op and op[key] is not None and type(op[key]) is not str:
+            if key == "replaces_id":
+                return "unauthorized_or_unknown_target_id"
+            return "invalid_field_type:" + key
+    for key in sorted(_LIST_FIELDS):
+        if key not in op or op[key] is None:
+            continue
+        if type(op[key]) is not list:
+            return "invalid_field_type:" + key
+        expected = dict if key in {"relationships", "replacement_facts"} else str
+        if any(type(value) is not expected for value in op[key]):
+            return "invalid_list_item:" + key
+    for key in ("importance", "confidence"):
+        if key in op and op[key] is not None:
+            value = op[key]
+            if type(value) not in (int, float) or not 0 <= value <= 1:
+                # A malformed optional rank must not discard an otherwise
+                # valid owner-confirmed fact or reminder. For inferred
+                # content require valid scores when the judge supplies them.
+                if (op.get("verification_state") or "user_confirmed").strip().lower() in {"assistant_inferred", "uncertain"}:
+                    return "invalid_quality_score:" + key
+    for key, choices in (("memory_type", MEMORY_TYPES),
+                         ("verification_state", VERIFICATION_STATES),
+                         ("visibility", VISIBILITIES), ("scope", VISIBILITIES),
+                         ("applicable_channel", APPLICABLE_CHANNELS)):
+        value = op.get(key)
+        if value is not None and (not isinstance(value, str) or value.strip().lower() not in choices):
+            return "invalid_enum:" + key
+    if op.get("visibility") and op.get("scope") and op["visibility"].lower() != op["scope"].lower():
+        return "conflicting_visibility"
+    return ""
+
+
+def _without_invalid_scores(op: Dict[str, Any]) -> Dict[str, Any]:
+    clean = dict(op)
+    for key in ("importance", "confidence"):
+        value = clean.get(key)
+        if key in clean and (type(value) not in (int, float) or not 0 <= value <= 1):
+            clean.pop(key)
+    return clean
+
+
+def _ordinary_add_quality_error(
+    op: Dict[str, Any], candidates: List[Dict[str, Any]],
+) -> str:
+    """Small deterministic write gate; never infer user intent from keywords."""
+    if op["action"] != "ADD":
+        return ""
+    # Existing reminder, episode and lesson contracts own their own gates.
+    if (project_followup_for_shortlist(op.get("structured_value")) is not None
+            or _is_episode(op.get("memory_type"), op.get("relation_type") or "")
+            or _is_learned_lesson(op)):
+        return ""
+    content = op["content"]
+    if is_low_signal_memory_text(content):
+        return "quality_noninformative_content"
+    question = content.endswith(("?", "\u037e")) or (
+        content.endswith(";") and any("\u0370" <= char <= "\u03ff" for char in content)
+    )
+    if question and op.get("memory_type") != "procedure":
+        return "quality_question_not_fact"
+    # Preserve ordinary useful inferred facts, but don't persist a proposal
+    # the judge itself rates both weak and unimportant. No semantic claim.
+    if (op.get("verification_state") in {"assistant_inferred", "uncertain"}
+            and op.get("confidence") is not None and op["confidence"] < 0.5
+            and op.get("importance") is not None and op["importance"] < 0.5):
+        return "quality_low_value_inference"
+    normalized = fold_greek(content)
+    if any(has_document(f.get("structured_value")) and fold_greek(f["content"]) == normalized
+           for f in candidates):
+        return "quality_document_copy_requires_source"
+    return ""
 
 
 def validate_curator_op(
@@ -357,6 +457,13 @@ def validate_curator_op(
         return None, f"invalid_action:{action}"
     if payload_contains_secret(op):
         return None, "blocked_secret_in_op"
+    shape_error = _proposal_shape_error(op)
+    if shape_error:
+        return None, shape_error
+    op = _without_invalid_scores(op)
+    if (action != "MERGE" and op.get("source_ids")
+            or action != "SPLIT_UPDATE" and op.get("replacement_facts")):
+        return None, "unexpected_action_fields"
 
     if action == "NOOP":
         return {"action": "NOOP"}, ""
@@ -383,6 +490,10 @@ def validate_curator_op(
             rep_unknown = set(rep.keys()) - _ALLOWED_OP_KEYS
             if rep_unknown:
                 return None, f"unknown_split_keys:{','.join(sorted(rep_unknown))}"
+            shape_error = _proposal_shape_error(rep)
+            if shape_error:
+                return None, shape_error
+            rep = _without_invalid_scores(rep)
             rep_content = " ".join(str(rep.get("content") or "").split())
             if not rep_content or len(rep_content) > 1000:
                 return None, "invalid_split_content_length"
@@ -488,7 +599,7 @@ def _prepare_lesson_op(
     boundaries are checked locally. Evidence is not persisted.
     """
     target = candidates.get(op.get("replaces_id"), {})
-    sources = [candidates.get(fid, {}) for fid in op.get("source_ids", [])] if op["action"] == "MERGE" else []
+    sources = [candidates.get(fid, {}) for fid in (op.get("source_ids") or [])] if op["action"] == "MERGE" else []
     replacements = op.get("replacement_facts", []) if op["action"] == "SPLIT_UPDATE" else []
     if not any(_is_learned_lesson(entry) for entry in [raw, target, *sources, *replacements]):
         return False, ""
@@ -827,6 +938,7 @@ class AstakosCurator:
                 "revision": f.get("revision", 1),
                 "slot_key": f["slot_key"],
                 "memory_type": f["memory_type"],
+                "verification_state": f["verification_state"],
                 "entity": f["entity"],
                 "attribute": f["attribute"],
                 "visibility": f.get("visibility") or "global",
@@ -1004,14 +1116,19 @@ class AstakosCurator:
                 had_invalid_op = True
                 results.append({"action": action, "status": "rejected", "reason": "document_requires_explicit_tool"})
                 continue
+            quality_error = _ordinary_add_quality_error(op, candidates)
+            if quality_error:
+                had_invalid_op = True
+                results.append({"action": action, "status": "rejected", "reason": quality_error})
+                continue
             old_type = target.get("memory_type")
             old_episode = _is_episode(old_type, target.get("relation_type") or "")
             tracked = project_followup_for_shortlist(target.get("structured_value"))
             if scheduling_handled and not (committed_schedule is not None and steering_updates) and action != "NOOP":
                 # Explicit tool owns lifecycle; even a mistaken model cannot
                 # create a second notification or alter another tracked item.
-                targets = [target] + [candidate_by_id.get(fid, {}) for fid in op.get("source_ids", [])]
-                replacements = op.get("replacement_facts", [])
+                targets = [target] + [candidate_by_id.get(fid, {}) for fid in (op.get("source_ids") or [])]
+                replacements = op.get("replacement_facts") or []
                 if (any(project_followup_for_shortlist(f.get("structured_value")) for f in targets)
                         or project_followup_for_shortlist(op.get("structured_value"))
                         or any(project_followup_for_shortlist(r.get("structured_value")) for r in replacements)):
