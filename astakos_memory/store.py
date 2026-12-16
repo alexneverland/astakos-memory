@@ -1602,6 +1602,12 @@ class AstakosStore:
                 and eff_markers == primary["state_markers"] and not aliases and relationships is None):
                 self._log(conn, "NOOP_UNCHANGED", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=primary["id"], slot_key=eff_slot, reason="identical_value", source=source, ts=now_iso)
                 return {"status": "unchanged", "id": primary["id"], "revision": primary["revision"]}
+            # A correction is logged with its actual writer, but must not erase
+            # the explicit tool-scoped origin used by shared owner capture.
+            eff_provenance_source = provenance_source
+            if (source == "curator" and eff_ch and eff_ch == primary.get("applicable_channel")
+                    and primary.get("provenance_source") in {"tool", "document"}):
+                eff_provenance_source = primary["provenance_source"]
             eff_owner = primary["owner_user_id"]
             if not eff_owner and eff_vis != primary["visibility"]:
                 return {"status": "rejected", "reason": "ownerless_fact_scope_change_denied"}
@@ -1647,7 +1653,7 @@ class AstakosStore:
                     eff_ch, (origin_channel or primary.get("origin_channel") or eff_ctx.origin_channel or "").strip().lower(),
                     eff_mtype, eff_slot, eff_entity, canonical_entity_id(eff_entity), eff_attr, eff_domain,
                     json.dumps(eff_struct, ensure_ascii=False),
-                    clean, folded, provenance_source, provenance_ref, vstate, eff_conf, eff_imp,
+                    clean, folded, eff_provenance_source, provenance_ref, vstate, eff_conf, eff_imp,
                     json.dumps(superseded_ids), next_rev,
                     now_iso, now_iso, eff_until, eff_relation,
                     json.dumps(eff_markers, ensure_ascii=False),

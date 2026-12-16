@@ -280,6 +280,36 @@ class CuratorChannelPolicyTests(unittest.TestCase):
         dk_rows = desktop._store.list_active(ctx=desktop._turn_ctx())
         self.assertFalse(any("Project Helios" in r["content"] or "Lawyer Kostas" in r["content"] for r in dk_rows))
 
+    def test_corrected_tool_scoped_memory_still_protects_derived_capture(self) -> None:
+        telegram = self._start_provider("telegram", "agent:main:telegram:dm:tg-1", "tg-actor")
+        desktop = self._start_provider("desktop", "agent:main:local:dm:desk-1", "desk-actor")
+        ctx = telegram._turn_ctx()
+        store = telegram._store
+        first = store.add_fact("Project Helios amount is 4.2M EUR.", entity="Project Helios",
+                               attribute="amount", visibility="user_private", applicable_channel="telegram",
+                               provenance_source="tool", source="tool", ctx=ctx)
+        self.assertEqual(first["status"], "added")
+        update = AstakosCurator(store, llm_fn=lambda *_: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": first["id"], "entity": "Project Helios",
+            "attribute": "amount", "content": "Project Helios amount is 4.3M EUR.",
+            "verification_state": "user_confirmed",
+        }]})).curate_turn("Correction: Project Helios amount is 4.3M EUR.", "Noted.", ctx=ctx,
+                          origin_channel="telegram", share_owner_channels=True)
+        self.assertEqual(update["ops_applied"], 1, update)
+        corrected = next(f for f in store.list_active(ctx=ctx) if f["attribute"] == "amount")
+        self.assertEqual((corrected["applicable_channel"], corrected["provenance_source"]), ("telegram", "tool"))
+        derived = AstakosCurator(store, llm_fn=lambda *_: json.dumps({"ops": [{
+            "action": "ADD", "entity": "Project Helios", "attribute": "budget",
+            "content": "Project Helios budget limit is 4.3M EUR.", "verification_state": "user_confirmed",
+            "visibility": "user_private",
+        }]})).curate_turn("Project Helios budget limit is 4.3M EUR.", "Noted.", ctx=ctx,
+                          origin_channel="telegram", share_owner_channels=True)
+        self.assertEqual(derived["ops_applied"], 1, derived)
+        self.assertTrue(all(f["applicable_channel"] == "telegram"
+                            for f in store.list_active(ctx=ctx) if f["entity"] == "Project Helios"))
+        self.assertFalse(any("Project Helios" in f["content"]
+                             for f in desktop._store.list_active(ctx=desktop._turn_ctx())))
+
     def test_on_pre_compress_filters_documents_unconfirmed_and_lessons(self) -> None:
         from astakos_memory.document import document_slot
         desktop = self._start_provider("desktop", "agent:main:local:dm:desk-1", "desk-actor")

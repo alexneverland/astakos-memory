@@ -260,7 +260,7 @@ def build_scenarios(now: datetime) -> List[EvalScenario]:
             group="lifecycle",
             seed_mode="pending_parcel",
             user_text=f"Metefere ton elegxo gia to dema stis {resched_11}.",
-            expect={"ops_min": 1, "followup_status": "scheduled"},
+            expect={"ops_min": 1, "followup_status": "scheduled", "followup_check_at": resched_11},
             stub_ops="__DYNAMIC_RESCHED__",
         ),
     ]
@@ -308,7 +308,7 @@ def resched_11_date(iso: str) -> str:
 EXPECTATION_KEYS = frozenset({
     "ops_min", "ops_applied", "applicable_channel", "desktop_visible",
     "cross_session_visible", "visibility", "attribute", "followup_status",
-    "followup_category", "requires_preparation", "confirmed_injection_absent",
+    "followup_category", "followup_check_at", "requires_preparation", "confirmed_injection_absent",
     "pre_compress_clean", "bridge_decision", "bridge_decision_not",
 })
 
@@ -322,11 +322,22 @@ def validate_expectations(scenarios):
 
 def followup_expectation_errors(written, expect):
     keys = {"followup_status": "status", "followup_category": "category",
-            "requires_preparation": "requires_preparation"}
+            "requires_preparation": "requires_preparation", "followup_check_at": "check_at"}
     required = {field: expect[key] for key, field in keys.items() if key in expect}
     envelopes = [(f.get("structured_value") or {}).get("followup_v1") or {}
                  for f in written]
-    if required and not any(all(k in env and env[k] == v for k, v in required.items())
+    def matches(env, key, expected):
+        if not isinstance(env, dict) or key not in env:
+            return False
+        actual = env[key]
+        if key == "check_at":
+            try:
+                a, e = datetime.fromisoformat(actual), datetime.fromisoformat(expected)
+                return a.tzinfo is not None and e.tzinfo is not None and a == e
+            except (TypeError, ValueError):
+                return False
+        return actual == expected
+    if required and not any(all(matches(env, k, v) for k, v in required.items())
                             for env in envelopes):
         return ["followup_expectation_mismatch"]
     return []
@@ -425,8 +436,10 @@ def run_eval(*, live: bool = False) -> Dict[str, Any]:
                     origin_channel=sc.channel, share_owner_channels=sc.share_owner_channels, now=now,
                 )
 
-                ok = True
                 reasons: List[str] = []
+                if res.get("status") == "failed":
+                    reasons.append("curator_failed:" + str(res.get("outcome") or "unknown"))
+                ok = not reasons
                 exp = sc.expect
                 if "ops_min" in exp and res["ops_applied"] < exp["ops_min"]:
                     ok = False
