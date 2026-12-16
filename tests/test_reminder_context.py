@@ -1170,7 +1170,7 @@ class ReceiptContextTests(unittest.TestCase):
         ).unresolved)
 
     @unittest.skipUnless(os.environ.get("HERMES_WORKSPACE"), "requires Hermes host")
-    def test_real_hermes_bound_form_asker_and_memory_manager(self):
+    def test_real_hermes_memory_manager_rejects_unattested_batch_approval(self):
         from agent.memory_manager import MemoryManager
         from gateway.session_context import set_session_vars, clear_session_vars
         from tools.mcp import elicitation
@@ -1184,8 +1184,6 @@ class ReceiptContextTests(unittest.TestCase):
         captured = []
         def human(questions):
             captured.extend(questions)
-            self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
-            self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
             return {"outcome": "submitted", "answers": {"q0": "Confirm all"}}
         tokens = set_session_vars(platform="telegram", source="telegram", chat_id=ACTOR,
             chat_type="dm", user_id=ACTOR, actor_id=ACTOR, session_key=KEY,
@@ -1200,40 +1198,61 @@ class ReceiptContextTests(unittest.TestCase):
             self.assertIn("astakos_confirm_batch", mgr.prefetch_all(user, session_id=self.ctx.session_id))
             with elicitation.bound_form_asker(human):
                 result = json.loads(mgr.handle_tool_call("astakos_confirm_batch", args, caller_gsk=KEY))
-            self.assertEqual(result.get("ops_applied"), 2, result)
-            self.assertEqual(len(captured), 1)
-            self.assertIn("Equipment check", captured[0]["question"])
-            self.assertIn("Order shipment", captured[0]["question"])
-            self.assertEqual(captured[0]["choices"], ["Cancel", "Confirm all"])
+            self.assertEqual(result, {"status": "rejected", "reason": "batch_confirmation_unavailable",
+                                      "ops_applied": 0})
+            self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
+            self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
             self.assertEqual(self.calls, [])
             with elicitation.bound_form_asker(human):
                 again = json.loads(mgr.handle_tool_call("astakos_confirm_batch", args, caller_gsk=KEY))
             self.assertEqual(again["ops_applied"], 0)
-            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured, [])
         finally:
             clear_session_vars(tokens)
             mgr.shutdown_all()
 
     @unittest.skipUnless(os.environ.get("HERMES_WORKSPACE"), "requires Hermes host")
-    def test_native_form_trusts_bound_host_answer_only(self):
+    def test_native_form_without_responder_attestation_cannot_authorize(self):
         from tools.mcp import elicitation
         from astakos_memory.batch_confirmation import Proposal, ask_human
         proposal = Proposal((), (), "Confirm the synthetic repair.")
         with elicitation.bound_form_asker(None):
             self.assertEqual(ask_human(proposal, self.ctx, ACTOR), ("unavailable", ""))
 
-        def answer(**changes):
-            reply = {"outcome": "submitted", "answers": {"q0": "Confirm all"}, **changes}
-            with elicitation.bound_form_asker(lambda _: reply):
-                return ask_human(proposal, self.ctx, ACTOR)
+        for reply in (
+            {"outcome": "submitted", "answers": {"q0": "Confirm all"}},
+            {"outcome": "submitted", "answers": {"q0": "Confirm all"}, "responder_id": ACTOR},
+            {"outcome": "submitted", "answers": {"q0": "Change it to next week"}},
+        ):
+            with self.subTest(reply=reply), patch.object(elicitation, "current_form_asker") as generic:
+                generic.return_value = lambda _: reply
+                self.assertEqual(ask_human(proposal, self.ctx, ACTOR), ("unavailable", ""))
+                generic.assert_not_called()
 
-        self.assertEqual(answer(), ("approved", ""))
-        self.assertEqual(answer(outcome="timed_out"), ("cancelled", ""))
-        self.assertEqual(answer(answers={"q0": "Cancel"}), ("cancelled", ""))
-        self.assertEqual(answer(answers={"q0": "Confirm all", "extra": True}), ("cancelled", ""))
-        self.assertEqual(answer(answers={"q0": "Use a different time"}),
-                         ("correction", "Use a different time"))
-        self.assertEqual(answer(answers={"q0": ["Confirm all"]}), ("cancelled", ""))
+    @unittest.skipUnless(os.environ.get("HERMES_WORKSPACE"), "requires Hermes host")
+    def test_whatsapp_route_uses_native_canonical_dm_key_with_exact_bound_actor(self):
+        from gateway.config import Platform
+        from gateway.platforms.event import MessageEvent
+        from gateway.session import SessionSource, build_session_key
+        from gateway.session_context import set_session_vars, clear_session_vars
+        from astakos_memory.batch_confirmation import host_dm_matches
+
+        actor = ACTOR + "@s.whatsapp.net"
+        source = SessionSource(platform=Platform.WHATSAPP, chat_id=actor, chat_type="dm", user_id=actor)
+        key = build_session_key(source)
+        self.assertEqual(key, f"agent:main:whatsapp:dm:{ACTOR}")
+        ctx = replace(self.ctx, origin_channel="whatsapp", verified_channel="whatsapp", gateway_session_key=key)
+        event = MessageEvent(text="Synthetic reply", source=source, message_id="200")
+        for inbound_id, bound_actor, expected in (("200", actor, True),
+                                                   ("201", actor, False),
+                                                   ("200", ACTOR + "@lid", False)):
+            tokens = set_session_vars(platform="whatsapp", chat_id=actor, chat_type="dm",
+                                      user_id=actor, actor_id=bound_actor, message_id=inbound_id,
+                                      session_id=ctx.session_id, session_key=key, turn_event=event)
+            try:
+                self.assertIs(host_dm_matches(ctx, actor, channel="whatsapp"), expected)
+            finally:
+                clear_session_vars(tokens)
 
     @unittest.skipUnless(os.environ.get("HERMES_WORKSPACE"), "requires Hermes host")
     def test_native_event_is_bound_by_actual_hermes_gateway_context(self):

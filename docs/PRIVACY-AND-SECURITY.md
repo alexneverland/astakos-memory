@@ -40,9 +40,7 @@ Grouped turns deny ordinary Memory writes and share their mutation verdict with
 Bridge's registered agent tools. A native reply must match the scoped delivery
 journal and a durable current user row. The confirmation card uses only
 verified subjects and specific proposed actions and times. The approved writes
-use one revision-fenced transaction. The native Hermes form callback is the
-trusted human authorization boundary: authorized host responders, including
-privileged attached session viewers, may approve. The text-only result does
-not attest the individual responder or distinguish a selected choice from
-typed text. Restrict host responder permissions to trusted operators. This is
-not owner-only attestation; see [Reminder context](REMINDER-CONTEXT.md).
+use one revision-fenced transaction. Only the authenticated linked owner may
+approve. The installed Hermes form callback can also accept answers from
+attached viewers and does not attest who answered, so Memory rejects grouped
+confirmation as unavailable. See [Reminder context](REMINDER-CONTEXT.md).

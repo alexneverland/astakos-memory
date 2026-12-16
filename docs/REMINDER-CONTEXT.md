@@ -77,19 +77,17 @@ read-only accessor for the transport, actor, chat, inbound message ID, reply-to
 ID and body would replace this version-specific adapter. Managed workers need
 the same metadata carried over the trusted host envelope.
 
-The plugin uses the installed generic `current_form_asker()` as its human
-authorization boundary. The original turn must still be a verified linked
-Telegram DM; the host controls who may settle the in-turn card. An admitted
-Telegram responder or a privileged attached session viewer may settle it under
-Hermes's authorization policy. Operators must restrict those permissions to
-people trusted to manage these reminders. The callback returns text, not an
-attested responder identity or choice-versus-text provenance. An exact submitted
-`Confirm all` answer authorizes the displayed proposal, whether selected or
-typed through the authorized host UI. No model argument can supply this answer.
-This is intentionally host-authorized confirmation, not owner-only attestation.
-No Hermes patch or separate owner-specific callback is required. Deployments
-requiring strict owner-only settlement must not enable this workflow unless
-their host enforces that policy.
+The installed generic `current_form_asker()` returns answer text without the
+identity of the responder. Telegram responders and privileged attached session
+viewers can settle the same native form, so the linked turn author cannot
+establish who answered. This host returns `batch_confirmation_unavailable`
+without showing a card or applying changes. Grouped context still fences other
+mutation paths. Automatic single-reminder behavior remains available.
+
+To enable grouped approval, Hermes needs a native form contract that returns
+the transport and authenticated responder identity bound to the exact submitted
+form and session. Memory must verify that identity against the linked owner
+before accepting approval or corrections.
 
 The plugin rechecks the owner link, bound session, durable user and assistant
 identity, immutable receipt, interruption and five-minute proposal lifetime
@@ -121,4 +119,4 @@ Explicit owner-task reminders can use astakos_schedule_reminder and the optional
 
 A typical Hermes clarification card expires after 90 seconds (host configuration can differ). Astakos separately fences the proposal at 300 seconds. A timeout or cancel is not completion. An unrelated intervening assistant message may break plain-message receipt adjacency; reply natively to the original notification if it can still be verified, or restate the intended task independently. Retrying an expired approval is not automatically supported. No implicit approval or old receipt replay is permitted.
 
-Observed on the maintainer's development installation: native timer and separate owner reminder routing, same-turn Bridge enrollment, natural grouped intent recognition and fail-closed cancellation. Successful live grouped approval still requires verification; synthetic atomicity tests do not establish that the real Telegram UI will complete the path.
+The current Hermes runtime supports native timers, separate owner reminder routing, and same-turn Bridge enrollment. Grouped approval is unavailable until the host can attest the actual responder.
