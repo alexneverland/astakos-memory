@@ -1,7 +1,7 @@
 # Marketplace readiness
 
 This is a work-in-progress engineering checklist, not a catalog submission.
-The released beta.8 uses the manual installer. The development branch declares
+The released beta.9 uses the manual installer. The development branch declares
 the runtime requirements in the plugin manifest for subdirectory distribution.
 
 - The Hermes validator registered the released plugin and passed its security
@@ -23,3 +23,5 @@ the runtime requirements in the plugin manifest for subdirectory distribution.
   commit SHA and submit as community only after the remaining checks pass.
 
 See the [upstream admission rules](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/README.md).
+
+The newer development tree also uses the host's verified inbound reply metadata and human confirmation callback for grouped reminders. Test these seams and tool discovery with the exact installed host. Runtime schemas and manifest discovery metadata must be checked for parity before a catalog submission; do not infer availability from the manifest alone.

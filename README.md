@@ -215,7 +215,7 @@ See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for full details.
 
 ## Memory Tools
 
-Astakos Memory exposes 7 tools to Hermes Agent:
+The current development tree exposes nine runtime tool schemas through the MemoryProvider (the published beta.9 tag predates the newer reminder tools):
 
 | Tool | Purpose |
 | --- | --- |
@@ -226,9 +226,10 @@ Astakos Memory exposes 7 tools to Hermes Agent:
 | `astakos_history` | Inspect active, `superseded`, and `archived` timeline chains for a slot, entity, or query. |
 | `astakos_merge` | Consolidate compatible active facts into one canonical record with compatibility checks. |
 | `astakos_archive_stale` | Scoped archival of low-importance, stale, non-recalled facts (`dry_run` supported). |
+| `astakos_confirm_batch` | Propose lifecycle changes for a verified grouped Bridge reminder and apply them atomically only after the native host confirmation. |
 | `astakos_stats` | Scoped diagnostics: fact counts by status, relationship count, and curator telemetry. |
 
-See [docs/MEMORY-TOOLS.md](docs/MEMORY-TOOLS.md) for parameters and examples.
+See [docs/MEMORY-TOOLS.md](docs/MEMORY-TOOLS.md) for parameters and examples, and [reminder context](docs/REMINDER-CONTEXT.md) for authorization, host compatibility and timing limits. The development build's explicit scheduling and batch confirmation features are not included in the published beta.9 release. A committed reminder or approved batch does not guarantee delivery or exact notification time.
 
 ---
 
