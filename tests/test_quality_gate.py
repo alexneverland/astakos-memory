@@ -93,6 +93,45 @@ class QualityGateTests(unittest.TestCase):
         self.assertTrue(all(r["reason"].startswith("quality_") for r in result["results"]))
         self.assertEqual([],self.store.list_active(ctx=self.ctx))
 
+    def test_contextual_acknowledgment_shaped_values_are_preserved(self):
+        cases = [
+            ("No", "Nimbus", "supports_uploads", "Nimbus does not support uploads."),
+            ("K", "Orion", "temperature_unit", "Orion uses K as its temperature unit."),
+            ("\u039d\u03b1\u03b9", "Cedar", "supports_export", "\u03a4\u03bf Cedar \u03c5\u03c0\u03bf\u03c3\u03c4\u03b7\u03c1\u03af\u03b6\u03b5\u03b9 export."),
+            ("\u038c\u03c7\u03b9", "Atlas", "supports_export", "\u03a4\u03bf Atlas \u03b4\u03b5\u03bd \u03c5\u03c0\u03bf\u03c3\u03c4\u03b7\u03c1\u03af\u03b6\u03b5\u03b9 export."),
+        ]
+        for value, entity, attribute, user in cases:
+            with self.subTest(value=value):
+                op = {"action":"ADD","content":value,"entity":entity,"attribute":attribute,
+                      "slot_key":entity.lower()+"."+attribute,"verification_state":"user_confirmed"}
+                result = self.curate([op], user=user)
+                self.assertEqual(1,result["ops_applied"],result)
+        self.assertEqual(
+            {(v,e,a) for v,e,a,_ in cases},
+            {(f["content"],f["entity"],f["attribute"]) for f in self.store.list_active(ctx=self.ctx)},
+        )
+
+    def test_partial_or_missing_context_does_not_rescue_acknowledgments(self):
+        for context in ({}, {"entity":"Nimbus"}, {"attribute":"supports_uploads"},
+                        {"slot_key":"nimbus.supports_uploads"},
+                        {"entity":"Nimbus","attribute":" "},
+                        {"entity":"...","attribute":"supports_uploads"}):
+            result = self.curate([{"action":"ADD","content":"No",**context}])
+            self.assertEqual(0,result["ops_applied"],result)
+            self.assertEqual("quality_noninformative_content",result["results"][0]["reason"])
+        self.assertEqual([],self.store.list_active(ctx=self.ctx))
+
+    def test_context_does_not_rescue_noise_questions_or_weak_inferences(self):
+        context = {"entity":"Nimbus","attribute":"status","slot_key":"nimbus.status"}
+        for content in ("...", "stdout: 1234", '{"status":"ok"}', "What is the status?"):
+            result = self.curate([{"action":"ADD","content":content,**context}])
+            self.assertEqual(0,result["ops_applied"],result)
+        result = self.curate([{"action":"ADD","content":"No",**context,
+                               "verification_state":"uncertain","importance":0.2,"confidence":0.2}])
+        self.assertEqual(0,result["ops_applied"],result)
+        self.assertEqual("quality_low_value_inference",result["results"][0]["reason"])
+        self.assertEqual([],self.store.list_active(ctx=self.ctx))
+
     def test_weak_inference_rejected_useful_short_values_kept(self):
         result=self.curate([
             {"action":"ADD","content":"Nimbus might have an optional exporter.",

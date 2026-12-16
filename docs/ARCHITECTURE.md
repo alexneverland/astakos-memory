@@ -155,6 +155,10 @@ message and tool-output filters to reject non-informative content, reject
 question-shaped non-procedural content, and reject explicitly uncertain or
 inferred proposals if both supplied confidence and importance are below 0.5.
 Keep short useful values and confirmed facts, including low-ranked ones.
+Acknowledgment-shaped literals such as "No" or "K" are not standalone chat
+when nonempty subject and attribute identify a value. A slot alone is
+insufficient. This exception does not bypass raw-tool-output, punctuation,
+question, inference-quality or document-copy checks.
 Reject an exact folded-text copy of a document claim in the current shortlist
 as a plain new memory; keep its original source attribution. Existing lesson,
 episode, follow-up, and explicit tool-write contracts continue to own their

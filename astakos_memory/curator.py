@@ -417,7 +417,14 @@ def _ordinary_add_quality_error(
             or _is_learned_lesson(op)):
         return ""
     content = op["content"]
-    if is_low_signal_memory_text(content):
+    # A value is not a standalone acknowledgment when its subject and
+    # property identify the fact. A slot key alone does not supply that
+    # context. This is a structural distinction, not proof of truth.
+    has_value_context = all(
+        isinstance(op.get(key), str) and any(c.isalnum() for c in op[key])
+        for key in ("entity", "attribute")
+    )
+    if is_low_signal_memory_text(content, has_value_context=has_value_context):
         return "quality_noninformative_content"
     question = content.endswith(("?", "\u037e")) or (
         content.endswith(";") and any("\u0370" <= char <= "\u03ff" for char in content)
