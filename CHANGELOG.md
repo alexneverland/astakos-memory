@@ -4,6 +4,14 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-beta.11] - 2026-12-16
+
+- Bounded evidence-backed two-hop recall, document excerpts and version-pinned code graph memory.
+- Session learning with Greek/Greeklish grounding, conservative quality gates and concise compression hints.
+- Opt-in shared owner capture across linked channels, preserving explicit restrictions and correction provenance.
+- Shorter curator prompts/tool schemas; deterministic evaluation harness with exact reschedule and provider-failure checks.
+- No new dependencies, storage schema or routine LLM calls. Actual LLM evaluation remains pending.
+
 ## [0.2.0-beta.10] - 2026-12-16
 
 - Grouped confirmation uses the native Hermes-authorized responder, including a session viewer granted response permission; no separate owner-only responder attestation is promised. Existing linked-owner turn, receipt, revision and atomicity checks remain mandatory.
