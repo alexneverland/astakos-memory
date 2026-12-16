@@ -1,6 +1,6 @@
 # Memory Tools Reference
 
-Astakos Memory exposes 7 tools through Hermes's tool registry. Every tool enforces the active turn's `AccessContext` (trusted profile, user, session, and visibility policies).
+The current development tree exposes nine runtime tool schemas through Hermes's MemoryProvider. Every tool enforces the active turn's `AccessContext` (trusted profile, user, session, and visibility policies).
 
 ## 1. `astakos_remember`
 
@@ -57,3 +57,20 @@ Move low-importance, stale, non-recalled facts within the caller's authorized sc
 ## 7. `astakos_stats`
 
 Return scoped diagnostics: active/superseded/archived/forgotten fact counts, relationship count, and curator telemetry counts (`ok_write`, `blocked_secret`, `timeout`, `quota_exhausted`, etc.). Ordinary callers receive only counts visible to their `AccessContext`.
+
+## 8. astakos_schedule_reminder
+
+Explicitly register or reschedule one tracked owner task during an authorized current turn. This is not a standalone alarm, agent-owned cron task or grouped reply.
+
+- action: create or reschedule.
+- On create, provide content, title and optionally a natural question. Explicit creates are owner-private, channel-neutral (`applicable_channel=None`), with origin recorded as provenance. The same linked owner can access them across verified channels. Bridge enrollment of unscoped facts requires its existing separate owner opt-in; disabled tracking is reported as not enrolled.
+- Supply either delay_seconds (relative to turn start) or an exact future offset-aware ISO check_at.
+- Reschedule binds a verified single reminder or the exact recalled fact_id and expected_revision.
+- A committed result identifies the durable fact, revision and requested time. When the receipt offers bridge_confirmation, use the exact arguments with the optional Bridge tool (discover via the host tool registry when deferred).
+- Enrollment and delivery are separate; never duplicate a committed reminder with a parallel native timer.
+
+## 9. astakos_confirm_batch
+
+For a verified grouped reminder, propose 1-8 changes in decisions. Each includes the displayed 1-based member, action (complete, cancel or reschedule), check_at (future offset-aware datetime for reschedule, null otherwise), verbatim target_evidence, action_evidence and time_evidence (null unless rescheduling).
+
+The host presents one confirmation for all proposed changes. Numeric replies are optional. A confirmed proposal applies atomically; cancellation, timeout, invalid receipt or stale revision writes nothing. The model cannot approve its own proposal. See [the receipt and authorization contract](REMINDER-CONTEXT.md). These two reminder tools are included in beta.10.

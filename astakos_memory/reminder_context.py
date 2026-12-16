@@ -187,22 +187,39 @@ def _unresolved(reason: str) -> ReminderReference:
     return ReminderReference("", 0, "", unresolved=True)
 
 
-def _safe_profile_file(home: Path, *parts: str) -> Optional[Path]:
-    """Verify a file under a resolved Hermes home without traversing symlinks/reparse points."""
+def _safe_profile_file_status(home: Path, *parts: str) -> tuple[Optional[Path], bool]:
+    """Verify a file under a resolved Hermes home without traversing symlinks/reparse points.
+
+    Returns ``(path, genuinely_missing)``. Any symlink, reparse point, non-directory
+    intermediate, non-regular target, or permission error returns ``(None, False)`` so
+    callers still fail closed. Only a true ``FileNotFoundError`` returns ``(None, True)``.
+    """
     try:
         base = home.resolve()
         cur = base
-        for part in parts:
+        last = len(parts) - 1
+        for i, part in enumerate(parts):
             cur = cur / part
-            info = cur.lstat()
+            try:
+                info = cur.lstat()
+            except FileNotFoundError:
+                return None, True
             if (stat.S_ISLNK(info.st_mode)
                     or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                return None
-        if not cur.is_file() or cur.resolve() != cur:
-            return None
-        return cur
+                return None, False
+            if i < last and not stat.S_ISDIR(info.st_mode):
+                return None, False
+        if not stat.S_ISREG(info.st_mode) or cur.resolve() != cur:
+            return None, False
+        return cur, False
     except OSError:
-        return None
+        return None, False
+
+
+def _safe_profile_file(home: Path, *parts: str) -> Optional[Path]:
+    """Verify a file under a resolved Hermes home without traversing symlinks/reparse points."""
+    path, _ = _safe_profile_file_status(home, *parts)
+    return path
 
 
 def _durable_stamp(home: Path, ctx: AccessContext, row: Mapping[str, Any]) -> Optional[float]:
@@ -303,12 +320,14 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
             pass
     if native_id is None and (observed is None or not cutoff <= observed <= now):
         return _unresolved("timestamp_unverified")
-    db = _safe_profile_file(home, "plugin-data", "astakos-followup-bridge", "bridge.db")
+    db, db_missing = _safe_profile_file_status(home, "plugin-data", "astakos-followup-bridge", "bridge.db")
     try:
         # Count historical attempts before considering current labels/bindings.
         # An older reminder whose latest summary has since changed must not be
         # silently associated with a newer item having the same text.
         if db is None:
+            if db_missing and native_id is not None and not recognized:
+                return None
             return _unresolved("journal_unavailable")
         window = timedelta(seconds=_RECEIPT_WINDOW_SECONDS)
         if native_id is not None:

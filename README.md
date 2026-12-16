@@ -6,7 +6,7 @@ Local retrieval. Structured facts. Memory that can evolve.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB.svg)](pyproject.toml)
-[![Status: Beta](https://img.shields.io/badge/status-0.2.0--beta.9-orange.svg)](CHANGELOG.md)
+[![Status: Beta](https://img.shields.io/badge/status-0.2.0--beta.10-orange.svg)](CHANGELOG.md)
 [![Hermes Plugin](https://img.shields.io/badge/Hermes_Agent-Community_Plugin-6f42c1.svg)](docs/INSTALLATION.md)
 
 A multilingual, privacy-aware long-term `MemoryProvider` plugin for **Hermes Agent**. Astakos Memory replaces raw conversation dumps with **curated atomic knowledge**, **temporal version chains**, **structured one-hop entity relationships**, and **local hybrid lexical + semantic retrieval** tuned for Greek, Greeklish, English, and mixed-language workflows.
@@ -21,7 +21,7 @@ Astakos Memory is also the knowledge layer for [Astakos Follow-up Bridge](https:
 
 Memory works independently; the Bridge is optional. Both projects are independent community pre-releases, not official Hermes Marketplace listings.
 
-- [Latest pre-release](https://github.com/alexneverland/astakos-memory/releases/tag/v0.2.0-beta.9)
+- [Latest pre-release](https://github.com/alexneverland/astakos-memory/releases/tag/v0.2.0-beta.10)
 - [Install and configure](docs/INSTALLATION.md)
 - [Privacy and security](docs/PRIVACY-AND-SECURITY.md)
 
@@ -169,7 +169,7 @@ First-turn memory injection runs **entirely locally** with zero LLM calls:
 1. Start from the released source and follow the [installation prerequisites](docs/INSTALLATION.md). Use the actual Hermes Python environment; the standalone source installer copies plugin files but does not install dependencies.
 
    ```bash
-   git clone --branch v0.2.0-beta.9 https://github.com/alexneverland/astakos-memory.git
+   git clone --branch v0.2.0-beta.10 https://github.com/alexneverland/astakos-memory.git
    cd astakos-memory
    ```
 
@@ -215,7 +215,7 @@ See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for full details.
 
 ## Memory Tools
 
-Astakos Memory exposes 7 tools to Hermes Agent:
+Beta.10 exposes nine runtime tool schemas through the MemoryProvider:
 
 | Tool | Purpose |
 | --- | --- |
@@ -226,9 +226,10 @@ Astakos Memory exposes 7 tools to Hermes Agent:
 | `astakos_history` | Inspect active, `superseded`, and `archived` timeline chains for a slot, entity, or query. |
 | `astakos_merge` | Consolidate compatible active facts into one canonical record with compatibility checks. |
 | `astakos_archive_stale` | Scoped archival of low-importance, stale, non-recalled facts (`dry_run` supported). |
+| `astakos_confirm_batch` | Propose lifecycle changes for a verified grouped Bridge reminder and apply them atomically only after the native host confirmation. |
 | `astakos_stats` | Scoped diagnostics: fact counts by status, relationship count, and curator telemetry. |
 
-See [docs/MEMORY-TOOLS.md](docs/MEMORY-TOOLS.md) for parameters and examples.
+See [docs/MEMORY-TOOLS.md](docs/MEMORY-TOOLS.md) for parameters and examples, and [reminder context](docs/REMINDER-CONTEXT.md) for authorization, host compatibility and timing limits. Beta.10 includes explicit scheduling and batch confirmation; use the paired Bridge dev12 for the integrated reminder workflow. A committed reminder or approved batch does not guarantee delivery or exact notification time.
 
 ---
 

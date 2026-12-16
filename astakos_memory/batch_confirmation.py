@@ -146,21 +146,38 @@ class Proposal:
         return rows
 
 
-def host_dm_matches(ctx, actor):
+def host_dm_matches(ctx, actor, *, channel="telegram"):
     """No process-environment fallback, no LLM-provided identity."""
     try:
         from gateway.session_context import bound_session_env
         value = bound_session_env
-        return bool(ctx.is_primary_context and ctx.verified_channel == "telegram"
-                    and ctx.origin_channel == "telegram" and actor
-                    and ctx.gateway_session_key.split(":", 4)[-1] == actor
-                    and value("HERMES_SESSION_PLATFORM") == "telegram"
+        parts = ctx.gateway_session_key.split(":", 4)
+        if not (ctx.is_primary_context and ctx.verified_channel == channel
+                    and ctx.origin_channel == channel and actor
+                    and len(parts) == 5 and parts[0] == "agent" and parts[1]
+                    and parts[2] == channel and parts[3] == "dm"
+                    and value("HERMES_SESSION_PLATFORM") == channel
                     and value("HERMES_SESSION_KEY") == ctx.gateway_session_key
                     and value("HERMES_SESSION_ACTOR_ID") == actor
                     and value("HERMES_SESSION_CHAT_ID") == actor
                     and value("HERMES_SESSION_CHAT_TYPE") in {"dm", "private"}
                     and value("HERMES_SESSION_ID") in {"", ctx.session_id}
-                    and not value("HERMES_CRON_SESSION"))
+                    and not value("HERMES_CRON_SESSION")):
+            return False
+        if channel != "whatsapp" or (actor.isascii() and actor.isdigit() and parts[4] == actor):
+            return parts[4] == actor
+        from gateway.session_context import _SESSION_TURN_EVENT
+        from gateway.platforms.event import MessageEvent
+        from gateway.session_identity import receiving_bridge_home
+        from gateway.whatsapp_identity import canonical_whatsapp_identifier
+        event = _SESSION_TURN_EVENT.get()
+        return bool(isinstance(event, MessageEvent)
+                    and _host_message_id() and str(event.message_id or "") == _host_message_id()
+                    and getattr(event.source.platform, "value", "") == channel
+                    and not event.source.is_bot
+                    and event.source.chat_type == "dm"
+                    and str(event.source.chat_id) == str(event.source.user_id) == actor
+                    and parts[4] == canonical_whatsapp_identifier(actor, receiving_bridge_home(event.source)))
     except (ImportError, AttributeError, TypeError):
         return False
 

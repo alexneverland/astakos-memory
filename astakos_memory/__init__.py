@@ -29,7 +29,7 @@ from .batch_confirmation import (
     BatchTurn, capture_batch_turn, recheck_batch_turn, prepare_proposal,
     ask_human, commit_proposal, host_interrupted, _MAX_ROUNDS, _CONFIRM_TTL_SECONDS,
     publish_turn_policy, turn_allows_ordinary_write, verified_batch_facts, confirmation_subjects, owner_link_matches,
-    clear_schedule_commit, publish_schedule_commit, _host_message_id,
+    host_dm_matches, clear_schedule_commit, publish_schedule_commit, _host_message_id,
 )
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
 from .gates import select_prefetch_facts
@@ -524,7 +524,7 @@ class AstakosMemoryProvider(MemoryProvider):
             "A committed result means the reminder is durably registered; say so naturally with the time from the receipt. "
             "After a successful tracked schedule, call bridge_confirm_schedule with fact_id=receipt.id and expected_revision=receipt.revision only for this explicit "
             "request, before the final answer; it checks/enrolls under existing policy without sending. If the tool is deferred rather than directly exposed, use the native tool discovery/invocation mechanism (tool_search/tool_call) to reach that exact tool. Do not assume it is unavailable merely because it is not directly listed. "
-            "If unavailable or rejected, report only the verified Memory registration and pending Bridge enrollment. Do not describe that as a failed or unconfirmed delivery attempt, because none was made. "
+            "If Bridge is unavailable, report only verified Memory registration; awaiting_reconciliation means pending enrollment, but not_enrolled or rejected means explain the actual returned reason. No delivery attempt was made. "
             "Do not tell the owner to set their own timer merely because automatic Bridge reconciliation is asynchronous; use a native timing capability when a standalone precise alert is requested. "
             "Distinguish registration from actual delivery or exact arrival time; Bridge policy, polling and quiet hours still apply. "
             "Only use these scheduling/verification tools for explicit reminder requests or status questions, never ordinary replies. "
@@ -586,7 +586,15 @@ class AstakosMemoryProvider(MemoryProvider):
                            and self._owner_links.get("telegram", {}).get(clean_aid) == linked.user_id)
         if linked_telegram and self._hermes_home is not None:
             slot.batch_turn = capture_batch_turn(self._hermes_home, linked, clean_aid, message)
-        publish_turn_policy(linked, slot.batch_turn, available=linked_telegram)
+        linked_whatsapp = bool(
+            slot.has_author
+            and linked.verified_channel == "whatsapp"
+            and self._owner_links.get("whatsapp", {}).get(clean_aid) == linked.user_id
+            and self._hermes_home is not None
+            and host_dm_matches(linked, clean_aid, channel="whatsapp")
+            and owner_link_matches(self._hermes_home, clean_aid, linked.user_id, channel="whatsapp")
+        )
+        publish_turn_policy(linked, slot.batch_turn, available=linked_telegram or linked_whatsapp)
 
         if not uid or (
             prev_slot is not None
@@ -900,8 +908,8 @@ class AstakosMemoryProvider(MemoryProvider):
                     "tool": "bridge_confirm_schedule",
                     "arguments": {"fact_id": fact["id"], "expected_revision": fact["revision"]},
                     "instruction": "Call directly if exposed, otherwise use Hermes tool_search/tool_call "
-                                   "if available. Enrollment is not delivery; on unavailable or rejected "
-                                   "report only Memory registration and pending Bridge enrollment.",
+                                   "if available. Enrollment is not delivery; report verified Memory registration, "
+                                   "and distinguish pending reconciliation from an actual not_enrolled/rejected reason.",
                 }
             return receipt
 
@@ -984,8 +992,11 @@ class AstakosMemoryProvider(MemoryProvider):
                             "episode_key": episode, "notification_title": title, "check_at": check_at}
                 if question:
                     envelope["notification_question"] = question
+                # Origin is provenance, not a restriction on the linked owner's memory.
+                # Bridge enrollment is independently controlled by its unscoped-fact grant.
                 res = self._store.add_fact(content, ctx=ctx, memory_type="fact", slot_key=episode,
                     visibility="user_private", structured_value={"followup_v1": envelope},
+                    applicable_channel=None,
                     verification_state="user_confirmed", origin_channel=ctx.origin_channel,
                     provenance_source="tool", provenance_ref=request_key, source="tool")
             else:
