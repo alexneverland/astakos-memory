@@ -91,3 +91,27 @@ unreported tool execution or an entire completed session; ambiguous or
 insufficient reports should be omitted. Extraction quality requires separate
 real-model evaluation; offline mocked-judge tests verify the contract and
 storage/recall behavior, not the model's semantic accuracy.
+
+## Selective document memory
+
+Document knowledge is explicitly captured through astakos_remember after
+an authorized host reader provides the selected content. Astakos does not
+open files or URLs. A reserved document_v1 envelope in the existing fact
+structured_value holds document identity, fragment identity, title, version,
+locator and kind. A deterministic identity-derived slot prevents silent
+replacement and separates otherwise identical claims from distinct sources.
+The existing storage, embeddings, retrieval and history paths are reused.
+Source labels are agent-supplied, not independently verified; verification
+state remains uncertain, and recall labels the content as untrusted
+document-reported data. No document text is automatically treated as an
+owner-confirmed outcome or used to create a reminder.
+
+Document updates require the explicit tool, matching identity and expected
+revision, preserve owner/session/channel scope, and retain prior source
+metadata in history. Ordinary updates, split and merge cannot erase or
+reassign the reserved source. The curator cannot create document records;
+its prompt also distinguishes document claims from ordinary memories.
+These boundaries are not semantic proof of attribution, injection immunity,
+or automatic verification of document access. User/agent must select and
+read the source, then request ingestion. No new tool, schema, dependency,
+additional LLM call or raw full-document persistence.
