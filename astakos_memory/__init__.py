@@ -260,6 +260,7 @@ class AstakosMemoryProvider(MemoryProvider):
         self._owner_links: Dict[str, Dict[str, str]] = {}
         self._linked_owners: set[str] = set()
         self._default_visibility: str = "global"
+        self._shared_owner_channels = False
         self._show_recall_notification = False
         self._last_recall_status: Optional[RecallStatus] = None
         self._turn_slot_var: contextvars.ContextVar[Optional[_TurnSlot]] = contextvars.ContextVar(
@@ -326,6 +327,7 @@ class AstakosMemoryProvider(MemoryProvider):
                 file_cfg = {}
 
         self._show_recall_notification = kwargs.get("show_recall_notification", file_cfg.get("show_recall_notification", False)) is True
+        self._shared_owner_channels = file_cfg.get("shared_owner_channels", False) is True
 
         links_file = home_path / "astakos_memory" / "owner-links.json"
         try:
@@ -490,6 +492,7 @@ class AstakosMemoryProvider(MemoryProvider):
             {"key": "local_files_only", "description": "Use local cached MPNet ONNX only", "default": True, "type": "boolean"},
             {"key": "use_sqlite_vec", "description": "Optional sqlite-vec index", "default": False, "type": "boolean"},
             {"key": "show_recall_notification", "description": "Show routine recall count notifications", "default": False, "type": "boolean"},
+            {"key": "shared_owner_channels", "description": "Share newly curated private memories across verified linked owner channels; preserve session and explicit tool scopes", "default": False, "type": "boolean"},
         ]
 
     def save_config(self, values: Dict[str, Any], hermes_home: str) -> None:
@@ -798,6 +801,10 @@ class AstakosMemoryProvider(MemoryProvider):
                     origin_channel=tctx.origin_channel,
                     default_scope=self._default_visibility,
                     previous_assistant_text=prev_asst,
+                    share_owner_channels=bool(
+                        self._shared_owner_channels and tctx.user_id in self._linked_owners
+                        and tctx.verified_channel in {"desktop", "telegram", "whatsapp"}
+                    ),
                     **({"reminder_reference": reminder} if reminder is not None else {}),
                     **({"steering_updates": steered.updates} if steered is not None else {}),
                     **({"committed_schedule": committed_schedule} if committed_schedule is not None else {}),

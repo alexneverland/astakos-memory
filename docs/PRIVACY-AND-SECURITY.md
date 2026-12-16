@@ -46,3 +46,10 @@ privileged attached session viewers, may approve. The text-only result does
 not attest the individual responder or distinguish a selected choice from
 typed text. Restrict host responder permissions to trusted operators. This is
 not owner-only attestation; see [Reminder context](REMINDER-CONTEXT.md).
+
+- The optional shared_owner_channels capture preference applies only to
+  attested linked owner turns. It is an owner authorization for new automatic
+  personal ADDs across their own linked channels, including reuse of their own
+  non-session source knowledge. It does not expose existing channel-bound
+  records, session-private or foreign-owner records or change delivery grants.
+  Explicitly scoped tool writes and updates remain subject to normal checks.
