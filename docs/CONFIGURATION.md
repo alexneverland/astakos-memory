@@ -56,3 +56,18 @@ Because Hermes resolves auxiliary providers via `agent.auxiliary_client.resolve_
 ## Never Store Secrets in `config.json`
 
 Store API keys and tokens only in Hermes's standard credential/env configuration, never inside `$HERMES_HOME/astakos_memory/config.json`.
+
+### Shared owner automatic capture (opt-in)
+
+Set "shared_owner_channels": true in astakos_memory/config.json only when the
+owner wants their ordinary personal memories shared across their verified linked
+Desktop, Telegram and WhatsApp identities. Default false. New automatic ADDs
+become owner-private, with no applicable_channel, including new lifecycle facts
+and learned lessons. Origin remains recorded. The opt-in covers reuse of that
+same owner's non-session channel-bound records during automatic capture; it does
+not remove channel restrictions from existing records. Session-scoped and other
+protected sources retain their narrower scope. Explicit tool writes and existing
+revision-fenced updates keep their existing scope rules. Use explicit scoped
+memory-tool writes for information that must remain channel-bound. The flag is
+read at initialization and never links accounts, grants delivery, bypasses SQL
+read authorization, or backfills existing facts.

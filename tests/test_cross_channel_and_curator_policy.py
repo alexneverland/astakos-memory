@@ -150,6 +150,57 @@ class CuratorChannelPolicyTests(unittest.TestCase):
         origins = {row["origin_channel"] for row in rows}
         self.assertEqual(origins, {"desktop", "telegram"})
 
+    def test_owner_opt_in_prevents_unrelated_episode_channel_inheritance(self):
+        (self.db_path.parent/"config.json").write_text(json.dumps({"shared_owner_channels":True}),encoding="utf-8")
+        content = "The Nimbus tournament is scheduled for Saturday at 09:30."
+        op = {"action":"ADD","content":content,"entity":"Nimbus","attribute":"schedule",
+              "visibility":"global","applicable_channel":"telegram","verification_state":"user_confirmed",
+              "structured_value":{"followup_v1":{"category":"appointment","status":"scheduled",
+                  "responsibility":"owner","episode_key":"nimbus-tournament",
+                  "start_at":(datetime.now().astimezone()+timedelta(days=3)).isoformat()}}}
+        telegram=self._start_provider("telegram","agent:main:telegram:dm:tg-1","tg-actor",
+                                      llm_fn=lambda *_:json.dumps({"ops":[op]}))
+        desktop=self._start_provider("desktop","agent:main:local:dm:desk-1","desk-actor")
+        old=telegram._store.add_fact("The Nimbus training event is scheduled.", entity="Nimbus",
+                        ctx=telegram._turn_ctx(),memory_type="event",visibility="user_private",
+                        applicable_channel="telegram")
+        self.assertEqual("added",old["status"],old)
+        telegram.sync_turn(content,"Noted.",turn_author={"id":"tg-actor"})
+        rows=desktop._store.list_active(ctx=desktop._turn_ctx())
+        self.assertEqual(1,len(rows),rows)
+        self.assertEqual(content,rows[0]["content"])
+        self.assertEqual("user_private",rows[0]["visibility"])
+        self.assertIsNone(rows[0]["applicable_channel"])
+        self.assertEqual("telegram",rows[0]["origin_channel"])
+        self.assertEqual("appointment",rows[0]["structured_value"]["followup_v1"]["category"])
+        self.assertTrue(any(r["id"]==rows[0]["id"] for r in json.loads(
+            desktop.handle_tool_call("astakos_recall",{"query":content}))["results"]))
+        from dataclasses import replace
+        self.assertEqual([],desktop._store.list_active(ctx=replace(desktop._turn_ctx(),user_id="foreign")))
+        self.assertEqual([],desktop._store.list_active(ctx=replace(desktop._turn_ctx(),user_id="")))
+
+    def test_owner_opt_in_preserves_session_and_other_source_scopes(self):
+        from astakos_memory.authz import AccessContext
+        from astakos_memory.store import AstakosStore
+        with tempfile.TemporaryDirectory() as temp:
+            from contextlib import closing
+            with closing(AstakosStore(Path(temp)/"facts.db",HashEmbedder(),profile_id="synthetic")) as store:
+                ctx=AccessContext(profile_id="synthetic",user_id="owner",session_id="s1",
+                                  verified_channel="telegram",origin_channel="telegram")
+                old=store.add_fact("The Nimbus workshop is scheduled.",entity="Nimbus",ctx=ctx,
+                                   memory_type="event",visibility="session",applicable_channel="telegram")
+                self.assertEqual("added",old["status"],old)
+                text="The Nimbus workshop host will confirm the location."
+                op={"action":"ADD","content":text,"entity":"Nimbus","visibility":"global",
+                    "structured_value":{"followup_v1":{"category":"reply","status":"pending",
+                                       "responsibility":"owner","episode_key":"location"}}}
+                res=AstakosCurator(store,llm_fn=lambda *_:json.dumps({"ops":[op]})).curate_turn(
+                    text,"Noted.",ctx=ctx,share_owner_channels=True)
+                self.assertEqual(1,res["ops_applied"],res)
+                row=next(f for f in store.list_active(ctx=ctx) if f["id"]==res["results"][0]["id"])
+                self.assertEqual("session",row["visibility"])
+                self.assertEqual("telegram",row["applicable_channel"])
+
     def test_explicit_channel_restriction_preserved_and_cannot_widen_via_mutations(self) -> None:
         desktop = self._start_provider("desktop", "agent:main:local:dm:desk-1", "desk-actor")
         telegram = self._start_provider("telegram", "agent:main:telegram:dm:tg-1", "tg-actor")
