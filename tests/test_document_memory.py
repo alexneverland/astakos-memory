@@ -101,6 +101,7 @@ class DocumentMemoryTests(unittest.TestCase):
             self.assertEqual("rejected",self.remember(**{**self.args,"structured_value":{"document_v1":ref}})["status"])
         self.assertEqual("rejected",self.remember(content="Nimbus",slot_key=document_slot(self.ref))["status"])
         self.assertEqual("rejected",self.remember(**self.args,visibility="global")["status"])
+        self.assertEqual("rejected",self.remember(**self.args,visibility="user_private",scope="session")["status"])
         self.assertEqual("rejected",self.remember(**{**self.args,"structured_value":{"document_v1":self.ref,
                               "followup_v1":{"category":"task","status":"pending"}}})["status"])
         self.assertEqual([],self.store.list_active(ctx=self.ctx))
