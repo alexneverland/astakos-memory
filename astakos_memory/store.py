@@ -2830,6 +2830,132 @@ class AstakosStore:
                             return list(candidates) + bridges
         return list(candidates) + bridges
 
+    def expand_two_hop_relationships(
+        self,
+        query: str,
+        candidates: List[Dict[str, Any]],
+        *,
+        ctx: AccessContext,
+        anchor_ids: Sequence[str],
+        now: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """Bounded directed two-edge paths, with current scoped evidence for both edges.
+
+        Used only as a fallback to ordinary prefetch. Never infer new edges or
+        persist derived facts. Overflow is an abstention, not a truncated answer.
+        """
+        if not candidates or not anchor_ids or len(anchor_ids) > 3:
+            return []
+        now = now or datetime.now(timezone.utc)
+        now_iso = _utc_now(now)
+        paths: List[Dict[str, Any]] = []
+        # Read facts and relationships from one SQLite snapshot, including when
+        # another store instance is writing. No embedding work under this lock.
+        with self._lock:
+            self._ensure_open()
+            self._conn.execute("BEGIN")
+            try:
+                active = self.list_active(ctx=ctx, now=now)
+                by_id = {f["id"]: f for f in active}
+                by_entity: Dict[str, List[Dict[str, Any]]] = {}
+                for fact in active:
+                    eid = fact.get("entity_id") or canonical_entity_id(fact.get("entity") or "")
+                    if eid:
+                        by_entity.setdefault(eid, []).append(fact)
+                rel_filter, rel_args = sql_retrieval_filter(ctx, alias="r")
+                fact_filter, fact_args = sql_retrieval_filter(ctx, alias="f")
+                edge_cache: Dict[str, List[Dict[str, Any]]] = {}
+
+                def edges(subject: str) -> List[Dict[str, Any]]:
+                    if subject in edge_cache:
+                        return edge_cache[subject]
+                    rows = self._conn.execute(
+                        f"""SELECT r.* FROM entity_relationships r
+                        JOIN facts f ON f.id = r.source_fact_id
+                        WHERE r.subject_entity_id = ?
+                          AND r.status = 'active' AND f.status = 'active'
+                          AND interval_is_current(r.valid_from, r.valid_until, ?)
+                          AND interval_is_current(f.valid_from, f.valid_until, ?)
+                          AND ({rel_filter}) AND ({fact_filter})
+                        ORDER BY r.confidence DESC, r.id LIMIT 9""",
+                        (subject, now_iso, now_iso, *rel_args, *fact_args),
+                    ).fetchall()
+                    if len(rows) > 8:
+                        raise OverflowError("two-hop edge budget")
+                    rels = [dict(row) for row in rows if row["source_fact_id"] in by_id]
+                    negated = {(r["predicate"], r["object_entity_id"]) for r in rels if r["polarity"] == "negated"}
+                    edge_cache[subject] = [
+                        r for r in rels
+                        if can_expand_relationship(ctx, r)[0]
+                        and r["confidence"] > 0
+                        and (r["predicate"], r["object_entity_id"]) not in negated
+                    ]
+                    return edge_cache[subject]
+
+                anchors = set(anchor_ids)
+                for candidate in candidates:
+                    if candidate.get("id") not in anchors:
+                        continue
+                    current = by_id.get(candidate.get("id"))
+                    if current is None:
+                        continue
+                    if not (float(candidate.get("dense_score") or 0) >= 0.30
+                            or candidate.get("fts_rank") is not None
+                            or int(candidate.get("exact_id_hits") or 0) > 0):
+                        continue
+                    root = current.get("entity_id") or canonical_entity_id(current.get("entity") or "")
+                    if not root:
+                        continue
+                    anchor = dict(current)
+                    for key in ("dense_score", "fts_rank", "exact_id_hits"):
+                        anchor[key] = candidate.get(key)
+                    for first in edges(root):
+                        middle = first["object_entity_id"]
+                        if not middle or middle == root:
+                            continue
+                        for second in edges(middle):
+                            end = second["object_entity_id"]
+                            if not end or end in (root, middle):
+                                continue
+                            evidence = [by_id[first["source_fact_id"]], by_id[second["source_fact_id"]]]
+                            for terminal in by_entity.get(end, []):
+                                if terminal["id"] in {f["id"] for f in evidence}:
+                                    continue
+                                if len(paths) >= 32:
+                                    raise OverflowError("two-hop path budget")
+                                paths.append({
+                                    "anchor": anchor,
+                                    "evidence": evidence,
+                                    "target": dict(terminal),
+                                    "entity": second["object_name"],
+                                    "confidence": float(first["confidence"]) * float(second["confidence"]),
+                                })
+            except OverflowError:
+                return []
+            finally:
+                self._conn.execute("ROLLBACK")
+        if not paths:
+            return []
+        # Reuse the existing retrieval score when available (including its
+        # normalized-query score); otherwise compute a single local query vector.
+        scores: Dict[str, float] = {
+            c["id"]: float(c.get("dense_score") or 0) for c in candidates
+        }
+        qv = None
+        for path in paths:
+            fact = path["target"]
+            fid = fact["id"]
+            if fid not in scores:
+                vec = fact.get("_vec")
+                if vec is None or fact.get("embed_model") != self.embedder.model_name:
+                    scores[fid] = 0.0
+                else:
+                    if qv is None:
+                        qv = self.embedder.embed_query(query)
+                    scores[fid] = float(qv @ vec) if qv.shape == vec.shape else 0.0
+            fact["dense_score"] = scores[fid]
+        return paths
+
     def history(
         self,
         *,

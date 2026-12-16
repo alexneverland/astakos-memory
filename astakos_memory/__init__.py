@@ -32,7 +32,7 @@ from .batch_confirmation import (
     host_dm_matches, clear_schedule_commit, publish_schedule_commit, _host_message_id,
 )
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
-from .gates import select_prefetch_facts
+from .gates import select_prefetch_facts, select_two_hop_anchors, select_two_hop_facts
 from .followup import (
     clean_notification_title, clean_notification_question, is_pending_tracked_followup,
     is_tracked_followup_fact, project_followup_for_shortlist,
@@ -635,6 +635,7 @@ class AstakosMemoryProvider(MemoryProvider):
         if not candidates:
             return ""
 
+        direct_candidates = candidates
         candidates = self._store.expand_structured_relationships(query, candidates, ctx=tctx)
         ents, alias_map = self._store.active_entities_and_aliases(ctx=tctx)
         selected, _ = select_prefetch_facts(
@@ -647,6 +648,20 @@ class AstakosMemoryProvider(MemoryProvider):
             alias_map=alias_map,
             limit=5,
         )
+        related_evidence = False
+        if not selected:
+            anchor_ids = select_two_hop_anchors(
+                query, direct_candidates, normalized_query=norm_query,
+                extra_entities=ents, alias_map=alias_map,
+            )
+            paths = self._store.expand_two_hop_relationships(
+                query, direct_candidates, ctx=tctx, anchor_ids=anchor_ids,
+            )
+            selected = select_two_hop_facts(
+                query, paths, ctx=tctx, normalized_query=norm_query,
+                extra_entities=ents, alias_map=alias_map, limit=5,
+            )
+            related_evidence = bool(selected)
         if not selected:
             return ""
 
@@ -659,7 +674,8 @@ class AstakosMemoryProvider(MemoryProvider):
             with self._lock:
                 self._last_recall_status = status
 
-        lines = ["## Astakos Memory"]
+        lines = ["## Astakos Memory (related evidence, not a direct assertion)"
+                 if related_evidence else "## Astakos Memory"]
         for f in selected:
             ts = (f.get("updated_at") or "")[:16]
             imp = float(f.get("importance") or 0.7)
