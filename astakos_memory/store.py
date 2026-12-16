@@ -2830,21 +2830,24 @@ class AstakosStore:
                             return list(candidates) + bridges
         return list(candidates) + bridges
 
-    def expand_two_hop_relationships(
+    def expand_bounded_relationships(
         self,
         query: str,
         candidates: List[Dict[str, Any]],
         *,
         ctx: AccessContext,
         anchor_ids: Sequence[str],
+        hops: int = 2,
         now: Optional[datetime] = None,
-    ) -> List[Dict[str, Any]]:
-        """Bounded directed two-edge paths, with current scoped evidence for both edges.
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Bounded directed one- or two-edge paths with current scoped evidence.
 
         Used only as a fallback to ordinary prefetch. Never infer new edges or
-        persist derived facts. Overflow is an abstention, not a truncated answer.
+        persist derived facts. Overflow returns None, not a truncated answer.
         """
-        if not candidates or not anchor_ids or len(anchor_ids) > 3:
+        if hops not in (1, 2):
+            raise ValueError("unsupported relationship depth")
+        if not candidates or len(anchor_ids) != 1:
             return []
         now = now or datetime.now(timezone.utc)
         now_iso = _utc_now(now)
@@ -2881,7 +2884,7 @@ class AstakosStore:
                         (subject, now_iso, now_iso, *rel_args, *fact_args),
                     ).fetchall()
                     if len(rows) > 8:
-                        raise OverflowError("two-hop edge budget")
+                        raise OverflowError("relationship edge budget")
                     rels = [dict(row) for row in rows if row["source_fact_id"] in by_id]
                     negated = {(r["predicate"], r["object_entity_id"]) for r in rels if r["polarity"] == "negated"}
                     edge_cache[subject] = [
@@ -2913,25 +2916,30 @@ class AstakosStore:
                         middle = first["object_entity_id"]
                         if not middle or middle == root:
                             continue
-                        for second in edges(middle):
-                            end = second["object_entity_id"]
-                            if not end or end in (root, middle):
+                        tails = [None] if hops == 1 else edges(middle)
+                        for second in tails:
+                            end = second["object_entity_id"] if second is not None else middle
+                            if not end or end == root or (second is not None and end == middle):
                                 continue
-                            evidence = [by_id[first["source_fact_id"]], by_id[second["source_fact_id"]]]
+                            chain = [first] if second is None else [first, second]
+                            evidence = [by_id[edge["source_fact_id"]] for edge in chain]
+                            evidence_ids = {f["id"] for f in evidence}
                             for terminal in by_entity.get(end, []):
-                                if terminal["id"] in {f["id"] for f in evidence}:
+                                if terminal["id"] in evidence_ids:
                                     continue
                                 if len(paths) >= 32:
-                                    raise OverflowError("two-hop path budget")
+                                    raise OverflowError("relationship path budget")
                                 paths.append({
                                     "anchor": anchor,
                                     "evidence": evidence,
                                     "target": dict(terminal),
-                                    "entity": second["object_name"],
-                                    "confidence": float(first["confidence"]) * float(second["confidence"]),
+                                    "entity": chain[-1]["object_name"],
+                                    "confidence": float(first["confidence"]) * (
+                                        float(second["confidence"]) if second is not None else 1.0
+                                    ),
                                 })
             except OverflowError:
-                return []
+                return None
             finally:
                 self._conn.execute("ROLLBACK")
         if not paths:

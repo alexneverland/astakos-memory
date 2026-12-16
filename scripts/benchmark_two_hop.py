@@ -15,6 +15,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
 parser.add_argument("--cache-dir", type=Path, required=True)
 parser.add_argument("--rounds", type=int, default=10)
+parser.add_argument("--require-all", action="store_true", help="Fail if any case misses or leaks.")
 args = parser.parse_args()
 sys.path.insert(0, str(args.repo.resolve()))
 
@@ -79,6 +80,8 @@ def main():
                                  p50_ms=round(statistics.median(timings),3),
                                  p95_ms=round(sorted(timings)[min(len(timings)-1,int(.95*len(timings)))],3)))
             print(json.dumps(rows,ensure_ascii=True),flush=True)
+            if args.require_all and any(not row["hit"] or row["forbidden"] or row["evidence_chain"] is False for row in rows):
+                raise SystemExit(1)
         finally:
             provider.shutdown()
             embedder.close()

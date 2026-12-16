@@ -559,7 +559,7 @@ def select_prefetch_facts(
 
     return deduped, rejected
 
-def select_two_hop_anchors(
+def select_bounded_anchors(
     query: str,
     candidates: Iterable[Dict[str, Any]],
     *,
@@ -567,7 +567,7 @@ def select_two_hop_anchors(
     extra_entities: Optional[Set[str]] = None,
     alias_map: Optional[Dict[str, Set[str]]] = None,
 ) -> List[str]:
-    """Choose named root entities before applying the three-anchor bound.
+    """Choose a unique named root before bounded relationship traversal.
 
     Semantic ranking alone can put terminal attribute facts before the root.
     Do not traverse roots that the question did not identify.
@@ -591,13 +591,13 @@ def select_two_hop_anchors(
                 or int(fact.get("exact_id_hits") or 0) > 0):
             continue
         roots[root] = fact["id"]
-        if len(roots) > 3:
+        if len(roots) > 1:
             return []
     # Do not silently choose between multiple named roots.
     return list(roots.values()) if len(roots) == 1 else []
 
 
-def select_two_hop_facts(
+def select_bounded_facts(
     query: str,
     paths: Iterable[Dict[str, Any]],
     *,
@@ -607,7 +607,8 @@ def select_two_hop_facts(
     alias_map: Optional[Dict[str, Set[str]]] = None,
     min_dense: float = 0.36,
     limit: int = 5,
-) -> List[Dict[str, Any]]:
+    abstain_on_ambiguity: bool = False,
+) -> Optional[List[Dict[str, Any]]]:
     """Select one complete, unambiguous evidence chain or abstain.
 
     This is a fallback, not an alternative ranking of existing direct hits.
@@ -662,6 +663,8 @@ def select_two_hop_facts(
             -old[0], tuple(f["id"] for f in old[1])
         ):
             accepted[target["id"]] = (score, chain)
-    if len(accepted) != 1 or len(roots) != 1:
+    if len(accepted) > 1 or len(roots) > 1:
+        return None if abstain_on_ambiguity else []
+    if not accepted:
         return []
     return next(iter(accepted.values()))[1]

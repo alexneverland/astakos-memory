@@ -7,7 +7,7 @@ import unittest
 from astakos_memory import AstakosMemoryProvider
 from astakos_memory.authz import AccessContext
 from astakos_memory.embedder import HashEmbedder
-from astakos_memory.gates import select_two_hop_anchors, select_two_hop_facts
+from astakos_memory.gates import select_bounded_anchors, select_bounded_facts
 from astakos_memory.store import AstakosStore
 
 
@@ -41,10 +41,10 @@ class TwoHopTests(unittest.TestCase):
         ctx = ctx or self.ctx
         candidates, normalized = self.store.search_active(query, ctx=ctx, top_k=16)
         ents, aliases = self.store.active_entities_and_aliases(ctx=ctx)
-        anchors = select_two_hop_anchors(query, candidates, normalized_query=normalized,
+        anchors = select_bounded_anchors(query, candidates, normalized_query=normalized,
                                          extra_entities=ents, alias_map=aliases)
-        paths = self.store.expand_two_hop_relationships(query, candidates, ctx=ctx, now=now, anchor_ids=anchors)
-        return [f["id"] for f in select_two_hop_facts(query, paths, ctx=ctx,
+        paths = self.store.expand_bounded_relationships(query, candidates, ctx=ctx, now=now, anchor_ids=anchors)
+        return [f["id"] for f in select_bounded_facts(query, paths or [], ctx=ctx,
                  normalized_query=normalized, extra_entities=ents, alias_map=aliases, limit=limit)]
 
     def test_complete_evidence_chain(self):
@@ -120,7 +120,7 @@ class TwoHopTests(unittest.TestCase):
                                          replaces_id=first,
                                          relationships=[{"predicate": "hosted_on", "object": "Elm"}])
         self.assertEqual("updated", updated["status"], updated)
-        self.assertEqual([], self.store.expand_two_hop_relationships(self.query, old_candidates, ctx=self.ctx, anchor_ids=[first]))
+        self.assertEqual([], self.store.expand_bounded_relationships(self.query, old_candidates, ctx=self.ctx, anchor_ids=[first]))
 
     def test_cross_profile_and_expired_terminal(self):
         self.seed()
@@ -153,11 +153,11 @@ class TwoHopTests(unittest.TestCase):
         # Reproduce a ranked retrieval with the actual root below position 3.
         candidates.sort(key=lambda f: f["id"] == first)
         ents, aliases = self.store.active_entities_and_aliases(ctx=self.ctx)
-        ids = select_two_hop_anchors(self.query, candidates, normalized_query=normalized,
+        ids = select_bounded_anchors(self.query, candidates, normalized_query=normalized,
                                      extra_entities=ents, alias_map=aliases)
         self.assertEqual([first], ids)
-        paths = self.store.expand_two_hop_relationships(self.query, candidates, ctx=self.ctx, anchor_ids=ids)
-        selected = select_two_hop_facts(self.query, paths, ctx=self.ctx, normalized_query=normalized,
+        paths = self.store.expand_bounded_relationships(self.query, candidates, ctx=self.ctx, anchor_ids=ids)
+        selected = select_bounded_facts(self.query, paths, ctx=self.ctx, normalized_query=normalized,
                                         extra_entities=ents, alias_map=aliases)
         self.assertEqual([first, second, terminal], [f["id"] for f in selected])
 
@@ -165,6 +165,45 @@ class TwoHopTests(unittest.TestCase):
         self.seed()
         self.add("Project Juniper is a synthetic project.", "Juniper")
         self.assertEqual([], self.select("What SSH port is used for project Vortex or Juniper?"))
+
+    def test_one_hop_named_root_below_legacy_cutoff(self):
+        root = self.add("Project Juniper is hosted on Elm.", "Juniper",
+                        relationships=[{"predicate": "hosted_on", "object": "Elm"}])
+        target = self.add("Elm SSH port is 3333.", "Elm", attribute="port")
+        for idx in range(3):
+            self.add(f"Relay {idx} SSH port is {4000+idx}.", f"Relay {idx}", attribute="port")
+        q = "What SSH port does project Juniper use?"
+        candidates, normalized = self.store.search_active(q, ctx=self.ctx, top_k=16)
+        candidates.sort(key=lambda f: f["id"] == root)
+        ents, aliases = self.store.active_entities_and_aliases(ctx=self.ctx)
+        self.assertNotIn(root, [f["id"] for f in candidates[:3]])
+        legacy = self.store.expand_structured_relationships(q, candidates, ctx=self.ctx)
+        self.assertFalse(any(f.get("_bridge_via") == root for f in legacy))
+        anchors = select_bounded_anchors(q, candidates, normalized_query=normalized,
+                                         extra_entities=ents, alias_map=aliases)
+        self.assertEqual([root], anchors)
+        paths = self.store.expand_bounded_relationships(q, candidates, ctx=self.ctx,
+                                                        anchor_ids=anchors, hops=1)
+        selected = select_bounded_facts(q, paths, ctx=self.ctx, normalized_query=normalized,
+                                        extra_entities=ents, alias_map=aliases)
+        self.assertEqual([root, target], [f["id"] for f in selected])
+
+    def test_ambiguous_shorter_paths_are_not_a_miss(self):
+        self.seed()
+        self.add("Atlas SSH port is 3333.", "Atlas", attribute="port")
+        self.add("Vortex also uses Elm.", "Vortex", memory_type="relationship",
+                 relationships=[{"predicate": "uses", "object": "Elm"}])
+        self.add("Elm SSH port is 4444.", "Elm", attribute="port")
+        candidates, normalized = self.store.search_active(self.query, ctx=self.ctx, top_k=16)
+        ents, aliases = self.store.active_entities_and_aliases(ctx=self.ctx)
+        anchors = select_bounded_anchors(self.query, candidates, normalized_query=normalized,
+                                         extra_entities=ents, alias_map=aliases)
+        paths = self.store.expand_bounded_relationships(self.query, candidates, ctx=self.ctx,
+                                                        anchor_ids=anchors, hops=1)
+        self.assertIsNotNone(paths)
+        self.assertIsNone(select_bounded_facts(self.query, paths, ctx=self.ctx,
+                          normalized_query=normalized, extra_entities=ents,
+                          alias_map=aliases, abstain_on_ambiguity=True))
 
     def test_provider_prefetch_fallback(self):
         provider = AstakosMemoryProvider()

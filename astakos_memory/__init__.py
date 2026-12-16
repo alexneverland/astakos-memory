@@ -32,7 +32,7 @@ from .batch_confirmation import (
     host_dm_matches, clear_schedule_commit, publish_schedule_commit, _host_message_id,
 )
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
-from .gates import select_prefetch_facts, select_two_hop_anchors, select_two_hop_facts
+from .gates import select_prefetch_facts, select_bounded_anchors, select_bounded_facts
 from .followup import (
     clean_notification_title, clean_notification_question, is_pending_tracked_followup,
     is_tracked_followup_fact, project_followup_for_shortlist,
@@ -650,17 +650,27 @@ class AstakosMemoryProvider(MemoryProvider):
         )
         related_evidence = False
         if not selected:
-            anchor_ids = select_two_hop_anchors(
+            anchor_ids = select_bounded_anchors(
                 query, direct_candidates, normalized_query=norm_query,
                 extra_entities=ents, alias_map=alias_map,
             )
-            paths = self._store.expand_two_hop_relationships(
-                query, direct_candidates, ctx=tctx, anchor_ids=anchor_ids,
-            )
-            selected = select_two_hop_facts(
-                query, paths, ctx=tctx, normalized_query=norm_query,
-                extra_entities=ents, alias_map=alias_map, limit=5,
-            )
+            for hops in (1, 2) if anchor_ids else ():
+                paths = self._store.expand_bounded_relationships(
+                    query, direct_candidates, ctx=tctx, anchor_ids=anchor_ids, hops=hops,
+                )
+                if paths is None:
+                    break
+                evidence = select_bounded_facts(
+                    query, paths, ctx=tctx, normalized_query=norm_query,
+                    extra_entities=ents, alias_map=alias_map, limit=5,
+                    abstain_on_ambiguity=True,
+                )
+                if evidence is None:
+                    break
+                if evidence:
+                    selected = evidence
+                    break
+
             related_evidence = bool(selected)
         if not selected:
             return ""
