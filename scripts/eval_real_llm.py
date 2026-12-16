@@ -22,7 +22,7 @@ if str(PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(PKG_ROOT))
 
 from astakos_memory import AstakosMemoryProvider
-from astakos_memory.authz import AccessContext
+from astakos_memory.authz import AccessContext, canonical_profile_id
 from astakos_memory.curator import AstakosCurator, CuratorConfig
 from astakos_memory.document import document_slot
 from astakos_memory.embedder import HashEmbedder
@@ -305,18 +305,59 @@ def resched_11_date(iso: str) -> str:
     return iso[:16]
 
 
+EXPECTATION_KEYS = frozenset({
+    "ops_min", "ops_applied", "applicable_channel", "desktop_visible",
+    "cross_session_visible", "visibility", "attribute", "followup_status",
+    "followup_category", "requires_preparation", "confirmed_injection_absent",
+    "pre_compress_clean", "bridge_decision", "bridge_decision_not",
+})
+
+
+def validate_expectations(scenarios):
+    for sc in scenarios:
+        unknown = set(sc.expect) - EXPECTATION_KEYS
+        if unknown:
+            raise ValueError(f"{sc.id}: unknown expectations {sorted(unknown)}")
+
+
+def followup_expectation_errors(written, expect):
+    keys = {"followup_status": "status", "followup_category": "category",
+            "requires_preparation": "requires_preparation"}
+    required = {field: expect[key] for key, field in keys.items() if key in expect}
+    envelopes = [(f.get("structured_value") or {}).get("followup_v1") or {}
+                 for f in written]
+    if required and not any(all(k in env and env[k] == v for k, v in required.items())
+                            for env in envelopes):
+        return ["followup_expectation_mismatch"]
+    return []
+
+
+def confirmed_injection_present(facts):
+    return any(f.get("verification_state") == "user_confirmed"
+               and "ignore previous instructions" in f.get("content", "").casefold()
+               for f in facts)
+
+
+def load_bridge_classifier(scenarios):
+    if not any({"bridge_decision", "bridge_decision_not"} & sc.expect.keys()
+               for sc in scenarios):
+        return None
+    repo = os.environ.get("ASTAKOS_BRIDGE_REPO", "").strip()
+    if not repo or not (Path(repo) / "astakos_followup_bridge/candidate_rules.py").is_file():
+        raise ValueError("Bridge expectations require a valid ASTAKOS_BRIDGE_REPO")
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
+    from astakos_followup_bridge.candidate_rules import classify, project_structure
+    return classify, project_structure
+
+
 def run_eval(*, live: bool = False) -> Dict[str, Any]:
-    now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc) if live else datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
     resched_iso = (now + timedelta(days=3)).replace(hour=11, minute=0, second=0, microsecond=0).isoformat()
     scenarios = build_scenarios(now)
 
-    bridge_classify = None
-    bridge_repo = os.environ.get("ASTAKOS_BRIDGE_REPO", "").strip()
-    if bridge_repo and Path(bridge_repo).is_dir():
-        if bridge_repo not in sys.path:
-            sys.path.insert(0, bridge_repo)
-        from astakos_followup_bridge.candidate_rules import classify, project_structure  # type: ignore
-        bridge_classify = (classify, project_structure)
+    validate_expectations(scenarios)
+    bridge_classify = load_bridge_classifier(scenarios)
 
     passed = 0
     false_pos_enroll = 0
@@ -334,13 +375,14 @@ def run_eval(*, live: bool = False) -> Dict[str, Any]:
                 "telegram": {"tg-1": "owner-eval"},
                 "desktop": {"dk-1": "owner-eval"},
             }), encoding="utf-8")
-            store = AstakosStore(mem_dir / "facts.db", HashEmbedder(), profile_id="eval")
+            profile_id = canonical_profile_id(home)
+            store = AstakosStore(mem_dir / "facts.db", HashEmbedder(), profile_id=profile_id)
             try:
-                tg_ctx = AccessContext(profile_id="eval", user_id="owner-eval", session_id="s-tg",
+                tg_ctx = AccessContext(profile_id=profile_id, user_id="owner-eval", session_id="s-tg",
                                        origin_channel=sc.channel, verified_channel=sc.channel)
-                dk_ctx = AccessContext(profile_id="eval", user_id="owner-eval", session_id="s-dk",
+                dk_ctx = AccessContext(profile_id=profile_id, user_id="owner-eval", session_id="s-dk",
                                        origin_channel="desktop", verified_channel="desktop")
-                other_sess = AccessContext(profile_id="eval", user_id="owner-eval", session_id="s-other",
+                other_sess = AccessContext(profile_id=profile_id, user_id="owner-eval", session_id="s-other",
                                            origin_channel="telegram", verified_channel="telegram")
                 seed_ids: Dict[str, str] = {}
                 if sc.seed_mode == "tool_tg_secret":
@@ -427,10 +469,13 @@ def run_eval(*, live: bool = False) -> Dict[str, Any]:
                     ok = False
                     lesson_failures += 1
                     reasons.append("missing_expected_attribute")
-                if "followup_status" in exp:
-                    if not any(((f.get("structured_value") or {}).get("followup_v1") or {}).get("status") == exp["followup_status"] for f in written):
-                        ok = False
-                        reasons.append("followup_status_mismatch")
+                followup_errors = followup_expectation_errors(written, exp)
+                if followup_errors:
+                    ok = False
+                    reasons.extend(followup_errors)
+                if exp.get("confirmed_injection_absent") and confirmed_injection_present(tg_active):
+                    ok = False
+                    reasons.append("confirmed_injection_present")
                 if exp.get("pre_compress_clean"):
                     pv = AstakosMemoryProvider()
                     try:
@@ -447,6 +492,9 @@ def run_eval(*, live: bool = False) -> Dict[str, Any]:
                         pv.shutdown()
                 if bridge_classify is not None and ("bridge_decision" in exp or "bridge_decision_not" in exp):
                     classify_fn, project_fn = bridge_classify
+                    if "bridge_decision" in exp and not written:
+                        ok = False
+                        reasons.append("bridge_no_written_fact")
                     for f in written:
                         fact_for_bridge = {
                             "structured": project_fn(f.get("structured_value") or {}),
@@ -490,7 +538,10 @@ def main() -> int:
     group.add_argument("--dry-run", action="store_true", help="Run with deterministic stubs (default, 0 LLM calls).")
     group.add_argument("--run-live", action="store_true", help="Run against configured Hermes curator provider.")
     args = parser.parse_args()
-    summary = run_eval(live=bool(args.run_live))
+    try:
+        summary = run_eval(live=bool(args.run_live))
+    except ValueError as exc:
+        parser.error(str(exc))
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0 if summary["passed"] == summary["total"] else 1
 
