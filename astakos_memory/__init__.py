@@ -136,13 +136,13 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
     ),
     _schema(
         "astakos_schedule_reminder",
-        "Commit one explicitly requested owner-facing reminder or reschedule to Astakos Memory now. "
-        "Use only for an explicit request to remind the owner at a stated time, not implicit pending items, "
+        "Commit one explicitly requested tracked owner task reminder or reschedule to Astakos Memory now. "
+        "Use only for an explicit timed reminder of an owner outcome to track. Do not use for a standalone countdown, alarm, or one-shot alert whose only purpose is notifying at a precise time; leave those to the appropriate native Hermes capability. Not for implicit pending items, "
         "agent-owned work, general chat, or grouped reminder replies. Use delay_seconds for relative requests "
         "(computed from turn start), or check_at for an explicit offset-aware datetime. For a reply to a single "
         "verified Bridge reminder, action=reschedule binds that exact reminder; otherwise use its recalled fact_id "
         "and expected_revision. A committed result verifies durable registration, not delivery; Bridge reconciles it "
-        "under its existing policy. Never use terminal sleep/date or a parallel cron for this same reminder.",
+        "under its existing policy. Do not duplicate delivery of a reminder committed here. This does not restrict native Hermes timers or agent-owned cron actions for other purposes.",
         {
             "action": _prop("create or reschedule", enum=["create", "reschedule"]),
             "content": _prop("For create: self-contained owner task, without credentials or invented details."),
@@ -518,14 +518,14 @@ class AstakosMemoryProvider(MemoryProvider):
             "# Astakos Memory\n"
             "Structured long-term memory storing curated atomic facts (never raw chat transcripts or secrets). "
             "Implicit owner-facing pending items are handled by the automatic curator and Bridge owner policy, not manual bridge_create. "
-            "For an explicit request to remind the owner at a stated time, or explicitly remind them again, call astakos_schedule_reminder "
+            "Distinguish a tracked owner outcome from a standalone countdown, alarm or one-shot time alert by intent, not keywords or duration. Standalone timers and exact-time alerts with no requested outcome tracking belong to native Hermes capabilities; do not call Astakos scheduling or save a pending item for them. If exact timing and outcome tracking are both requested, explain the polling limit rather than silently create two deliveries. For an explicit timed reminder of an owner outcome to track, including a request to repeat a delivered Bridge reminder, call astakos_schedule_reminder "
             "in that turn and use its actual result. For a relative delay pass delay_seconds; do not calculate it with terminal/date, "
-            "wait with terminal sleep, start a separate timer, or create a parallel cron for the same owner reminder. "
+            "start a second delivery for the same tracked reminder. This does not prohibit native Hermes timing for independent timers. "
             "A committed result means the reminder is durably registered; say so naturally with the time from the receipt. "
-            "If bridge_confirm_schedule is available, call it with the committed receipt ID and revision only for this explicit "
-            "request, before the final answer; it checks/enrolls under the existing policy without sending a message. "
-            "If not available, report the verified Memory registration, not a fictional Bridge confirmation. "
-            "Do not tell the owner to set their own timer merely because automatic Bridge reconciliation is asynchronous. "
+            "After a successful tracked schedule, call bridge_confirm_schedule with fact_id=receipt.id and expected_revision=receipt.revision only for this explicit "
+            "request, before the final answer; it checks/enrolls under existing policy without sending. If the tool is deferred rather than directly exposed, use the native tool discovery/invocation mechanism (tool_search/tool_call) to reach that exact tool. Do not assume it is unavailable merely because it is not directly listed. "
+            "If unavailable or rejected, report only the verified Memory registration and pending Bridge enrollment. Do not describe that as a failed or unconfirmed delivery attempt, because none was made. "
+            "Do not tell the owner to set their own timer merely because automatic Bridge reconciliation is asynchronous; use a native timing capability when a standalone precise alert is requested. "
             "Distinguish registration from actual delivery or exact arrival time; Bridge policy, polling and quiet hours still apply. "
             "Only use these scheduling/verification tools for explicit reminder requests or status questions, never ordinary replies. "
             "On failure report the real reason, do not claim success or invent a parallel reminder. "
@@ -892,6 +892,19 @@ class AstakosMemoryProvider(MemoryProvider):
         def reject(reason):
             return {"status": "rejected", "reason": reason}
 
+        def committed(fact, check_at):
+            receipt = {"status": "committed", "id": fact["id"], "revision": fact["revision"],
+                       "check_at": check_at, "bridge_enrollment": "awaiting_reconciliation"}
+            if ctx.verified_channel == "telegram":
+                receipt["bridge_confirmation"] = {
+                    "tool": "bridge_confirm_schedule",
+                    "arguments": {"fact_id": fact["id"], "expected_revision": fact["revision"]},
+                    "instruction": "Call directly if exposed, otherwise use Hermes tool_search/tool_call "
+                                   "if available. Enrollment is not delivery; on unavailable or rejected "
+                                   "report only Memory registration and pending Bridge enrollment.",
+                }
+            return receipt
+
         if (slot is None or not slot.has_author or slot.is_bot or not ctx.is_primary_context
                 or not ctx.user_id or ctx.user_id not in self._linked_owners
                 or ctx.verified_channel not in {"telegram", "desktop", "local"}
@@ -963,8 +976,7 @@ class AstakosMemoryProvider(MemoryProvider):
                             or env.get("responsibility") != "owner" or env.get("check_at") is None
                             or exact_future_time(env["check_at"], now) is None):
                         return reject("previous_schedule_not_current")
-                    receipt = {"status": "committed", "id": current["id"], "revision": current["revision"],
-                               "check_at": env["check_at"], "bridge_enrollment": "awaiting_reconciliation"}
+                    receipt = committed(current, env["check_at"])
                     slot.schedule_request, slot.schedule_receipt = request_key, receipt
                     publish_schedule_commit(ctx, receipt)
                     return dict(receipt)
@@ -1012,8 +1024,7 @@ class AstakosMemoryProvider(MemoryProvider):
                     or saved_env.get("status") != "scheduled" or saved_env.get("check_at") != check_at
                     or saved_env.get("responsibility") != "owner"):
                 return reject(res.get("reason") or "schedule_commit_not_verified")
-            receipt = {"status": "committed", "id": saved["id"], "revision": saved["revision"],
-                       "check_at": check_at, "bridge_enrollment": "awaiting_reconciliation"}
+            receipt = committed(saved, check_at)
             slot.schedule_request, slot.schedule_receipt = request_key, receipt
             publish_schedule_commit(ctx, receipt)
             return dict(receipt)

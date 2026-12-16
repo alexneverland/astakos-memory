@@ -66,11 +66,13 @@ class ReceiptContextTests(unittest.TestCase):
         (self.memory_dir / "owner-links.json").write_text(
             json.dumps({"telegram": {ACTOR: "owner-a"}}), encoding="utf-8")
         self.calls = []
+        self.systems = []
         self.ops = []
         self.provider = AstakosMemoryProvider()
         self.addCleanup(self.provider.shutdown)
         def model(system, prompt):
             self.calls.append(prompt)
+            self.systems.append(system)
             return json.dumps({"ops": self.ops})
         self.provider.initialize("test-session", hermes_home=str(self.home),
                                  platform="telegram", gateway_session_key=KEY,
@@ -206,6 +208,21 @@ class ReceiptContextTests(unittest.TestCase):
         self.assertIn("do not create a pending reminder", self.calls[0])
         self.assertEqual(len(self.store.list_active(ctx=self.ctx)), 2)
 
+    def test_standalone_timer_guidance_preserves_native_action_and_curator_boundary(self):
+        user = "Let me know when three minutes have elapsed."
+        self.provider.on_turn_start(1, user, author_id=ACTOR, platform="telegram")
+        prompt = self.provider.system_prompt_block()
+        self.assertIn("Standalone timers and exact-time alerts", prompt)
+        self.assertIn("native Hermes capabilities", prompt)
+        self.assertIn("tool_search/tool_call", prompt)
+        self.assertIn("fact_id=receipt.id and expected_revision=receipt.revision", prompt)
+        self.ops = []
+        self.provider.sync_turn(user, "The countdown is running.",
+                                session_id=self.ctx.session_id, turn_author={"id": ACTOR})
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("never store standalone timers/alarms/one-shot alerts", self.systems[0])
+        self.assertEqual(len(self.store.list_active(ctx=self.ctx)), 2)
+
     def test_explicit_schedule_commits_and_reuses_same_turn_without_duplicate(self):
         user = "Remind me to inspect the window in five minutes."
         self.provider.on_turn_start(1, user, author_id=ACTOR, platform="telegram")
@@ -215,6 +232,10 @@ class ReceiptContextTests(unittest.TestCase):
         self.assertEqual(result["status"], "committed", result)
         self.assertEqual(result["revision"], 1)
         self.assertEqual(result["bridge_enrollment"], "awaiting_reconciliation")
+        self.assertEqual(result["bridge_confirmation"]["tool"], "bridge_confirm_schedule")
+        self.assertEqual(result["bridge_confirmation"]["arguments"],
+                         {"fact_id": result["id"], "expected_revision": result["revision"]})
+        self.assertIn("tool_search/tool_call", result["bridge_confirmation"]["instruction"])
         self.assertEqual(json.loads(self.provider.handle_tool_call("astakos_schedule_reminder", args)), result)
         self.assertEqual(json.loads(self.provider.handle_tool_call("astakos_schedule_reminder",
                          {**args, "delay_seconds": 600}))["reason"], "one_explicit_reminder_per_turn")
