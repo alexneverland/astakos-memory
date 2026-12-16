@@ -690,6 +690,8 @@ class AstakosMemoryProvider(MemoryProvider):
             ts = (f.get("updated_at") or "")[:16]
             imp = float(f.get("importance") or 0.7)
             tags = [f"imp {imp:.2f}"]
+            if f.get("memory_type") == "procedure" and f.get("attribute") == "learned_lesson":
+                tags.append("learned procedure; apply only if context matches")
             if f.get("valid_until"):
                 tags.append(f"valid_until={f['valid_until']}")
             if f.get("applicable_channel"):
