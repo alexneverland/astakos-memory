@@ -1,7 +1,7 @@
 # Marketplace readiness
 
 This is a work-in-progress engineering checklist, not a catalog submission.
-The released beta.9 uses the manual installer. The development branch declares
+Beta.10 uses the manual installer and declares
 the runtime requirements in the plugin manifest for subdirectory distribution.
 
 - The Hermes validator registered the released plugin and passed its security

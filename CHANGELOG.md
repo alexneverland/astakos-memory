@@ -4,6 +4,8 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-beta.10] - 2026-12-16
+
 - Grouped confirmation uses the native Hermes-authorized responder, including a session viewer granted response permission; no separate owner-only responder attestation is promised. Existing linked-owner turn, receipt, revision and atomicity checks remain mandatory.
 
 - Optional validated natural notification questions and explicit owner/agent/unknown responsibility.
@@ -12,7 +14,7 @@ All notable changes to Astakos Memory are documented in this file.
 - Keep standalone timer intent on native Hermes paths; discover the optional deferred Bridge confirmation tool using the host registry.
 - Add `astakos_confirm_batch` to `astakos_memory/plugin.yaml` `provides_tools` to match all nine runtime tool schemas.
 - Allow ordinary non-reminder native Telegram swipe-replies when `bridge.db` is genuinely absent while still failing closed on recognized `Astakos · ` replies or unsafe/symlinked journal paths.
-- Restore verified linked WhatsApp DM ordinary-write turn policy (`ordinary_write_allowed`) for companion tool interoperability without enabling Telegram batch capture, explicit scheduling, or live delivery on WhatsApp.
+- Restore verified linked WhatsApp DM ordinary-write turn policy (`ordinary_write_allowed`) for companion tool interoperability without enabling Telegram batch capture, explicit scheduling, or live delivery on WhatsApp. Match native WhatsApp JID routes using the host canonical identifier while retaining exact actor and chat authorization.
 - Preserve owner-private, channel-neutral explicit reminders across linked owner channels. Bridge reports disabled unscoped tracking accurately rather than silently restricting shared Memory facts to the originating channel.
 - No storage schema migration, host-core change or extra auxiliary model call for these changes. Grouped live approval, clean-host distribution and real-world timing remain verification gates.
 

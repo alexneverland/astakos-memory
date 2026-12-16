@@ -73,4 +73,4 @@ Explicitly register or reschedule one tracked owner task during an authorized cu
 
 For a verified grouped reminder, propose 1-8 changes in decisions. Each includes the displayed 1-based member, action (complete, cancel or reschedule), check_at (future offset-aware datetime for reschedule, null otherwise), verbatim target_evidence, action_evidence and time_evidence (null unless rescheduling).
 
-The host presents one confirmation for all proposed changes. Numeric replies are optional. A confirmed proposal applies atomically; cancellation, timeout, invalid receipt or stale revision writes nothing. The model cannot approve its own proposal. See [the receipt and authorization contract](REMINDER-CONTEXT.md). These two reminder tools are development additions after beta.9.
+The host presents one confirmation for all proposed changes. Numeric replies are optional. A confirmed proposal applies atomically; cancellation, timeout, invalid receipt or stale revision writes nothing. The model cannot approve its own proposal. See [the receipt and authorization contract](REMINDER-CONTEXT.md). These two reminder tools are included in beta.10.
