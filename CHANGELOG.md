@@ -4,6 +4,8 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+- Grouped confirmation uses the native Hermes-authorized responder, including a session viewer granted response permission; no separate owner-only responder attestation is promised. Existing linked-owner turn, receipt, revision and atomicity checks remain mandatory.
+
 - Optional validated natural notification questions and explicit owner/agent/unknown responsibility.
 - Receipt-bound grouped reminder changes with one native host authorization card, source evidence, interruption/deadline fencing and atomic lifecycle commits.
 - Preserve trusted in-turn user steering and explicit single reminder scheduling/rescheduling with a durable id/revision receipt.

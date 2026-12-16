@@ -1,7 +1,7 @@
 """Live-turn batch proposals and human approval, without auxiliary inference.
 
-Only a linked Telegram DM's current durable transcript and an owner-attested
-host confirmation can authorize this path. The model never supplies the
+Only a linked Telegram DM's current durable transcript and the host's
+in-turn form callback can authorize this path. The model never supplies the
 receipt, owner identity, confirmation answer, or the displayed action text.
 The card is ephemeral: no pending state survives a turn or process restart.
 """
@@ -24,6 +24,8 @@ from .reminder_context import (
 )
 from .text_norm import contains_secret
 
+_CONFIRM = "Confirm all"
+_CANCEL = "Cancel"
 _MAX_ROUNDS = 2
 _CONFIRM_TTL_SECONDS = 300
 
@@ -388,10 +390,42 @@ def host_interrupted():
 
 
 def ask_human(proposal, ctx, actor):
-    """Fail closed until Hermes exposes a responder-attested native form."""
-    # current_form_asker() returns the same text-only result for a Telegram
-    # responder and an attached viewer. The turn actor cannot attest the answer.
-    return "unavailable", ""
+    """Trust the native in-turn Hermes form authorization, not model input.
+
+    The host may authorize an attached viewer as well as a Telegram responder.
+    Its text-only result does not attest the individual responder or input kind.
+    """
+    try:
+        from tools.mcp.elicitation import current_form_asker
+        from tools.context import is_interrupted
+        from agent.redact import redact_approval_display
+        from approval.human_input_hooks import human_input_request
+        asker = current_form_asker()
+        if asker is None or is_interrupted():
+            return "unavailable", ""
+        if redact_approval_display(proposal.question, prose=True) != proposal.question:
+            return "unavailable", ""
+        choices = [_CANCEL, _CONFIRM]
+        questions = [{"qid": "q0", "question": proposal.question, "choices": choices,
+                      "choices_offered": choices, "multi_select": False}]
+        with human_input_request("clarify", prompt=proposal.question) as human:
+            reply = asker(questions)
+            human.outcome = str(reply.get("outcome") or "") if isinstance(reply, dict) else "error"
+        if is_interrupted() or not isinstance(reply, dict) or reply.get("outcome") != "submitted":
+            return "cancelled", ""
+        answers = reply.get("answers")
+        if not isinstance(answers, dict) or set(answers) != {"q0"}:
+            return "cancelled", ""
+        response = answers["q0"]
+        if response == _CONFIRM:
+            return "approved", ""
+        if response == _CANCEL:
+            return "cancelled", ""
+        if isinstance(response, str) and response.strip() and len(response) <= 4000 and not contains_secret(response):
+            return "correction", response
+        return "cancelled", ""
+    except Exception:
+        return "unavailable", ""
 
 
 def commit_proposal(store, proposal, ctx, now, *, expires):
