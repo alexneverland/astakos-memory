@@ -336,6 +336,24 @@ def should_skip_prefetch(query: str) -> bool:
     return False
 
 
+def is_low_signal_memory_text(text: str, *, has_value_context: bool = False) -> bool:
+    """Reject noise and standalone acknowledgments, not contextual values.
+
+    Subject/property metadata may make an acknowledgment-shaped literal
+    informative (e.g. "No" for supports_uploads, or "K" for temperature_unit).
+    Raw tool output and punctuation-only content remain noise even with metadata.
+    """
+    stripped = text.strip()
+    if not any(c.isalnum() for c in stripped) or _TOOL_OUTPUT_NOISE_RE.search(stripped):
+        return True
+    if has_value_context:
+        return False
+    folded = fold_greek(stripped)
+    return (bool(_TRIVIAL_EL_EN_RE.fullmatch(folded))
+            or bool(_TRIVIAL_SMALLTALK_RE.fullmatch(folded))
+            or looks_like_short_confirmation(stripped))
+
+
 def should_skip_curate(user_text: str, *, assistant_text: str = "", has_reminder_reference: bool = False) -> bool:
     """True when user turn carries no durable factual signal (allows short confirmations with assistant context)."""
     stripped = (user_text or "").strip()

@@ -137,3 +137,40 @@ analyzer or a repository index. The host must inspect the exact code revision
 before ingestion and verify any claim that matters. A full hash is a required
 label, not proof of actual source access. No new tool, database schema,
 dependency, model request, or autonomous scan is introduced.
+
+## Curator quality gate
+
+A small deterministic gate protects the existing write-side curator rather
+than introducing a second judge. The existing curator prompt asks for durable
+useful statements and uncertainty preservation. The JSON parser rejects
+duplicate object keys and non-finite numeric literals. Supplied operation
+fields must have the expected types and enums; optional malformed ranking
+scores are discarded for otherwise valid owner-confirmed content rather
+than losing that content. Explicit invalid ranking scores in an inferred
+proposal reject the proposal. Existing structured-value and follow-up
+sanitization and omitted-field defaults remain in place.
+
+Before an ordinary automatic ADD, reuse the existing anchored trivial
+message and tool-output filters to reject non-informative content, reject
+question-shaped non-procedural content, and reject explicitly uncertain or
+inferred proposals if both supplied confidence and importance are below 0.5.
+Keep short useful values and confirmed facts, including low-ranked ones.
+Acknowledgment-shaped literals such as "No" or "K" are not standalone chat
+when nonempty subject and attribute identify a value. A slot alone is
+insufficient. This exception does not bypass raw-tool-output, punctuation,
+question, inference-quality or document-copy checks.
+Reject an exact folded-text copy of a document claim in the current shortlist
+as a plain new memory; keep its original source attribution. Existing lesson,
+episode, follow-up, and explicit tool-write contracts continue to own their
+specialized semantics. A rejected operation does not block independent
+valid operations in the same response.
+
+The shortlist and explicit recall expose verification_state. Prefetch marks
+inferred and uncertain non-document memories as unconfirmed, with a request
+to verify before relying on them. The existing source label for document
+memory remains separate. These checks do not prove semantic entailment,
+detect arbitrary paraphrases or guarantee that the model assigns calibrated
+scores or correct verification states. The punctuation-based question check
+is deliberately conservative but may require tuning after real-model tests.
+There is no new LLM call, schema, model, dependency or automatic deletion
+of existing memories.
