@@ -219,6 +219,7 @@ Astakos Memory exposes 7 tools to Hermes Agent:
 
 | Tool | Purpose |
 | --- | --- |
+| `astakos_schedule_reminder` | Commit one explicitly requested owner reminder or reschedule during the current verified turn. Returns a durable fact ID, revision and requested time; paired Bridge confirmation is separate. |
 | `astakos_remember` | Store or update an authorized atomic fact. Pass `replaces_id` and optionally `expected_revision` for a targeted correction; `structured_value` supports nested JSON patches without discarding omitted fields. |
 | `astakos_recall` | Explicit top-K active fact search respecting caller visibility and owner rules. |
 | `astakos_forget` | Soft-mark a specific authorized fact as `forgotten` with audit trail (`forget_reason`). |

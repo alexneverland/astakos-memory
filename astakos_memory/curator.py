@@ -602,6 +602,10 @@ class AstakosCurator:
         default_scope: str = "global",
         previous_assistant_text: str = "",
         reminder_reference: Optional[ReminderReference] = None,
+        steering_updates: tuple[str, ...] = (),
+        committed_schedule: Optional[tuple[str, int]] = None,
+        scheduling_handled: bool = False,
+        request_time: Optional[datetime] = None,
         allow_forget: bool = False,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
@@ -610,9 +614,12 @@ class AstakosCurator:
         host_local_time = now is None
         now = now or datetime.now().astimezone()
 
-        if contains_secret(user_text) or contains_secret(assistant_text):
+        if (contains_secret(user_text) or contains_secret(assistant_text)
+                or any(contains_secret(text) for text in steering_updates)):
             self.store.record_curator_metric("blocked_secret", profile_id=eff_ctx.profile_id, provider="local", model="scrubber")
             return {"status": "blocked_secret", "outcome": "blocked_secret", "ops_applied": 0, "results": []}
+
+        effective_user = "\n".join((user_text, *steering_updates)) if steering_updates else user_text
 
         # Screen COMPLETE previous_assistant_text BEFORE truncation, retrieval embeddings, or LLM egress
         if raw_prev and contains_secret(raw_prev):
@@ -650,6 +657,20 @@ class AstakosCurator:
                         return {"status": "skipped", "outcome": "skipped", "ops_applied": 0, "results": []}
                     return self._curate_verified_batch(reminder_reference, verified, user_text, eff_ctx, now,
                                                        host_local_time=host_local_time)
+        if committed_schedule is not None and steering_updates:
+            # A local, successful in-turn Memory tool commit is NOT a
+            # transport receipt. It scopes only a later verified owner steer.
+            fid, rev = committed_schedule
+            fact = self.store._active_fact_by_id(fid, eff_ctx, now=now)
+            if (not steering_updates or reminder_reference is not None or not eff_ctx.user_id
+                    or not fact or fact.get("owner_user_id") != eff_ctx.user_id
+                    or fact.get("revision") != rev or fact.get("verification_state") != "user_confirmed"
+                    or fact.get("visibility") not in {"global", "user_private"}
+                    or not is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"),
+                                                       fact.get("structured_value"))):
+                return {"status": "skipped", "outcome": "committed_schedule_unverified",
+                        "ops_applied": 0, "results": []}
+            referenced = {fid: fact}
         if reminder_reference is not None and (reminder_reference.unresolved or referenced is None):
             # A recognized but unverifiable reminder is not ordinary context.
             # Do not let an implicit reply mutate unrelated facts.
@@ -657,15 +678,15 @@ class AstakosCurator:
                 logger.info("Bridge reminder correlation deferred: bound_fact_unverified")
             self.store.record_curator_metric("skipped", profile_id=eff_ctx.profile_id, provider="local", model="filter")
             return {"status": "skipped", "outcome": "reminder_unresolved", "ops_applied": 0, "results": []}
-        if should_skip_curate(user_text, assistant_text=assistant_text or raw_prev,
+        if should_skip_curate(effective_user, assistant_text=assistant_text or raw_prev,
                               has_reminder_reference=referenced is not None):
             self.store.record_curator_metric("skipped", profile_id=eff_ctx.profile_id, provider="local", model="filter")
             return {"status": "skipped", "outcome": "skipped", "ops_applied": 0, "results": []}
 
         # Gather ONLY authorized active candidates for shortlist
-        search_q = user_text
-        if referenced is None and looks_like_short_confirmation(user_text) and raw_prev:
-            search_q = f"{raw_prev[:400]}\n{user_text}"
+        search_q = effective_user
+        if referenced is None and looks_like_short_confirmation(effective_user) and raw_prev:
+            search_q = f"{raw_prev[:400]}\n{effective_user}"
         owner_message = " ".join((user_text or "").split())
         reschedule_command = _EPISODE_RESCHEDULE.fullmatch(owner_message)
         correction_command = _EPISODE_CORRECTION.fullmatch(owner_message)
@@ -727,11 +748,16 @@ class AstakosCurator:
 
         reminder_block = ""
         if referenced is not None:
-            refs = "; ".join(f"Verified delivery reference: {f['id']} (revision {f['revision']})."
+            prefix = "Verified schedule commit" if committed_schedule is not None else "Verified delivery reference"
+            refs = "; ".join(f"{prefix}: {f['id']} (revision {f['revision']})."
                              for f in referenced.values())
+            context_note = (" The original schedule was already committed by a tool. Only the later "
+                            "owner messages may change it. This is not a delivery receipt. "
+                            if committed_schedule is not None else
+                            " The preceding delivered reminder identifies only these items, not their outcomes. ")
             reminder_block = (
-                refs + " The preceding delivered reminder identifies only these items, not their outcomes. "
-                "Interpret the current owner message in context; UPDATE only the exact "
+                refs + context_note
+                + "Interpret the current owner message in context; UPDATE only the exact "
                 "shortlist fact whose lifecycle change the owner explicitly confirms, preserving its category and episode_key. "
                 "A batch selection header scopes the reply but is not confirmation of any outcome. "
                 "If the payload negates or corrects that selection, refers to a different item, or is unclear, NOOP. "
@@ -739,7 +765,35 @@ class AstakosCurator:
                 "set status scheduled, responsibility owner and check_at to the requested offset ISO timestamp. "
                 "Do not close from assistant wording alone. If the intended item or change is uncertain, NOOP for that item. "
                 "Never change an unrelated item or create a new fact from this reminder.\n"
-                f"<untrusted_previous_reminder>{json.dumps(reminder_reference.message, ensure_ascii=False)}</untrusted_previous_reminder>\n\n"
+                + (f"<untrusted_previous_reminder>{json.dumps(reminder_reference.message, ensure_ascii=False)}</untrusted_previous_reminder>\n\n"
+                   if reminder_reference is not None else "")
+            )
+        steering_block = ""
+        if steering_updates:
+            steering_block = (
+                "The host delivered additional messages from the same owner during this turn. "
+                "Read them in chronological order AFTER the original user message. The latest "
+                "confirmed correction, completion or cancellation supersedes an earlier request. "
+                "If the owner completed the task before the initial reminder was recorded, do not "
+                "create a pending reminder. If an existing reminder is bound, update that exact "
+                "lifecycle. Do not restart a relative countdown from the final assistant reply. "
+                "Assistant claims or tool actions alone do not prove the owner completed a task.\n"
+                "<untrusted_current_owner_updates>" + json.dumps(steering_updates, ensure_ascii=False)
+                + "</untrusted_current_owner_updates>\n\n"
+            )
+        schedule_block = ""
+        if scheduling_handled and not (committed_schedule is not None and steering_updates):
+            schedule_block = (
+                "The explicit scheduling tool already handled (or rejected) this turn's reminder request. "
+                "Do not recreate, reschedule, complete, cancel or otherwise alter a follow-up from this turn, "
+                "and do not add a parallel plain reminder/event. Extract only genuinely independent non-lifecycle facts.\n"
+            )
+        request_anchor = ""
+        if request_time is not None and request_time.tzinfo is not None and request_time <= now:
+            request_anchor = (
+                "Original owner message received at: " + request_time.isoformat(timespec="seconds")
+                + ". Interpret relative times in the original message from this instant, not from the "
+                "final assistant reply or curator execution. Do not silently restart an elapsed timer.\n"
             )
         prompt = (
             f"Current local time: {now_iso}\n"
@@ -747,8 +801,11 @@ class AstakosCurator:
             f"Default visibility: {def_vis}\n\n"
             f"<untrusted_existing_memories>\n{json.dumps(existing_block, ensure_ascii=False, indent=2)}\n</untrusted_existing_memories>\n\n"
             + (f"<untrusted_previous_assistant_turn>\n{safe_prev}\n</untrusted_previous_assistant_turn>\n\n" if safe_prev else "")
+            + request_anchor
+            + schedule_block
             + reminder_block
             + f"<untrusted_user_message>\n{safe_user}\n</untrusted_user_message>\n\n"
+            + steering_block
             + f"<untrusted_assistant_reply>\n{safe_asst}\n</untrusted_assistant_reply>\n\n"
             + "Return ONLY JSON {\"ops\": [...]}."
         )
@@ -806,6 +863,17 @@ class AstakosCurator:
             old_type = target.get("memory_type")
             old_episode = _is_episode(old_type, target.get("relation_type") or "")
             tracked = project_followup_for_shortlist(target.get("structured_value"))
+            if scheduling_handled and not (committed_schedule is not None and steering_updates) and action != "NOOP":
+                # Explicit tool owns lifecycle; even a mistaken model cannot
+                # create a second notification or alter another tracked item.
+                targets = [target] + [candidate_by_id.get(fid, {}) for fid in op.get("source_ids", [])]
+                replacements = op.get("replacement_facts", [])
+                if (any(project_followup_for_shortlist(f.get("structured_value")) for f in targets)
+                        or project_followup_for_shortlist(op.get("structured_value"))
+                        or any(project_followup_for_shortlist(r.get("structured_value")) for r in replacements)):
+                    had_invalid_op = True
+                    results.append({"action": action, "status": "rejected", "reason": "explicit_schedule_already_handled"})
+                    continue
             if (action == "UPDATE" and not old_episode and old_type == "fact"
                     and tracked and tracked.get("episode_key")
                     and target.get("verification_state") == "user_confirmed"

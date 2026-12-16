@@ -48,6 +48,30 @@ class BatchTurn:
 # Shared by the Memory provider and Bridge through Hermes's provider-module loader.
 # Each value is scoped to the current host turn, not to an agent argument or global session cache.
 _write_policy = ContextVar("astakos_interactive_write_policy", default=None)
+_schedule_commit = ContextVar("astakos_explicit_schedule_commit", default=None)
+
+
+def clear_schedule_commit():
+    # Tool execution may run in a copied context on a worker thread. The
+    # per-turn box is allocated before that copy and shared only by this turn.
+    _schedule_commit.set({})
+
+
+def publish_schedule_commit(ctx, receipt):
+    """Ephemeral tool-to-tool evidence, never authority from model arguments."""
+    session_id, message_id = _host_session_id(), _host_message_id()
+    box = _schedule_commit.get()
+    if box is not None and session_id == ctx.session_id and message_id:
+        box["receipt"] = (ctx.profile_id, ctx.gateway_session_key, ctx.user_id,
+                          session_id, message_id, receipt["id"], receipt["revision"])
+
+
+def current_schedule_commit(profile_id, session_key, owner, fact_id, revision):
+    session_id, message_id = _host_session_id(), _host_message_id()
+    return bool(session_id and message_id and type(revision) is int and
+                (_schedule_commit.get() or {}).get("receipt") ==
+                (profile_id, session_key, owner, session_id, message_id, fact_id, revision))
+
 
 
 def turn_allows_ordinary_write(turn):
@@ -141,17 +165,21 @@ def host_dm_matches(ctx, actor):
         return False
 
 
-def owner_link_matches(home, actor, owner):
+def owner_link_matches(home, actor, owner, *, channel="telegram"):
     path = _safe_profile_file(home, "astakos_memory", "owner-links.json")
     try:
         if path is None or path.stat().st_size > 65536:
             return False
-        return json.loads(path.read_text(encoding="utf-8"))["telegram"][actor] == owner
-    except (OSError, ValueError, TypeError, KeyError):
+        links = json.loads(path.read_text(encoding="utf-8"))
+        mapped = links.get(channel, {}).get(actor)
+        if mapped is None and channel == "desktop":
+            mapped = links.get("local", {}).get(actor)
+        return mapped == owner
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return False
 
 
-def _rows(home, ctx, *, after_user=False, native=False):
+def _rows(home, ctx, *, after_user=False, native=False, current_steer=False):
     """Read the exact durable session tail; no text search or adjacent-turn guess."""
     path = _safe_profile_file(home, "state.db")
     if path is None:
@@ -169,7 +197,13 @@ def _rows(home, ctx, *, after_user=False, native=False):
                 row = conn.execute(f"SELECT {cols} FROM messages WHERE {where} ORDER BY id DESC LIMIT 1",
                                    (ctx.session_id,)).fetchone()
                 return [dict(row)] if row is not None else []
-            user = conn.execute(f"SELECT {cols} FROM messages WHERE {where} AND role='user' ORDER BY id DESC LIMIT 1",
+            # Only the post-turn caller that verified the current host-typed
+            # same-owner steer may exclude steering rows. Interactive batch
+            # approval retains the stricter latest-user fence.
+            user_where = where + " AND role='user'"
+            if current_steer:
+                user_where += " AND (display_kind IS NULL OR display_kind!='steer')"
+            user = conn.execute(f"SELECT {cols} FROM messages WHERE {user_where} ORDER BY id DESC LIMIT 1",
                                 (ctx.session_id,)).fetchone()
             if user is None:
                 return []
@@ -220,13 +254,13 @@ def capture_batch_turn(home, ctx, actor, user, now=None):
         user=user, assistant="Host pre-turn context", now=now)
     if ref is None:
         ref = ReminderReference("", 0, "", unresolved=True)
-    if not ref.unresolved and len(ref.bindings) == 1:
-        return None
     return BatchTurn(ref, str(prev.get("message_uid") or ""), prev["id"], user, actor)
 
 
-def recheck_batch_turn(home, ctx, turn, *, user_uid=None, now=None):
+def recheck_batch_turn(home, ctx, turn, *, user_uid=None, now=None, current_steer=False):
     """Bind the same prior assistant and current persisted user row on both sides of UI."""
+    if (current_steer and turn.requires_confirmation):
+        return None
     if (turn.reference.unresolved or (not turn.native and not re.fullmatch(r"[a-fA-F0-9]{32}", turn.assistant_uid))
             or not host_dm_matches(ctx, turn.actor)
             or not owner_link_matches(home, turn.actor, ctx.user_id)):
@@ -238,7 +272,7 @@ def recheck_batch_turn(home, ctx, turn, *, user_uid=None, now=None):
                 or str(event.reply_to_message_id or "") != reply_id or event.reply_to_text != body
                 or event.text != turn.evidence):
             return None
-        rows = _rows(home, ctx, after_user=True, native=True)
+        rows = _rows(home, ctx, after_user=True, native=True, current_steer=current_steer)
         current = rows[0] if rows else {}
         uid = current.get("message_uid")
         if (current.get("platform_message_id") != inbound_id or not isinstance(uid, str)
@@ -248,7 +282,7 @@ def recheck_batch_turn(home, ctx, turn, *, user_uid=None, now=None):
         ref = resolve_reminder_reference(home, ctx, actor=turn.actor, messages=None,
             user="", assistant="", now=now, _native_reply=(reply_id, body))
         return uid if ref == turn.reference else None
-    rows = _rows(home, ctx, after_user=True)
+    rows = _rows(home, ctx, after_user=True, current_steer=current_steer)
     if not rows or len(rows) != 2:
         return None
     previous, current = rows
