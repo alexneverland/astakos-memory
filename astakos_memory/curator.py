@@ -660,7 +660,7 @@ def _prepare_lesson_op(
                         or any(f.get("visibility") == "session" for f in candidates.values())) else "user_private"
     # Updates keep exact existing scope. Only new automatic memories may
     # use the owner's explicit cross-channel capture preference.
-    share_new = share_owner_channels and op["action"] == "ADD"
+    share_new = share_owner_channels and op["action"] == "ADD" and vis != "session"
     channels = {f.get("applicable_channel") for f in candidates.values()
                 if f.get("applicable_channel")
                 and _source_scope_for_new_owner_memory(f, ctx, share_new)}

@@ -116,6 +116,43 @@ class SessionLearningTests(unittest.TestCase):
         self.assertEqual([], self.store.list_active(ctx=AccessContext(profile_id="synthetic",
                          user_id="owner", session_id="one", verified_channel="telegram")))
 
+    def test_shared_owner_opt_in_preserves_explicit_session_lesson_channel(self):
+        for suffix, visibility, default_scope in (
+                ("explicit", "session", "global"), ("default", "global", "session")):
+            op = {**self.lesson, "slot_key":"lesson.nimbus."+suffix,
+                  "visibility":visibility, "applicable_channel":"desktop",
+                  "content":self.lesson["content"]+" Context: "+suffix+"."}
+            result, _ = self.run_op(op, share_owner_channels=True, default_scope=default_scope)
+            self.assertEqual(1, result["ops_applied"], result)
+        rows = self.store.list_active(ctx=self.ctx)
+        self.assertEqual(2, len(rows))
+        self.assertTrue(all(f["visibility"]=="session" and f["applicable_channel"]=="desktop"
+                            for f in rows), rows)
+        other = AccessContext(profile_id="synthetic", user_id="owner", session_id="one",
+                              verified_channel="telegram")
+        self.assertEqual([], self.store.list_active(ctx=other))
+
+    def test_shared_owner_opt_in_preserves_channel_when_session_source_requires_it(self):
+        added = self.store.add_fact("Nimbus upload uses a lock.", entity="Nimbus",
+                                    visibility="session", ctx=self.ctx)
+        self.assertEqual("added", added["status"])
+        result, _ = self.run_op({**self.lesson, "applicable_channel":"desktop"},
+                                share_owner_channels=True)
+        self.assertEqual(1, result["ops_applied"], result)
+        lesson = next(f for f in self.store.list_active(ctx=self.ctx)
+                      if f["attribute"]=="learned_lesson")
+        self.assertEqual(("session","desktop"),(lesson["visibility"],lesson["applicable_channel"]))
+
+    def test_shared_owner_opt_in_shares_non_session_lesson(self):
+        result, _ = self.run_op({**self.lesson, "applicable_channel":"desktop"},
+                                share_owner_channels=True)
+        self.assertEqual(1, result["ops_applied"], result)
+        lesson, = self.store.list_active(ctx=self.ctx)
+        self.assertEqual(("user_private",None),(lesson["visibility"],lesson["applicable_channel"]))
+        other = AccessContext(profile_id="synthetic", user_id="owner", session_id="two",
+                              verified_channel="telegram")
+        self.assertEqual([lesson["id"]], [f["id"] for f in self.store.list_active(ctx=other)])
+
     def test_lesson_cannot_smuggle_other_record_types(self):
         for extra in (
             {"memory_type":"fact"},
