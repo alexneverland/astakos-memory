@@ -41,3 +41,27 @@ sequenceDiagram
 1. **No long-held write locks**: Embedding generation and auxiliary LLM calls complete before opening `BEGIN IMMEDIATE` transactions.
 2. **Optimistic revision checks**: Conflicting concurrent edits detect stale revisions and reject rather than silently overwriting newer turns.
 3. **Cross-instance consistency**: `schema_meta` (`mutation_seq`) increments on every write commit so separate `AstakosStore` instances invalidate identity-scoped caches immediately.
+
+## Bounded relationship fallback
+
+Ordinary direct and one-hop prefetch remain the first pass. Only an empty
+selection invokes the new fallback. It selects a unique named root from the
+existing top-16 candidates before applying traversal limits. It tries one directed positive edge first, then two only when the shorter
+search has no qualifying evidence, using the existing relationship table and
+one SQLite read snapshot per depth. All edge sources and terminal facts must be current
+and authorized (including verified channel) before ranking. Visible negations
+block their matching positive edges; repeated entities, expired sources,
+ambiguous roots/terminal facts and edge/path overflow cause abstention.
+Limits: at most 8 visible outgoing relationships per expanded entity, 32
+candidate paths, and the existing 5-fact recall budget. A successful result
+includes the actual supporting facts and the terminal fact as related evidence,
+not a new inferred assertion. No new graph, schema, runtime dependency, or LLM
+call. The ordinary recall path and explicit history are not replaced.
+
+Synthetic reproducible evaluation: scripts/benchmark_two_hop.py, run against
+each checkout using --repo and an existing --cache-dir. It is not a universal
+accuracy benchmark. The initial evaluation also exposed a one-hop miss already
+present on beta.10: the named root ranked fourth, outside the legacy three-anchor
+cutoff. The bounded one-hop fallback addresses this without changing successful
+legacy selections. Ambiguity or budget overflow stops the fallback, rather than
+silently advancing to a longer path.

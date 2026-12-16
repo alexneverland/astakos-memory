@@ -95,7 +95,7 @@ ATTRIBUTE_FAMILIES: Tuple[Tuple[str, re.Pattern[str], re.Pattern[str], frozenset
     ),
     (
         "port",
-        re.compile(r"\b(?:πορτα|θυρα|σειριακη|port|porta|thyra|thura)\b"),
+        re.compile(r"\b(?:πορτα|θυρα|σειριακη|port|porta|thyra|thura|thira)\b"),
         re.compile(r"\b(?:πορτα|θυρα|σειριακη|port|com\d+)\b"),
         frozenset({"port", "ssh_port", "serial_port", "network_port"}),
     ),
@@ -558,3 +558,113 @@ def select_prefetch_facts(
             break
 
     return deduped, rejected
+
+def select_bounded_anchors(
+    query: str,
+    candidates: Iterable[Dict[str, Any]],
+    *,
+    normalized_query: Optional[str] = None,
+    extra_entities: Optional[Set[str]] = None,
+    alias_map: Optional[Dict[str, Set[str]]] = None,
+) -> List[str]:
+    """Choose a unique named root before bounded relationship traversal.
+
+    Semantic ranking alone can put terminal attribute facts before the root.
+    Do not traverse roots that the question did not identify.
+    """
+    q_norm = normalized_query or normalize_greeklish_query(query)
+    if HISTORICAL_QUERY_RE.search(" ".join(folded_tokens(q_norm))):
+        return []
+    q_ents = _extract_query_entities(q_norm, extra_entities=extra_entities, alias_map=alias_map)
+    if not q_ents:
+        return []
+    roots: Dict[str, str] = {}
+    for fact in candidates:
+        entity = fact.get("entity") or ""
+        root = fact.get("entity_id") or fold_greek(entity)
+        if not root or root in roots:
+            continue
+        if not any(_entities_match(qe, {"entity": entity}, alias_map=alias_map) for qe in q_ents):
+            continue
+        if not (float(fact.get("dense_score") or 0) >= 0.30
+                or fact.get("fts_rank") is not None
+                or int(fact.get("exact_id_hits") or 0) > 0):
+            continue
+        roots[root] = fact["id"]
+        if len(roots) > 1:
+            return []
+    # Do not silently choose between multiple named roots.
+    return list(roots.values()) if len(roots) == 1 else []
+
+
+def select_bounded_facts(
+    query: str,
+    paths: Iterable[Dict[str, Any]],
+    *,
+    ctx: AccessContext,
+    normalized_query: Optional[str] = None,
+    extra_entities: Optional[Set[str]] = None,
+    alias_map: Optional[Dict[str, Set[str]]] = None,
+    min_dense: float = 0.36,
+    limit: int = 5,
+    abstain_on_ambiguity: bool = False,
+) -> Optional[List[Dict[str, Any]]]:
+    """Select one complete, unambiguous evidence chain or abstain.
+
+    This is a fallback, not an alternative ranking of existing direct hits.
+    The original query must identify the root entity, not just mention it
+    somewhere in an unrelated anchor's text.
+    """
+    q_norm = normalized_query or normalize_greeklish_query(query)
+    q_folded = " ".join(folded_tokens(q_norm))
+    if HISTORICAL_QUERY_RE.search(q_folded):
+        return []
+    q_ents = _extract_query_entities(q_norm, extra_entities=extra_entities, alias_map=alias_map)
+    if not q_ents:
+        return []
+    has_attr_or_dom = _query_requests_attribute_or_domain(q_folded) or _query_requests_attribute_or_domain(
+        " ".join(folded_tokens(query))
+    )
+    accepted: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+    roots: Set[str] = set()
+    for path in paths:
+        anchor, target = path["anchor"], path["target"]
+        if not any(_entities_match(qe, {"entity": anchor.get("entity")}, alias_map=alias_map) for qe in q_ents):
+            continue
+        if not can_read_fact(ctx, anchor)[0] or not check_channel_compat(
+            query, anchor, verified_session_channel=ctx.verified_channel
+        )[0]:
+            continue
+        chain = []
+        seen = set()
+        for fact in [*path["evidence"], target]:
+            if fact["id"] not in seen:
+                chain.append(fact)
+                seen.add(fact["id"])
+        if len(chain) > limit or any(
+            not can_read_fact(ctx, f)[0] or not check_channel_compat(
+                query, f, verified_session_channel=ctx.verified_channel
+            )[0] for f in chain
+        ):
+            continue
+        if not check_precision(
+            query, target, normalized_query=q_norm, extra_entities=extra_entities,
+            alias_map=alias_map, bridge_entity=path["entity"],
+            anchor_content_low=" ".join(f["content"] for f in chain[:-1]),
+        )[0]:
+            continue
+        dense = float(target.get("dense_score") or 0)
+        if not has_attr_or_dom and dense < min_dense:
+            continue
+        roots.add(anchor.get("entity_id") or fold_greek(anchor.get("entity") or ""))
+        score = dense + 0.4 * float(path["confidence"])
+        old = accepted.get(target["id"])
+        if old is None or (-score, tuple(f["id"] for f in chain)) < (
+            -old[0], tuple(f["id"] for f in old[1])
+        ):
+            accepted[target["id"]] = (score, chain)
+    if len(accepted) > 1 or len(roots) > 1:
+        return None if abstain_on_ambiguity else []
+    if not accepted:
+        return []
+    return next(iter(accepted.values()))[1]
