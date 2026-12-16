@@ -146,15 +146,17 @@ class Proposal:
         return rows
 
 
-def host_dm_matches(ctx, actor):
+def host_dm_matches(ctx, actor, *, channel="telegram"):
     """No process-environment fallback, no LLM-provided identity."""
     try:
         from gateway.session_context import bound_session_env
         value = bound_session_env
-        return bool(ctx.is_primary_context and ctx.verified_channel == "telegram"
-                    and ctx.origin_channel == "telegram" and actor
-                    and ctx.gateway_session_key.split(":", 4)[-1] == actor
-                    and value("HERMES_SESSION_PLATFORM") == "telegram"
+        parts = ctx.gateway_session_key.split(":", 4)
+        return bool(ctx.is_primary_context and ctx.verified_channel == channel
+                    and ctx.origin_channel == channel and actor
+                    and len(parts) == 5 and parts[0] == "agent" and parts[1]
+                    and parts[2] == channel and parts[3] == "dm" and parts[4] == actor
+                    and value("HERMES_SESSION_PLATFORM") == channel
                     and value("HERMES_SESSION_KEY") == ctx.gateway_session_key
                     and value("HERMES_SESSION_ACTOR_ID") == actor
                     and value("HERMES_SESSION_CHAT_ID") == actor

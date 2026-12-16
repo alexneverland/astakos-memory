@@ -1384,3 +1384,226 @@ class ReceiptContextTests(unittest.TestCase):
         from astakos_memory.curator import CuratorConfig
         self.assertFalse(hasattr(CuratorConfig(), "batch_verifier_model"))
         self.assertNotIn("batch_verifier_model", [item["key"] for item in self.provider.get_config_schema()])
+
+    def test_native_reply_without_bridge_journal_allows_ordinary_turns_and_fails_closed_when_recognized_or_unsafe(self):
+        import shutil
+        import stat
+        from types import SimpleNamespace
+        from astakos_memory.batch_confirmation import ordinary_write_allowed
+
+        shutil.rmtree(self.home / "plugin-data")
+        self.store.add_fact(
+            "Cedar ssh port is 2222.",
+            ctx=replace(self.ctx, verified_channel="desktop", origin_channel="desktop"),
+            visibility="global",
+            verification_state="user_confirmed",
+            now=self.now,
+        )
+        ordinary_ref = resolve_reminder_reference(
+            self.home, self.ctx, actor=ACTOR, messages=None,
+            user="", assistant="", now=self.now,
+            _native_reply=("100", "Can you remind me what SSH port Cedar uses?"),
+        )
+        self.assertIsNone(ordinary_ref)
+        recognized_ref = resolve_reminder_reference(
+            self.home, self.ctx, actor=ACTOR, messages=None,
+            user="", assistant="", now=self.now,
+            _native_reply=("100", NOTICE),
+        )
+        self.assertIsNotNone(recognized_ref)
+        self.assertTrue(recognized_ref.unresolved)
+
+        event = SimpleNamespace(
+            reply_to_message_id="100",
+            reply_to_text="Earlier ordinary assistant answer about Cedar",
+            reply_to_is_own_message=True,
+            text="What was Cedar SSH port again?",
+        )
+        with (
+            patch("astakos_memory.batch_confirmation._native_event", return_value=event),
+            patch("astakos_memory.batch_confirmation._host_message_id", return_value="200"),
+            patch("astakos_memory.batch_confirmation._host_session_id", return_value=self.ctx.session_id),
+            patch("astakos_memory.batch_confirmation.host_dm_matches", return_value=True),
+        ):
+            self.provider.on_turn_start(1, event.text, author_id=ACTOR, platform="telegram",
+                                        session_id=self.ctx.session_id, caller_gsk=KEY)
+            self.assertIsNone(self.provider._turn_slot_var.get().batch_turn)
+            self.assertTrue(ordinary_write_allowed(self.ctx.profile_id, KEY, self.ctx.user_id))
+            recalled = self.provider.prefetch("Cedar ssh port", session_id=self.ctx.session_id)
+            self.assertIn("2222", recalled)
+            remembered = json.loads(self.provider.handle_tool_call(
+                "astakos_remember",
+                {"content": "Cedar backup runs on Sunday.", "visibility": "global"},
+                caller_gsk=KEY, session_id=self.ctx.session_id,
+            ))
+            self.assertEqual(remembered["status"], "added")
+            self.ops = [{"action": "ADD", "content": "Cedar firewall uses ufw.",
+                         "memory_type": "fact", "verification_state": "user_confirmed"}]
+            self.provider.sync_turn(event.text, "Cedar uses port 2222.",
+                                    session_id=self.ctx.session_id, turn_author={"id": ACTOR})
+            self.assertTrue(any("firewall uses ufw" in f["content"]
+                                for f in self.store.list_active(ctx=self.ctx)))
+
+        # Unsafe/symlink/reparse bridge.db must still fail closed even on an un-recognized native reply.
+        fake_stat = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=0)
+        orig_lstat = Path.lstat
+        def symlink_lstat(path_obj, *args, **kwargs):
+            if path_obj.name == "plugin-data":
+                return fake_stat
+            return orig_lstat(path_obj, *args, **kwargs)
+        with patch.object(Path, "lstat", symlink_lstat):
+            unsafe_ref = resolve_reminder_reference(
+                self.home, self.ctx, actor=ACTOR, messages=None,
+                user="", assistant="", now=self.now,
+                _native_reply=("100", "Ordinary non-reminder message"),
+            )
+            self.assertIsNotNone(unsafe_ref)
+            self.assertTrue(unsafe_ref.unresolved)
+
+    def test_plugin_yaml_provides_tools_matches_runtime_schemas(self):
+        import yaml
+        from astakos_memory import _TOOL_SCHEMAS
+
+        manifest_path = Path(__file__).resolve().parents[1] / "astakos_memory" / "plugin.yaml"
+        manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+        manifest_tools = manifest["provides_tools"]
+        runtime_tools = [schema["name"] for schema in _TOOL_SCHEMAS]
+        provider_tools = [schema["name"] for schema in self.provider.get_tool_schemas()]
+        self.assertEqual(len(manifest_tools), len(set(manifest_tools)))
+        self.assertEqual(set(manifest_tools), set(runtime_tools))
+        self.assertEqual(manifest_tools, runtime_tools)
+        self.assertEqual(provider_tools, runtime_tools)
+        self.assertIn("astakos_confirm_batch", manifest_tools)
+
+    def test_verified_whatsapp_dm_authorizes_ordinary_write_policy_without_telegram_features(self):
+        from astakos_memory.batch_confirmation import ordinary_write_allowed
+
+        wa_actor = "306900000111"
+        wa_key = f"agent:main:whatsapp:dm:{wa_actor}"
+        (self.memory_dir / "owner-links.json").write_text(
+            json.dumps({"telegram": {ACTOR: "owner-a"}, "whatsapp": {wa_actor: "owner-a"}}),
+            encoding="utf-8",
+        )
+        wa_provider = AstakosMemoryProvider()
+        self.addCleanup(wa_provider.shutdown)
+        wa_provider.initialize("wa-session", hermes_home=str(self.home), platform="whatsapp",
+                               gateway_session_key=wa_key, is_multiplexed=True,
+                               embedder=HashEmbedder(), llm_fn=lambda _s, _p: '{"ops": []}')
+
+        env_values = {
+            "HERMES_SESSION_PLATFORM": "whatsapp",
+            "HERMES_SESSION_KEY": wa_key,
+            "HERMES_SESSION_ACTOR_ID": wa_actor,
+            "HERMES_SESSION_CHAT_ID": wa_actor,
+            "HERMES_SESSION_CHAT_TYPE": "dm",
+            "HERMES_SESSION_ID": "wa-session",
+            "HERMES_SESSION_MESSAGE_ID": "300",
+            "HERMES_CRON_SESSION": "",
+        }
+        gateway = type("GatewayMod", (), {"bound_session_env": staticmethod(lambda name: env_values.get(name, ""))})()
+        import sys
+        with patch.dict(sys.modules, {"gateway": type("G", (), {"session_context": gateway})(),
+                                      "gateway.session_context": gateway}):
+            wa_provider.on_turn_start(1, "Please cancel the manual follow-up.", author_id=wa_actor,
+                                      platform="whatsapp", session_id="wa-session", caller_gsk=wa_key)
+            self.assertIsNone(wa_provider._turn_slot_var.get().batch_turn)
+            self.assertTrue(ordinary_write_allowed(self.ctx.profile_id, wa_key, "owner-a"))
+            self.assertEqual(
+                json.loads(wa_provider.handle_tool_call(
+                    "astakos_confirm_batch", {"decisions": []}, caller_gsk=wa_key, session_id="wa-session",
+                ))["reason"],
+                "batch_context_unavailable",
+            )
+            self.assertEqual(
+                json.loads(wa_provider.handle_tool_call(
+                    "astakos_schedule_reminder",
+                    {"action": "create", "content": "Call clinic", "title": "Clinic", "delay_seconds": 300},
+                    caller_gsk=wa_key, session_id="wa-session",
+                ))["reason"],
+                "unverified_owner_turn",
+            )
+
+            # Negative authorization cases fail closed.
+            wa_provider.on_turn_start(2, "Spoofed", author_id="306999999999", platform="whatsapp",
+                                      session_id="wa-session", caller_gsk=wa_key)
+            self.assertFalse(ordinary_write_allowed(self.ctx.profile_id, wa_key, "owner-a"))
+
+            wa_provider.on_turn_start(3, "Bot", author_id=wa_actor, author_is_bot=True,
+                                      platform="whatsapp", session_id="wa-session", caller_gsk=wa_key)
+            self.assertFalse(ordinary_write_allowed(self.ctx.profile_id, wa_key, "owner-a"))
+
+            with patch.dict(env_values, {"HERMES_SESSION_CHAT_TYPE": "group"}):
+                wa_provider.on_turn_start(4, "Group", author_id=wa_actor, platform="whatsapp",
+                                          session_id="wa-session", caller_gsk=wa_key)
+                self.assertFalse(ordinary_write_allowed(self.ctx.profile_id, wa_key, "owner-a"))
+
+            with patch.dict(env_values, {"HERMES_CRON_SESSION": "1"}):
+                wa_provider.on_turn_start(5, "Cron", author_id=wa_actor, platform="whatsapp",
+                                          session_id="wa-session", caller_gsk=wa_key)
+                self.assertFalse(ordinary_write_allowed(self.ctx.profile_id, wa_key, "owner-a"))
+
+            with patch.dict(env_values, {"HERMES_SESSION_CHAT_ID": "306999999999"}):
+                wa_provider.on_turn_start(6, "Chat mismatch", author_id=wa_actor, platform="whatsapp",
+                                          session_id="wa-session", caller_gsk=wa_key)
+                self.assertFalse(ordinary_write_allowed(self.ctx.profile_id, wa_key, "owner-a"))
+
+            (self.memory_dir / "owner-links.json").write_text(
+                json.dumps({"telegram": {ACTOR: "owner-a"}}), encoding="utf-8",
+            )
+            wa_provider.on_turn_start(7, "Revoked", author_id=wa_actor, platform="whatsapp",
+                                      session_id="wa-session", caller_gsk=wa_key)
+            self.assertFalse(ordinary_write_allowed(self.ctx.profile_id, wa_key, "owner-a"))
+
+    def test_explicit_schedule_create_scopes_telegram_channel_and_preserves_desktop_unscoped(self):
+        # Verified Telegram DM create sets applicable_channel='telegram' and isolates cross-channel reads.
+        self.provider.on_turn_start(1, "Remind me to pay the bill in ten minutes.",
+                                    author_id=ACTOR, platform="telegram")
+        tg_res = json.loads(self.provider.handle_tool_call(
+            "astakos_schedule_reminder",
+            {"action": "create", "content": "Pay the electricity bill.", "title": "Electricity bill",
+             "delay_seconds": 600},
+        ))
+        self.assertEqual(tg_res["status"], "committed", tg_res)
+        saved_tg = self.store._active_fact_by_id(tg_res["id"], self.ctx)
+        self.assertEqual(saved_tg["applicable_channel"], "telegram")
+        desktop_ctx = replace(self.ctx, verified_channel="desktop", origin_channel="desktop",
+                              gateway_session_key="agent:main:local:dm:desktop-owner")
+        wa_ctx = replace(self.ctx, verified_channel="whatsapp", origin_channel="whatsapp",
+                         gateway_session_key="agent:main:whatsapp:dm:306900000111")
+        self.assertIsNone(self.store._active_fact_by_id(tg_res["id"], desktop_ctx))
+        self.assertIsNone(self.store._active_fact_by_id(tg_res["id"], wa_ctx))
+
+        # Reschedule in a subsequent turn preserves the existing fact's applicable_channel.
+        self.provider.on_turn_start(2, "Push it to twenty minutes instead.",
+                                    author_id=ACTOR, platform="telegram")
+        resched = json.loads(self.provider.handle_tool_call(
+            "astakos_schedule_reminder",
+            {"action": "reschedule", "fact_id": tg_res["id"], "expected_revision": 1, "delay_seconds": 1200},
+        ))
+        self.assertEqual(resched["status"], "committed", resched)
+        self.assertEqual(self.store._active_fact_by_id(resched["id"], self.ctx)["applicable_channel"], "telegram")
+
+        # Desktop/local create stays unscoped (applicable_channel=None).
+        desk_actor = "desktop-owner"
+        desk_key = f"agent:main:local:dm:{desk_actor}"
+        (self.memory_dir / "owner-links.json").write_text(
+            json.dumps({"telegram": {ACTOR: "owner-a"}, "desktop": {desk_actor: "owner-a"}}),
+            encoding="utf-8",
+        )
+        desk_provider = AstakosMemoryProvider()
+        self.addCleanup(desk_provider.shutdown)
+        desk_provider.initialize("desk-session", hermes_home=str(self.home), platform="desktop",
+                                 gateway_session_key=desk_key, is_multiplexed=True,
+                                 embedder=HashEmbedder(), llm_fn=lambda _s, _p: '{"ops": []}')
+        desk_provider.on_turn_start(1, "Remind me to call support in ten minutes.",
+                                    author_id=desk_actor, platform="desktop",
+                                    session_id="desk-session", caller_gsk=desk_key)
+        desk_res = json.loads(desk_provider.handle_tool_call(
+            "astakos_schedule_reminder",
+            {"action": "create", "content": "Call support.", "title": "Call support", "delay_seconds": 600},
+            caller_gsk=desk_key, session_id="desk-session",
+        ))
+        self.assertEqual(desk_res["status"], "committed", desk_res)
+        saved_desk = self.store._active_fact_by_id(desk_res["id"], desktop_ctx)
+        self.assertIsNone(saved_desk["applicable_channel"])
+        self.assertIsNotNone(self.store._active_fact_by_id(desk_res["id"], self.ctx))

@@ -29,7 +29,7 @@ from .batch_confirmation import (
     BatchTurn, capture_batch_turn, recheck_batch_turn, prepare_proposal,
     ask_human, commit_proposal, host_interrupted, _MAX_ROUNDS, _CONFIRM_TTL_SECONDS,
     publish_turn_policy, turn_allows_ordinary_write, verified_batch_facts, confirmation_subjects, owner_link_matches,
-    clear_schedule_commit, publish_schedule_commit, _host_message_id,
+    host_dm_matches, clear_schedule_commit, publish_schedule_commit, _host_message_id,
 )
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
 from .gates import select_prefetch_facts
@@ -586,7 +586,15 @@ class AstakosMemoryProvider(MemoryProvider):
                            and self._owner_links.get("telegram", {}).get(clean_aid) == linked.user_id)
         if linked_telegram and self._hermes_home is not None:
             slot.batch_turn = capture_batch_turn(self._hermes_home, linked, clean_aid, message)
-        publish_turn_policy(linked, slot.batch_turn, available=linked_telegram)
+        linked_whatsapp = bool(
+            slot.has_author
+            and linked.verified_channel == "whatsapp"
+            and self._owner_links.get("whatsapp", {}).get(clean_aid) == linked.user_id
+            and self._hermes_home is not None
+            and host_dm_matches(linked, clean_aid, channel="whatsapp")
+            and owner_link_matches(self._hermes_home, clean_aid, linked.user_id, channel="whatsapp")
+        )
+        publish_turn_policy(linked, slot.batch_turn, available=linked_telegram or linked_whatsapp)
 
         if not uid or (
             prev_slot is not None
@@ -984,8 +992,14 @@ class AstakosMemoryProvider(MemoryProvider):
                             "episode_key": episode, "notification_title": title, "check_at": check_at}
                 if question:
                     envelope["notification_question"] = question
+                applicable_channel = (
+                    "telegram"
+                    if (ctx.verified_channel == "telegram" and ctx.origin_channel == "telegram")
+                    else None
+                )
                 res = self._store.add_fact(content, ctx=ctx, memory_type="fact", slot_key=episode,
                     visibility="user_private", structured_value={"followup_v1": envelope},
+                    applicable_channel=applicable_channel,
                     verification_state="user_confirmed", origin_channel=ctx.origin_channel,
                     provenance_source="tool", provenance_ref=request_key, source="tool")
             else:

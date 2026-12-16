@@ -41,7 +41,7 @@ message in a worker that cannot expose its trusted event also fails closed.
 
 A recognized but stale, missing, ambiguous, failed, long/truncated or
 unverifiable reminder skips that curator turn. The owner can restate the
-request independently. Non-reminder turns retain ordinary curation. No guessed multi-item or cross-channel mapping.
+request independently. Non-reminder turns retain ordinary curation, including native Telegram swipe-replies to non-Bridge messages when `bridge.db` is genuinely absent (for example Memory-only installations or fresh profiles); recognized `Astakos · ` replies and unsafe or symlinked journal paths still fail closed. No guessed multi-item or cross-channel mapping. Verified linked WhatsApp DMs also publish an ordinary-write turn policy for paired companion interactive tools without enabling Telegram batch confirmation, explicit scheduling, or Bridge live delivery.
 
 Memory independently rechecks the active pending fact, owner, channel access,
 revision and lifecycle. The receipt is context, not evidence of completion.
@@ -117,7 +117,7 @@ No historical backfill, production changes, or schema migration are required.
 
 ## Explicit scheduling, interrupted turns and known timing limits
 
-Explicit owner-task reminders can use astakos_schedule_reminder and the optional same-turn bridge_confirm_schedule receipt check. This path does not promise immediate dispatch. The existing curator remains responsible for implicit follow-ups and reads trusted in-turn user steering messages when available. Standalone alarms and countdowns should remain native Hermes actions; this is intent guidance, not a deterministic guarantee of the model's tool selection.
+Explicit owner-task reminders can use astakos_schedule_reminder and the optional same-turn bridge_confirm_schedule receipt check; explicit Telegram DM creates scope `applicable_channel="telegram"` (staying isolated to verified Telegram turns) so Bridge can enroll them under `automatic_include_unscoped: false` while unrelated unscoped facts remain excluded. This path does not promise immediate dispatch. The existing curator remains responsible for implicit follow-ups and reads trusted in-turn user steering messages when available. Standalone alarms and countdowns should remain native Hermes actions; this is intent guidance, not a deterministic guarantee of the model's tool selection.
 
 A typical Hermes clarification card expires after 90 seconds (host configuration can differ). Astakos separately fences the proposal at 300 seconds. A timeout or cancel is not completion. An unrelated intervening assistant message may break plain-message receipt adjacency; reply natively to the original notification if it can still be verified, or restate the intended task independently. Retrying an expired approval is not automatically supported. No implicit approval or old receipt replay is permitted.
 
