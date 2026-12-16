@@ -38,7 +38,7 @@ from .followup import (
     clean_notification_title, clean_notification_question, is_pending_tracked_followup,
     is_tracked_followup_fact, project_followup_for_shortlist,
 )
-from .store import AstakosStore, _expiry_is_current, _utc_now, lifecycle_schedule_allowed
+from .store import AstakosStore, _expiry_is_current, _utc_now, is_reserved_lesson_write, lifecycle_schedule_allowed
 from .text_norm import contains_secret, memory_validity, redact_secrets, should_skip_prefetch
 
 logger = logging.getLogger(__name__)
@@ -116,9 +116,9 @@ def _prop(desc: str, typ: str = "string", **extra) -> Dict[str, Any]:
 _TOOL_SCHEMAS: List[Dict[str, Any]] = [
     _schema(
         "astakos_remember",
-        "Save or update an explicitly requested atomic memory, never transcripts or secrets. Owner-facing pending items are handled by the automatic curator; agent-owned scheduled execution belongs to cron, not a duplicate Bridge reminder; such a request is not a request to save a separate event or call bridge_create. Do not write a plain fact just to obtain an ID for bridge_create. If the owner explicitly requests a memory write for a pending item, write one memory_type=fact with structured_value.followup_v1 (category, status, responsibility owner/agent/unknown, stable episode_key, stated check_at, eta, start_at or actual deadline). For an explicit update of a tracked followup_v1, recall its ID/revision and update that same fact and envelope.",
+        "Save or update an explicitly requested atomic memory (never transcripts or secrets). Implicit pending items belong to the automatic curator; agent-owned schedules belong to cron, not Bridge reminders—do not write a plain fact just to call bridge_create. For an explicit pending item write, use memory_type=fact with structured_value.followup_v1 (category, status, responsibility, episode_key, stated schedule fields); for updates, use its recalled ID and expected_revision.",
         {
-            "content": _prop("Self-contained declarative fact to store."),
+            "content": _prop("Self-contained declarative fact."),
             "slot_key": _prop("Optional canonical key (e.g. 'codex.fallback_model') for updates."),
             "entity": _prop("Primary entity."),
             "attribute": _prop("Attribute name (e.g. 'port', 'version', 'schedule')."),
@@ -130,20 +130,14 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "importance": _prop("Importance 0.0-1.0 (default 0.8).", "number"),
             "replaces_id": _prop("Optional ID of an older active fact superseded by this update."),
             "expected_revision": _prop("Optional positive revision guard for an explicit replaces_id.", "integer", minimum=1),
-            "structured_value": _prop("Optional JSON object. UPDATE recursively patches fields; arrays replace. For an existing followup_v1 keep its category and episode_key, update status and stated schedule fields; never invent times. For explicitly selected document knowledge, use only document_v1: {document_id, fragment_key, title, version, locator, kind: excerpt|summary}. Supply a short self-contained extract or summary from a document actually read; never invent provenance. Use lowercase ASCII stable document_id and fragment_key; exact ID and revision for updates. No slot_key needed. Private by default; session scope if requested. Optional code_edge inside document_v1: {subject, predicate: defines|imports|calls|depends_on, object}, exact case-sensitive qualified symbols and full lowercase commit SHA as version. Save only inspected code relationships; use astakos_recall with code_graph for exact version-pinned traversal.", "object"),
+            "structured_value": _prop("Optional JSON object (UPDATE patches fields; arrays replace). For followup_v1 keep category and episode_key, update status/schedule without inventing times. For explicitly read documents use only document_v1: {document_id, fragment_key, title, version, locator, kind: excerpt|summary} (lowercase ASCII IDs; exact ID+revision on update; private by default; no guessed provenance). Optional code_edge inside document_v1: {subject, predicate: defines|imports|calls|depends_on, object} with exact symbols and full commit SHA as version; use astakos_recall code_graph for traversal.", "object"),
             "replace_structured_value": _prop("For explicit UPDATE only: replace the entire structured_value object instead of patching it.", "boolean"),
         },
         ("content",),
     ),
     _schema(
         "astakos_schedule_reminder",
-        "Commit one explicitly requested tracked owner task reminder or reschedule to Astakos Memory now. "
-        "Use only for an explicit timed reminder of an owner outcome to track. Do not use for a standalone countdown, alarm, or one-shot alert whose only purpose is notifying at a precise time; leave those to the appropriate native Hermes capability. Not for implicit pending items, "
-        "agent-owned work, general chat, or grouped reminder replies. Use delay_seconds for relative requests "
-        "(computed from turn start), or check_at for an explicit offset-aware datetime. For a reply to a single "
-        "verified Bridge reminder, action=reschedule binds that exact reminder; otherwise use its recalled fact_id "
-        "and expected_revision. A committed result verifies durable registration, not delivery; Bridge reconciles it "
-        "under its existing policy. Do not duplicate delivery of a reminder committed here. This does not restrict native Hermes timers or agent-owned cron actions for other purposes.",
+        "Commit one explicitly requested tracked owner task reminder or reschedule to Astakos Memory. Use only for owner outcomes to track (not standalone timers/alarms/one-shot alerts, implicit items, agent work, or grouped replies). Use delay_seconds (from turn start) or offset-aware check_at. For a single verified Bridge reminder reply, action=reschedule binds it automatically; otherwise pass recalled fact_id and expected_revision. Verifies durable registration only, not delivery; Bridge reconciles it under policy.",
         {
             "action": _prop("create or reschedule", enum=["create", "reschedule"]),
             "content": _prop("For create: self-contained owner task, without credentials or invented details."),
@@ -159,11 +153,11 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
     ),
     _schema(
         "astakos_recall",
-        "Search authorized active durable facts using multilingual semantic + FTS5 hybrid recall. For recorded code relationships use code_graph with exact repository identity, full commit SHA and qualified symbol; no unpinned code recall.",
+        "Search authorized active facts via multilingual semantic + FTS5 recall, or exact commit-pinned code_graph traversal.",
         {
-            "query": _prop("What to search for (Greek, Greeklish, or English); ignored for exact code_graph lookup."),
+            "query": _prop("Search query (Greek, Greeklish, or English); ignored for code_graph."),
             "limit": _prop("Max results (default 5, max 15; code graph default 15).", "integer"),
-            "code_graph": _prop("Exact {document_id, version: full commit SHA, symbol, direction: outgoing|incoming, depth: 1|2}. Only recorded edges at that commit.", "object"),
+            "code_graph": _prop("Exact {document_id, version: full commit SHA, symbol, direction: outgoing|incoming, depth: 1|2}.", "object"),
         },
         ("query",),
     ),
@@ -212,15 +206,7 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
     ),
     _schema(
         "astakos_confirm_batch",
-        "Propose one or more lifecycle changes in the current verified grouped Bridge reminder. "
-        "Interpret the user's natural-language reply, not the assistant's claim. Supply the displayed 1-based member, "
-        "complete/cancel/reschedule, exact future offset-aware ISO datetime for reschedule (null otherwise), "
-        "and separate verbatim target/action/time evidence from the user's current reply or host-returned correction. "
-        "Do not guess an ambiguous target or time; ask the user to clarify. The tool shows a native human confirmation card "
-        "and applies ALL approved Memory changes atomically. A committed Memory change does not verify delivery enrollment. "
-        "Do not claim enrollment without a separate verified Bridge outcome. "
-        "If the tool returns a correction, interpret that human correction and propose again if clear. "
-        "Never use astakos_remember, merge, or forget instead to bypass a grouped-reminder confirmation.",
+        "Propose lifecycle changes for the current verified grouped Bridge reminder from the user's natural reply. Supply 1-based member, complete/cancel/reschedule, future offset-aware ISO datetime for reschedule (null otherwise), and separate verbatim target/action/time evidence from the reply or host correction. Ask the user instead of guessing ambiguous targets or times. Shows one native human confirmation and applies approved Memory changes atomically (does not verify Bridge enrollment). If corrected, re-propose when clear; never bypass with astakos_remember, merge, or forget.",
         {"decisions": {"type": "array", "minItems": 1, "maxItems": 8, "items": {
             "type": "object", "additionalProperties": False,
             "properties": {
@@ -669,6 +655,7 @@ class AstakosMemoryProvider(MemoryProvider):
             for hops in (1, 2) if anchor_ids else ():
                 paths = self._store.expand_bounded_relationships(
                     query, direct_candidates, ctx=tctx, anchor_ids=anchor_ids, hops=hops,
+                    normalized_query=norm_query,
                 )
                 if paths is None:
                     break
@@ -866,10 +853,16 @@ class AstakosMemoryProvider(MemoryProvider):
         )
         if not recent_user or contains_secret(recent_user):
             return ""
-        hits, _ = self._store.search_active(recent_user, ctx=tctx, top_k=3)
-        if not hits:
+        hits, _ = self._store.search_active(recent_user, ctx=tctx, top_k=6)
+        confirmed = [
+            h for h in hits
+            if h.get("verification_state") == "user_confirmed"
+            and not has_document(h.get("structured_value"))
+            and not is_reserved_lesson_write(h.get("attribute"), h.get("slot_key"))
+        ]
+        if not confirmed:
             return ""
-        return "Active Astakos facts: " + " | ".join(redact_secrets(h["content"]) for h in hits)
+        return "Active Astakos facts: " + " | ".join(redact_secrets(h["content"]) for h in confirmed[:3])
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
         return list(_TOOL_SCHEMAS)
@@ -1144,6 +1137,8 @@ class AstakosMemoryProvider(MemoryProvider):
                         or args.get("valid_until") is not None
                         or args.get("visibility") not in (None, "user_private", "session")
                         or args.get("scope") not in (None, "user_private", "session")
+                        or (args.get("visibility") is not None and args.get("scope") is not None
+                            and args["visibility"] != args["scope"])
                         or (args.get("applicable_channel") is not None
                             and args["applicable_channel"] != tctx.verified_channel)):
                     return json.dumps({"status": "rejected", "reason": "invalid_document_memory"})
@@ -1166,6 +1161,9 @@ class AstakosMemoryProvider(MemoryProvider):
                     else:
                         res = self._store.add_fact(content, **common)
                 return json.dumps(res, ensure_ascii=False)
+
+            if is_reserved_lesson_write(args.get("attribute"), slot_key):
+                return json.dumps({"status": "rejected", "reason": "reserved_learned_lesson"})
 
             req_vis = normalize_visibility(args.get("visibility"), args.get("scope") or self._default_visibility)
             mtype = str(args.get("memory_type") or "fact").strip().lower()
@@ -1190,6 +1188,7 @@ class AstakosMemoryProvider(MemoryProvider):
                 applicable_channel=args.get("applicable_channel"),
                 origin_channel=tctx.origin_channel,
                 importance=float(args.get("importance", 0.8)),
+                provenance_source="tool",
                 source="tool",
             )
             with self._write_lock:

@@ -186,5 +186,24 @@ class QualityGateTests(unittest.TestCase):
         self.assertEqual(1,result["ops_applied"],result)
         self.assertEqual("invalid_field_type:content",result["results"][0]["reason"])
 
+    def test_weak_inference_with_omitted_importance_is_rejected_without_dropping_important_uncertain(self):
+        result = self.curate([
+            {"action": "ADD", "content": "It might rain tomorrow afternoon.",
+             "entity": "Weather", "attribute": "guess",
+             "verification_state": "uncertain", "confidence": 0.2},
+            {"action": "ADD", "content": "Nimbus disk SMART errors reported intermittently.",
+             "entity": "Nimbus", "attribute": "health",
+             "verification_state": "uncertain", "confidence": 0.4, "importance": 0.85},
+            {"action": "ADD", "content": "Nimbus supports TLS 1.3.",
+             "entity": "Nimbus", "attribute": "tls",
+             "verification_state": "user_confirmed", "confidence": 0.3},
+        ])
+        self.assertEqual("quality_low_value_inference", result["results"][0]["reason"])
+        self.assertEqual(2, result["ops_applied"], result)
+        contents = {f["content"] for f in self.store.list_active(ctx=self.ctx)}
+        self.assertNotIn("It might rain tomorrow afternoon.", contents)
+        self.assertIn("Nimbus disk SMART errors reported intermittently.", contents)
+        self.assertIn("Nimbus supports TLS 1.3.", contents)
+
 if __name__=="__main__":
     unittest.main()

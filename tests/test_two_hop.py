@@ -223,6 +223,49 @@ class TwoHopTests(unittest.TestCase):
         self.assertIn("Atlas uses gateway Cedar", result)
         self.assertIn("SSH port is 2222", result)
 
+    def test_two_hop_greeklish_terminal_scoring_uses_normalized_query(self):
+        from astakos_memory.store import AstakosStore
+        import numpy as np
+
+        class NormAwareEmbedder(HashEmbedder):
+            def embed_query(self, text: str):
+                v = np.zeros(self.dim, dtype=np.float32)
+                idx = 1 if "νίμπους" in text.lower() or "υπηρεσία" in text.lower() else 0
+                v[idx] = 1.0
+                return v
+
+            def embed_documents(self, texts):
+                out = []
+                for t in texts:
+                    v = np.zeros(self.dim, dtype=np.float32)
+                    idx = 1 if "νίμπους" in t.lower() or "υπηρεσία" in t.lower() else 0
+                    v[idx] = 1.0
+                    out.append(v)
+                return np.stack(out)
+
+        store = AstakosStore(self.home / "grl_hop.db", NormAwareEmbedder(), profile_id="synthetic")
+        self.addCleanup(store.close)
+        store.add_fact("Το έργο Aurora τρέχει στον κόμβο Βέγα.", entity="Aurora",
+                       relationships=[{"predicate": "runs_on", "object": "Βέγα"}], ctx=self.ctx)
+        term = store.add_fact("Ο κόμβος Βέγα φιλοξενεί την υπηρεσία Νίμπους.", entity="Βέγα",
+                              attribute="service", ctx=self.ctx)
+        candidates, normalized = store.search_active("poia ypiresia exei to Aurora", ctx=self.ctx, top_k=1)
+        # Ensure terminal is NOT in initial candidates so expand_bounded_relationships scores it directly.
+        candidates = [c for c in candidates if c["id"] != term["id"]]
+        if not candidates:
+            candidates = [f for f in store.list_active(ctx=self.ctx) if f["entity"] == "Aurora"]
+            candidates[0]["exact_id_hits"] = 1
+        paths = store.expand_bounded_relationships(
+            "poia ypiresia exei to Aurora",
+            candidates,
+            ctx=self.ctx,
+            anchor_ids=[candidates[0]["id"]],
+            hops=1,
+            normalized_query="ποια υπηρεσία έχει το Aurora",
+        )
+        self.assertTrue(paths)
+        self.assertEqual(paths[0]["target"]["dense_score"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

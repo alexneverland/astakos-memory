@@ -59,15 +59,28 @@ Store API keys and tokens only in Hermes's standard credential/env configuration
 
 ### Shared owner automatic capture (opt-in)
 
-Set "shared_owner_channels": true in astakos_memory/config.json only when the
+Set `"shared_owner_channels": true` in `astakos_memory/config.json` only when the
 owner wants their ordinary personal memories shared across their verified linked
-Desktop, Telegram and WhatsApp identities. Default false. New automatic ADDs
-become owner-private, with no applicable_channel, including new lifecycle facts
-and learned lessons. Origin remains recorded. The opt-in covers reuse of that
-same owner's non-session channel-bound records during automatic capture; it does
-not remove channel restrictions from existing records. Session-scoped and other
-protected sources retain their narrower scope. Explicit tool writes and existing
-revision-fenced updates keep their existing scope rules. Use explicit scoped
-memory-tool writes for information that must remain channel-bound. The flag is
-read at initialization and never links accounts, grants delivery, bypasses SQL
-read authorization, or backfills existing facts.
+Desktop, Telegram and WhatsApp identities. Default `false`. New automatic ADDs
+become owner-private, with no `applicable_channel`, including new lifecycle facts
+and learned lessons, **unless** the owner explicitly specifies a channel restriction
+or an explicitly tool-scoped (`provenance_source="tool"`) / document-scoped source
+requires retaining its channel. Origin remains recorded as provenance only.
+
+The opt-in covers reuse of that same owner's non-session curator records during
+automatic capture without letting unrelated old channel-bound curator memories
+restrict new facts; it does not backfill or remove channel restrictions from existing
+records. Session-scoped records, explicit user channel restrictions, explicit
+tool-scoped records, and revision-fenced updates retain their narrower scope. Use
+explicit scoped `astakos_remember` writes (`applicable_channel="..."`) for
+information that must remain channel-bound.
+
+**Pairing with Astakos Follow-up Bridge:** When enabling `"shared_owner_channels": true`
+with automatic Bridge follow-ups, you MUST also set `automatic_include_unscoped: true`
+in the Bridge plugin settings (under `plugins.entries.astakos-followup-bridge.settings`
+in `config.yaml`) and renew `/bridge auto enable enroll` from the linked Telegram DM.
+Otherwise Bridge's default `automatic_include_unscoped: false` ignores channel-unbound
+curated `followup_v1` items.
+
+The flag is read at initialization and never links accounts, grants delivery,
+bypasses SQL read authorization, or backfills existing facts.

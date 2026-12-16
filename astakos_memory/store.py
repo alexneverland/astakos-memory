@@ -304,6 +304,13 @@ def _source_channel_allowed(ctx: AccessContext, channel: Optional[str]) -> bool:
     return not channel or (channel in APPLICABLE_CHANNELS and ctx.verified_channel == channel)
 
 
+def is_reserved_lesson_write(attribute: Any, slot_key: Any) -> bool:
+    return (
+        str(attribute or "").strip().lower() == "learned_lesson"
+        or str(slot_key or "").strip().lower().startswith("lesson.")
+    )
+
+
 class AstakosStore:
     """Single-file SQLite WAL durable store for curated facts, entities, relationships, FTS5, and audit."""
 
@@ -1009,6 +1016,8 @@ class AstakosStore:
             struct_val = {DOCUMENT_KEY: document}
             provenance_source, provenance_ref = "document", slot_key.strip()
             verification_state = "uncertain"
+        elif source == "tool" and is_reserved_lesson_write(attribute, slot_key):
+            return {"status": "rejected", "reason": "reserved_learned_lesson"}
         if "migration_batch_id" in struct_val and source != "migration":
             return {"status": "rejected", "reason": "reserved_migration_provenance"}
         if contains_secret(clean) or payload_contains_secret({"entity": entity, "attribute": attribute, "slot_key": slot_key, "struct": struct_val, "aliases": list(aliases)}):
@@ -1322,6 +1331,8 @@ class AstakosStore:
             struct_val = {DOCUMENT_KEY: document}
             provenance_source, provenance_ref = "document", slot_key.strip()
             verification_state = "uncertain"
+        elif source == "tool" and is_reserved_lesson_write(attribute, slot_key):
+            return {"status": "rejected", "reason": "reserved_learned_lesson"}
         if contains_secret(clean) or payload_contains_secret({"entity": entity, "attribute": attribute, "slot_key": slot_key, "struct": struct_val, "aliases": list(aliases)}):
             self._write_tx(
                 "log_secret_upd",
@@ -1465,6 +1476,8 @@ class AstakosStore:
                     return {"status": "rejected", "reason": "inferred_cannot_overwrite_user_confirmed"}
 
             primary = targets[0]
+            if source == "tool" and is_reserved_lesson_write(primary.get("attribute"), primary.get("slot_key")):
+                return {"status": "rejected", "reason": "reserved_learned_lesson"}
             old_struct = primary.get("structured_value") or {}
             if has_document(old_struct) or document_slot_reserved(primary.get("slot_key")) or document is not None:
                 old_document = validate_document(old_struct.get(DOCUMENT_KEY)) if isinstance(old_struct, dict) else None
@@ -2904,6 +2917,7 @@ class AstakosStore:
         anchor_ids: Sequence[str],
         hops: int = 2,
         now: Optional[datetime] = None,
+        normalized_query: str = "",
     ) -> Optional[List[Dict[str, Any]]]:
         """Bounded directed one- or two-edge paths with current scoped evidence.
 
@@ -3014,7 +3028,7 @@ class AstakosStore:
         scores: Dict[str, float] = {
             c["id"]: float(c.get("dense_score") or 0) for c in candidates
         }
-        qv = None
+        q_vecs = None
         for path in paths:
             fact = path["target"]
             fid = fact["id"]
@@ -3023,9 +3037,14 @@ class AstakosStore:
                 if vec is None or fact.get("embed_model") != self.embedder.model_name:
                     scores[fid] = 0.0
                 else:
-                    if qv is None:
-                        qv = self.embedder.embed_query(query)
-                    scores[fid] = float(qv @ vec) if qv.shape == vec.shape else 0.0
+                    if q_vecs is None:
+                        q_vecs = [self.embedder.embed_query(query)]
+                        if normalized_query and normalized_query != query:
+                            q_vecs.append(self.embedder.embed_query(normalized_query))
+                    scores[fid] = max(
+                        (float(qv @ vec) for qv in q_vecs if qv.shape == vec.shape),
+                        default=0.0,
+                    )
             fact["dense_score"] = scores[fid]
         return paths
 

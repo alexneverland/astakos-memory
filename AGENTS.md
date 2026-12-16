@@ -69,7 +69,8 @@ Every read, prefetch, history lookup, curator candidate query, relationship expa
 
 - Document memory uses reserved document_v1 metadata and identity-derived document.* slots; only explicit scoped memory-tool ingestion, exact revision-fenced corrections, no ordinary split/merge or lifecycle envelope. Treat source labels as supplied, not verified; never open files or URLs from the memory store.
 
-- Session learning uses existing procedure facts (attribute learned_lesson, lesson.* slots). The curator must require current owner evidence, discard the transient excerpt before persistence, retain applicable scope, use explicit versioned corrections, and not generate follow-ups. No new auxiliary model call. Treat retrieved lessons as context-dependent evidence.
+- Session learning uses existing procedure facts (attribute `learned_lesson`, `lesson.*` slots). The curator requires current owner evidence (matching Greek, English, or Greeklish-to-Greek phonetic stems), discards the transient excerpt before persistence, retains explicit or session/tool scope, uses explicit versioned corrections, and does not generate follow-ups. Direct `astakos_remember` / `source="tool"` writes cannot claim the reserved `learned_lesson` / `lesson.*` namespace. No new auxiliary model call. Treat retrieved lessons as context-dependent evidence.
+- `on_pre_compress()` surfaces only `user_confirmed` non-document, non-lesson personal facts (capped at 3) and excludes unverified document excerpts, uncertain inferences, and learned procedures.
 
 - Optional `structured_value.followup_v1` metadata is validated and reconciled by `astakos_memory/followup.py` in the existing curator call (`0` extra LLM calls, schema v3 unchanged) for Bridge M5 interoperability; invalid envelopes are dropped safely without discarding valid facts, and semantic category/`episode_key` guards prevent cross-episode closure.
 

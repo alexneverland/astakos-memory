@@ -245,6 +245,59 @@ class SessionLearningTests(unittest.TestCase):
         self.assertIn(self.lesson["content"], out)
         self.assertIn("learned procedure; apply only if context matches", out)
 
+    def test_astakos_remember_blocks_reserved_learned_lesson_bypass(self):
+        provider = AstakosMemoryProvider()
+        self.addCleanup(provider.shutdown)
+        provider.initialize("one", hermes_home=str(self.home / "profile2"), db_path=str(self.store.db_path),
+                            embedder=HashEmbedder(), user_id="owner", platform="desktop")
+        for args in (
+            {"content": "Bypass lesson.", "memory_type": "procedure", "attribute": "learned_lesson", "slot_key": "lesson.bypass"},
+            {"content": "Bypass by slot.", "memory_type": "procedure", "slot_key": "lesson.only"},
+            {"content": "Bypass by attr.", "memory_type": "procedure", "attribute": "learned_lesson"},
+        ):
+            res = json.loads(provider.handle_tool_call("astakos_remember", args))
+            self.assertEqual("rejected", res["status"], res)
+            self.assertEqual("reserved_learned_lesson", res["reason"], res)
+        # Ordinary procedures still succeed cleanly.
+        ok = json.loads(provider.handle_tool_call("astakos_remember", {
+            "content": "Nimbus supports manual restart.", "entity": "Nimbus",
+            "attribute": "runbook", "slot_key": "nimbus.runbook", "memory_type": "procedure",
+        }))
+        self.assertEqual("added", ok["status"], ok)
+
+    def test_cross_script_greeklish_to_greek_and_greek_to_greeklish_learning(self):
+        cases = (
+            ("grl_to_el", "Router",
+             "Sto router xreiazetai epanekkinisi meta to update gia na doulepsei.",
+             "Στο router χρειάζεται επανεκκίνηση μετά το update."),
+            ("el_to_grl", "Router",
+             "Στο router χρειάζεται επανεκκίνηση μετά το update για να δουλέψει.",
+             "Sto router xreiazetai epanekkinisi meta to update."),
+            ("grl_ent_el", "Δρομολογητής",
+             "O dromologitis xreiazetai rythmisi meta to restart.",
+             "Ο Δρομολογητής χρειάζεται ρύθμιση μετά το restart."),
+        )
+        for suffix, entity, report, lesson_content in cases:
+            op = {
+                **self.lesson,
+                "entity": entity,
+                "slot_key": f"lesson.{suffix}",
+                "content": lesson_content,
+                "lesson_evidence": report,
+            }
+            res, _ = self.run_op(op, user=report)
+            self.assertEqual(1, res["ops_applied"], (suffix, res))
+        # Negative: unrelated Greeklish evidence cannot pass cross-script check.
+        bad = {
+            **self.lesson,
+            "entity": "Router",
+            "slot_key": "lesson.bad_cross",
+            "content": "Στο router χρειάζεται επανεκκίνηση.",
+            "lesson_evidence": "To router exei kalodio ethernet.",
+        }
+        bad_res, _ = self.run_op(bad, user="To router exei kalodio ethernet.")
+        self.assertEqual(0, bad_res["ops_applied"], bad_res)
+
 
 if __name__ == "__main__":
     unittest.main()
