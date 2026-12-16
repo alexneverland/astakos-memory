@@ -398,9 +398,17 @@ class AstakosHardeningTests(unittest.TestCase):
         try:
             os.environ["HERMES_HOME"] = str(hermes_tmp)
             pdir = hermes_tmp / "plugins" / "astakos-memory"
-            pdir.mkdir(parents=True, exist_ok=True)
-            for fname in ("__init__.py", "authz.py", "curator.py", "embedder.py", "followup.py", "reminder_context.py", "batch_intent.py", "batch_confirmation.py", "gates.py", "migration.py", "store.py", "text_norm.py", "vector_backend.py", "plugin.yaml"):
-                shutil.copy2(PKG_ROOT / "astakos_memory" / fname, pdir / fname)
+            # Exercise the actual installer, including its explicit allowlist.
+            import subprocess
+            subprocess.run(
+                [sys.executable, str(PKG_ROOT / "scripts" / "install_plugin.py"),
+                 "--hermes-home", str(hermes_tmp)],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(
+                {p.name for p in (PKG_ROOT / "astakos_memory").glob("*.py")} | {"plugin.yaml"},
+                {p.name for p in pdir.iterdir() if p.is_file()},
+            )
 
             from plugins.memory import discover_memory_providers, load_memory_provider  # noqa: E402
 

@@ -45,6 +45,7 @@ from .text_norm import (
     normalize_greeklish_query,
     payload_contains_secret,
 )
+from .document import KEY as DOCUMENT_KEY, document_slot, document_slot_reserved, has_document, validate_document
 from .vector_backend import NumpyExactCosineBackend, SqliteVecBackend, VectorSearchBackend
 
 SCHEMA_VERSION = 3
@@ -988,6 +989,26 @@ class AstakosStore:
             struct_val = {} if structured_value is None else _validated_structured_object(structured_value)
         except ValueError:
             return {"status": "rejected", "reason": "invalid_structured_value"}
+        document = None
+        if has_document(struct_val) or document_slot_reserved(slot_key):
+            document = validate_document(struct_val.get(DOCUMENT_KEY))
+            if (document is None or set(struct_val) != {DOCUMENT_KEY} or source != "tool"
+                    or not eff_ctx.user_id or not eff_ctx.is_primary_context
+                    or (owner_user_id is not None and owner_user_id != eff_ctx.user_id)
+                    or normalize_visibility(visibility, scope) not in {"user_private", "session"}
+                    or (applicable_channel is not None and (
+                        not isinstance(applicable_channel, str)
+                        or applicable_channel not in APPLICABLE_CHANNELS
+                        or applicable_channel != eff_ctx.verified_channel))
+                    or slot_key.strip() != document_slot(document)
+                    or memory_type != "fact" or valid_until is not None or relation_type
+                    or relationships or state_markers or len(clean) > 1000):
+                return {"status": "rejected", "reason": "invalid_document_memory"}
+            if contains_secret(domain):
+                return {"status": "rejected", "reason": "secret_detected"}
+            struct_val = {DOCUMENT_KEY: document}
+            provenance_source, provenance_ref = "document", slot_key.strip()
+            verification_state = "uncertain"
         if "migration_batch_id" in struct_val and source != "migration":
             return {"status": "rejected", "reason": "reserved_migration_provenance"}
         if contains_secret(clean) or payload_contains_secret({"entity": entity, "attribute": attribute, "slot_key": slot_key, "struct": struct_val, "aliases": list(aliases)}):
@@ -1028,11 +1049,12 @@ class AstakosStore:
         if mtype not in MEMORY_TYPES:
             mtype = "fact"
         try:
-            mtype, valid_until = memory_validity(
-                clean, mtype, valid_until, now=now, relation_type=relation_type, host_local_time=host_local_time,
-                preserve_fact_type=verification_state == "user_confirmed" and is_tracked_followup_fact(mtype, relation_type, struct_val),
-                preserve_pending_lifecycle=verification_state == "user_confirmed" and is_pending_tracked_followup(mtype, relation_type, struct_val),
-            )
+            if document is None:
+                mtype, valid_until = memory_validity(
+                    clean, mtype, valid_until, now=now, relation_type=relation_type, host_local_time=host_local_time,
+                    preserve_fact_type=verification_state == "user_confirmed" and is_tracked_followup_fact(mtype, relation_type, struct_val),
+                    preserve_pending_lifecycle=verification_state == "user_confirmed" and is_pending_tracked_followup(mtype, relation_type, struct_val),
+                )
         except (ValueError, TypeError, OverflowError):
             return {"status": "rejected", "reason": "invalid_valid_until"}
         vstate = str(verification_state or "user_confirmed").strip().lower()
@@ -1283,6 +1305,23 @@ class AstakosStore:
             struct_val = {} if structured_value is None else _validated_structured_object(structured_value)
         except ValueError:
             return {"status": "rejected", "reason": "invalid_structured_value"}
+        document = None
+        if has_document(struct_val) or document_slot_reserved(slot_key):
+            document = validate_document(struct_val.get(DOCUMENT_KEY))
+            if (document is None or set(struct_val) != {DOCUMENT_KEY} or source != "tool"
+                    or not eff_ctx.user_id or not eff_ctx.is_primary_context
+                    or not replaces_id or expected_revision is None
+                    or not replace_structured_value
+                    or slot_key.strip() != document_slot(document)
+                    or memory_type != "fact" or valid_until is not None or relation_type
+                    or relationships or state_markers or reschedule or len(clean) > 1000
+                    or allow_visibility_expansion or allow_channel_change):
+                return {"status": "rejected", "reason": "invalid_document_update"}
+            if contains_secret(domain):
+                return {"status": "rejected", "reason": "secret_detected"}
+            struct_val = {DOCUMENT_KEY: document}
+            provenance_source, provenance_ref = "document", slot_key.strip()
+            verification_state = "uncertain"
         if contains_secret(clean) or payload_contains_secret({"entity": entity, "attribute": attribute, "slot_key": slot_key, "struct": struct_val, "aliases": list(aliases)}):
             self._write_tx(
                 "log_secret_upd",
@@ -1427,6 +1466,18 @@ class AstakosStore:
 
             primary = targets[0]
             old_struct = primary.get("structured_value") or {}
+            if has_document(old_struct) or document_slot_reserved(primary.get("slot_key")) or document is not None:
+                old_document = validate_document(old_struct.get(DOCUMENT_KEY)) if isinstance(old_struct, dict) else None
+                if (document is None or old_document is None
+                        or primary.get("owner_user_id") != eff_ctx.user_id
+                        or primary.get("slot_key") != document_slot(document)
+                        or document_slot(old_document) != document_slot(document)
+                        or (visibility is not None and visibility != primary.get("visibility"))
+                        or (scope is not None and normalize_visibility(visibility, scope) != primary.get("visibility"))
+                        or (applicable_channel is not None and applicable_channel != primary.get("applicable_channel"))
+                        or primary.get("visibility") not in {"user_private", "session"}
+                        or not _expiry_is_current(primary.get("valid_until"), now_iso)):
+                    return {"status": "rejected", "reason": "document_requires_exact_source_update"}
             tracked = project_followup_for_shortlist(old_struct)
             if (source == "tool" and primary.get("verification_state") == "user_confirmed"
                     and is_tracked_followup_fact(primary.get("memory_type"), primary.get("relation_type"), old_struct)):
@@ -1469,14 +1520,17 @@ class AstakosStore:
             if eff_mtype not in MEMORY_TYPES:
                 eff_mtype = "fact"
             try:
-                eff_mtype, eff_until = memory_validity(
-                    clean, eff_mtype, valid_until, now=now, relation_type=eff_relation,
-                    host_local_time=host_local_time,
-                    preserve_fact_type=not old_episode and vstate == "user_confirmed"
-                    and is_tracked_followup_fact(eff_mtype, eff_relation, eff_struct),
-                    preserve_pending_lifecycle=not old_episode and vstate == "user_confirmed"
-                    and is_pending_tracked_followup(eff_mtype, eff_relation, eff_struct),
-                )
+                if document is not None:
+                    eff_mtype, eff_until = "fact", None
+                else:
+                    eff_mtype, eff_until = memory_validity(
+                        clean, eff_mtype, valid_until, now=now, relation_type=eff_relation,
+                        host_local_time=host_local_time,
+                        preserve_fact_type=not old_episode and vstate == "user_confirmed"
+                        and is_tracked_followup_fact(eff_mtype, eff_relation, eff_struct),
+                        preserve_pending_lifecycle=not old_episode and vstate == "user_confirmed"
+                        and is_pending_tracked_followup(eff_mtype, eff_relation, eff_struct),
+                    )
                 episode = old_episode or _is_episode(eff_mtype, eff_relation)
                 if episode:
                     if not replaces_id:
@@ -1931,6 +1985,8 @@ class AstakosStore:
         for item in replacement_facts:
             if not isinstance(item, dict):
                 return {"status": "rejected", "reason": "invalid_replacement_item"}
+            if has_document(item.get("structured_value")) or document_slot_reserved(item.get("slot_key")):
+                return {"status": "rejected", "reason": "document_split_denied"}
             clean = " ".join(str(item.get("content") or "").split())
             if not clean:
                 return {"status": "rejected", "reason": "empty_replacement_content"}
@@ -1955,6 +2011,8 @@ class AstakosStore:
                 return {"status": "rejected", "reason": "source_channel_denied"}
             if parent["status"] != "active" or not _expiry_is_current(parent["valid_until"], now_iso):
                 return {"status": "rejected", "reason": "parent_not_active"}
+            if has_document(parent.get("structured_value")) or document_slot_reserved(parent.get("slot_key")):
+                return {"status": "rejected", "reason": "document_split_denied"}
             p_vis = normalize_visibility(parent.get("visibility"), parent.get("scope"))
             if expected_revision is not None and int(parent.get("revision") or 1) != int(expected_revision):
                 return {"status": "rejected", "reason": "stale_revision"}
@@ -2151,6 +2209,8 @@ class AstakosStore:
         if structured_value is not None and not isinstance(structured_value, dict):
             return {"status": "rejected", "reason": "invalid_structured_value"}
 
+        if has_document(structured_value) or document_slot_reserved(slot_key):
+            return {"status": "rejected", "reason": "document_merge_denied"}
         distinct_ids = list(dict.fromkeys(str(fid).strip() for fid in source_ids if str(fid).strip()))
         if len(distinct_ids) < 2:
             return {"status": "rejected", "reason": "need_at_least_two_sources"}
@@ -2180,6 +2240,8 @@ class AstakosStore:
                 if s["status"] != "active":
                     return {"status": "rejected", "reason": f"inactive_source_in_merge:{s['status']}"}
 
+            if any(has_document(f.get("structured_value")) or document_slot_reserved(f.get("slot_key")) for f in sources):
+                return {"status": "rejected", "reason": "document_merge_denied"}
             # Reject distinct dated events or conflicting negation polarity
             dates = {_LITERAL_DATE_RE.search(s["content"]).group(0) for s in sources if _LITERAL_DATE_RE.search(s["content"])}
             if len(dates) > 1 or any(s.get("memory_type") == "event" for s in sources):

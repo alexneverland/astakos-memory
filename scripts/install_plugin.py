@@ -11,6 +11,7 @@ PLUGIN_FILES = (
     "__init__.py",
     "authz.py",
     "curator.py",
+    "document.py",
     "embedder.py",
     "followup.py",
     "reminder_context.py",
