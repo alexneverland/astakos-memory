@@ -63,7 +63,7 @@ Return scoped diagnostics: active/superseded/archived/forgotten fact counts, rel
 Explicitly register or reschedule one tracked owner task during an authorized current turn. This is not a standalone alarm, agent-owned cron task or grouped reply.
 
 - action: create or reschedule.
-- On create, provide content, title and optionally a natural question. Explicit creates in a verified Telegram DM receive `applicable_channel="telegram"` (isolated to verified Telegram turns, enabling Bridge enrollment without exposing unrelated unscoped facts); Desktop/local creates remain unscoped (`applicable_channel=None`).
+- On create, provide content, title and optionally a natural question. Explicit creates are owner-private, channel-neutral (`applicable_channel=None`), with origin recorded as provenance. The same linked owner can access them across verified channels. Bridge enrollment of unscoped facts requires its existing separate owner opt-in; disabled tracking is reported as not enrolled.
 - Supply either delay_seconds (relative to turn start) or an exact future offset-aware ISO check_at.
 - Reschedule binds a verified single reminder or the exact recalled fact_id and expected_revision.
 - A committed result identifies the durable fact, revision and requested time. When the receipt offers bridge_confirmation, use the exact arguments with the optional Bridge tool (discover via the host tool registry when deferred).

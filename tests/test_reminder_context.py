@@ -1554,8 +1554,8 @@ class ReceiptContextTests(unittest.TestCase):
                                       session_id="wa-session", caller_gsk=wa_key)
             self.assertFalse(ordinary_write_allowed(self.ctx.profile_id, wa_key, "owner-a"))
 
-    def test_explicit_schedule_create_scopes_telegram_channel_and_preserves_desktop_unscoped(self):
-        # Verified Telegram DM create sets applicable_channel='telegram' and isolates cross-channel reads.
+    def test_explicit_schedule_shares_linked_owner_channels_without_widening_access(self):
+        # Verified Telegram creation is owner-private, not channel-private.
         self.provider.on_turn_start(1, "Remind me to pay the bill in ten minutes.",
                                     author_id=ACTOR, platform="telegram")
         tg_res = json.loads(self.provider.handle_tool_call(
@@ -1565,13 +1565,23 @@ class ReceiptContextTests(unittest.TestCase):
         ))
         self.assertEqual(tg_res["status"], "committed", tg_res)
         saved_tg = self.store._active_fact_by_id(tg_res["id"], self.ctx)
-        self.assertEqual(saved_tg["applicable_channel"], "telegram")
+        self.assertIsNone(saved_tg["applicable_channel"])
+        self.assertEqual(saved_tg["origin_channel"], "telegram")
+        self.assertEqual(saved_tg["visibility"], "user_private")
         desktop_ctx = replace(self.ctx, verified_channel="desktop", origin_channel="desktop",
                               gateway_session_key="agent:main:local:dm:desktop-owner")
         wa_ctx = replace(self.ctx, verified_channel="whatsapp", origin_channel="whatsapp",
                          gateway_session_key="agent:main:whatsapp:dm:306900000111")
-        self.assertIsNone(self.store._active_fact_by_id(tg_res["id"], desktop_ctx))
-        self.assertIsNone(self.store._active_fact_by_id(tg_res["id"], wa_ctx))
+        self.assertIsNotNone(self.store._active_fact_by_id(tg_res["id"], desktop_ctx))
+        self.assertIsNotNone(self.store._active_fact_by_id(tg_res["id"], wa_ctx))
+        self.assertIsNone(self.store._active_fact_by_id(tg_res["id"], replace(desktop_ctx, user_id="owner-b")))
+        self.assertIsNone(self.store._active_fact_by_id(tg_res["id"], replace(wa_ctx, user_id="")))
+        self.assertIsNone(self.store._active_fact_by_id(tg_res["id"], replace(self.ctx, profile_id="other-profile")))
+        restricted = self.store.add_fact("Synthetic Telegram-only item.", ctx=self.ctx,
+            visibility="user_private", applicable_channel="telegram", slot_key="telegram-only")["id"]
+        self.assertIsNotNone(self.store._active_fact_by_id(restricted, self.ctx))
+        self.assertIsNone(self.store._active_fact_by_id(restricted, desktop_ctx))
+        self.assertIsNone(self.store._active_fact_by_id(restricted, wa_ctx))
 
         # Reschedule in a subsequent turn preserves the existing fact's applicable_channel.
         self.provider.on_turn_start(2, "Push it to twenty minutes instead.",
@@ -1581,7 +1591,7 @@ class ReceiptContextTests(unittest.TestCase):
             {"action": "reschedule", "fact_id": tg_res["id"], "expected_revision": 1, "delay_seconds": 1200},
         ))
         self.assertEqual(resched["status"], "committed", resched)
-        self.assertEqual(self.store._active_fact_by_id(resched["id"], self.ctx)["applicable_channel"], "telegram")
+        self.assertIsNone(self.store._active_fact_by_id(resched["id"], self.ctx)["applicable_channel"])
 
         # Desktop/local create stays unscoped (applicable_channel=None).
         desk_actor = "desktop-owner"
@@ -1595,7 +1605,20 @@ class ReceiptContextTests(unittest.TestCase):
         desk_provider.initialize("desk-session", hermes_home=str(self.home), platform="desktop",
                                  gateway_session_key=desk_key, is_multiplexed=True,
                                  embedder=HashEmbedder(), llm_fn=lambda _s, _p: '{"ops": []}')
-        desk_provider.on_turn_start(1, "Remind me to call support in ten minutes.",
+        desk_provider.on_turn_start(1, "Push the electricity bill reminder to thirty minutes.",
+                                    author_id=desk_actor, platform="desktop",
+                                    session_id="desk-session", caller_gsk=desk_key)
+        desk_move = json.loads(desk_provider.handle_tool_call(
+            "astakos_schedule_reminder",
+            {"action": "reschedule", "fact_id": resched["id"], "expected_revision": resched["revision"],
+             "delay_seconds": 1800}, caller_gsk=desk_key, session_id="desk-session",
+        ))
+        self.assertEqual(desk_move["status"], "committed", desk_move)
+        moved = self.store._active_fact_by_id(desk_move["id"], self.ctx)
+        self.assertEqual(moved["revision"], 3)
+        self.assertIsNone(moved["applicable_channel"])
+        self.assertIsNotNone(self.store._active_fact_by_id(desk_move["id"], wa_ctx))
+        desk_provider.on_turn_start(2, "Remind me to call support in ten minutes.",
                                     author_id=desk_actor, platform="desktop",
                                     session_id="desk-session", caller_gsk=desk_key)
         desk_res = json.loads(desk_provider.handle_tool_call(

@@ -11,7 +11,7 @@ All notable changes to Astakos Memory are documented in this file.
 - Add `astakos_confirm_batch` to `astakos_memory/plugin.yaml` `provides_tools` to match all nine runtime tool schemas.
 - Allow ordinary non-reminder native Telegram swipe-replies when `bridge.db` is genuinely absent while still failing closed on recognized `Astakos · ` replies or unsafe/symlinked journal paths.
 - Restore verified linked WhatsApp DM ordinary-write turn policy (`ordinary_write_allowed`) for companion tool interoperability without enabling Telegram batch capture, explicit scheduling, or live delivery on WhatsApp.
-- Scope explicit `astakos_schedule_reminder(action="create")` facts created in verified Telegram DMs to `applicable_channel="telegram"` so Bridge can enroll them under `automatic_include_unscoped: false` while unrelated unscoped facts stay excluded.
+- Preserve owner-private, channel-neutral explicit reminders across linked owner channels. Bridge reports disabled unscoped tracking accurately rather than silently restricting shared Memory facts to the originating channel.
 - No storage schema migration, host-core change or extra auxiliary model call for these changes. Grouped live approval, clean-host distribution and real-world timing remain verification gates.
 
 ## [0.2.0-beta.9] - 2026-12-13

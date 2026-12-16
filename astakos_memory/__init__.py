@@ -524,7 +524,7 @@ class AstakosMemoryProvider(MemoryProvider):
             "A committed result means the reminder is durably registered; say so naturally with the time from the receipt. "
             "After a successful tracked schedule, call bridge_confirm_schedule with fact_id=receipt.id and expected_revision=receipt.revision only for this explicit "
             "request, before the final answer; it checks/enrolls under existing policy without sending. If the tool is deferred rather than directly exposed, use the native tool discovery/invocation mechanism (tool_search/tool_call) to reach that exact tool. Do not assume it is unavailable merely because it is not directly listed. "
-            "If unavailable or rejected, report only the verified Memory registration and pending Bridge enrollment. Do not describe that as a failed or unconfirmed delivery attempt, because none was made. "
+            "If Bridge is unavailable, report only verified Memory registration; awaiting_reconciliation means pending enrollment, but not_enrolled or rejected means explain the actual returned reason. No delivery attempt was made. "
             "Do not tell the owner to set their own timer merely because automatic Bridge reconciliation is asynchronous; use a native timing capability when a standalone precise alert is requested. "
             "Distinguish registration from actual delivery or exact arrival time; Bridge policy, polling and quiet hours still apply. "
             "Only use these scheduling/verification tools for explicit reminder requests or status questions, never ordinary replies. "
@@ -908,8 +908,8 @@ class AstakosMemoryProvider(MemoryProvider):
                     "tool": "bridge_confirm_schedule",
                     "arguments": {"fact_id": fact["id"], "expected_revision": fact["revision"]},
                     "instruction": "Call directly if exposed, otherwise use Hermes tool_search/tool_call "
-                                   "if available. Enrollment is not delivery; on unavailable or rejected "
-                                   "report only Memory registration and pending Bridge enrollment.",
+                                   "if available. Enrollment is not delivery; report verified Memory registration, "
+                                   "and distinguish pending reconciliation from an actual not_enrolled/rejected reason.",
                 }
             return receipt
 
@@ -992,14 +992,11 @@ class AstakosMemoryProvider(MemoryProvider):
                             "episode_key": episode, "notification_title": title, "check_at": check_at}
                 if question:
                     envelope["notification_question"] = question
-                applicable_channel = (
-                    "telegram"
-                    if (ctx.verified_channel == "telegram" and ctx.origin_channel == "telegram")
-                    else None
-                )
+                # Origin is provenance, not a restriction on the linked owner's memory.
+                # Bridge enrollment is independently controlled by its unscoped-fact grant.
                 res = self._store.add_fact(content, ctx=ctx, memory_type="fact", slot_key=episode,
                     visibility="user_private", structured_value={"followup_v1": envelope},
-                    applicable_channel=applicable_channel,
+                    applicable_channel=None,
                     verification_state="user_confirmed", origin_channel=ctx.origin_channel,
                     provenance_source="tool", provenance_ref=request_key, source="tool")
             else:
