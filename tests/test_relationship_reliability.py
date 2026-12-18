@@ -454,3 +454,198 @@ class RelationshipReliabilityTests(unittest.TestCase):
         metrics = self.store.get_diagnostics(ctx=self.ctx)["relationship_outcomes"]
         self.assertEqual(metrics.get("validated", 0), 0)
         self.assertEqual(metrics.get("persisted", 0), 0)
+
+    def test_enclosing_context_rejects_quotes_trailing_hypotheticals_and_denials(self):
+        subjects = (
+            "Alder", "Ash", "Aspen", "Banyan", "Birch", "Cedar", "Cypress",
+            "Elder", "Elm", "Fir", "Hazel", "Holly", "Juniper", "Kestrel",
+            "Larch", "Linden", "Maple", "Nimbus", "Oak", "Pine", "Rowan",
+        )
+        templates = (
+            ("Ο Νίκος έγραψε «Χθες το {s} φιλοξενείται στο Atlas ακόμα».",
+             "Το {s} φιλοξενείται στο Atlas.", "hosted_on", "Atlas", "το {s} φιλοξενείται στο Atlas"),
+            ("Alex wrote 'Yesterday {s} is hosted on Atlas right now'.",
+             "{s} is hosted on Atlas.", "hosted_on", "Atlas", "{s} is hosted on Atlas"),
+            ("Alex wrote \u201cYesterday {s} is hosted on Atlas right now\u201d.",
+             "{s} is hosted on Atlas.", "hosted_on", "Atlas", "{s} is hosted on Atlas"),
+            ("The log had `prefix {s} is hosted on Atlas suffix`.",
+             "{s} is hosted on Atlas.", "hosted_on", "Atlas", "{s} is hosted on Atlas"),
+            ("{s} is hosted on Atlas, maybe.",
+             "{s} is hosted on Atlas.", "hosted_on", "Atlas", "{s} is hosted on Atlas"),
+            ("{s} is hosted on Atlas if the migration succeeds.",
+             "{s} is hosted on Atlas.", "hosted_on", "Atlas", "{s} is hosted on Atlas"),
+            ("{s} is hosted on Atlas, probably.",
+             "{s} is hosted on Atlas.", "hosted_on", "Atlas", "{s} is hosted on Atlas"),
+            ("Το {s} φιλοξενείται στο Atlas, ίσως.",
+             "Το {s} φιλοξενείται στο Atlas.", "hosted_on", "Atlas", "Το {s} φιλοξενείται στο Atlas"),
+            ("Το {s} φιλοξενείται στο Atlas αν πετύχει η μεταφορά.",
+             "Το {s} φιλοξενείται στο Atlas.", "hosted_on", "Atlas", "Το {s} φιλοξενείται στο Atlas"),
+            ("To {s} filoxeneitai sto Atlas, isws.",
+             "To {s} filoxeneitai sto Atlas.", "hosted_on", "Atlas", "To {s} filoxeneitai sto Atlas"),
+            ("To {s} filoxeneitai sto Atlas, mallon.",
+             "To {s} filoxeneitai sto Atlas.", "hosted_on", "Atlas", "To {s} filoxeneitai sto Atlas"),
+            ("I do not think {s} is hosted on Atlas.",
+             "{s} is hosted on Atlas.", "hosted_on", "Atlas", "{s} is hosted on Atlas"),
+            ("I don't think {s} is hosted on Atlas.",
+             "{s} is hosted on Atlas.", "hosted_on", "Atlas", "{s} is hosted on Atlas"),
+            ("Δεν ισχύει ότι το {s} φιλοξενείται στο Atlas.",
+             "Το {s} φιλοξενείται στο Atlas.", "hosted_on", "Atlas", "το {s} φιλοξενείται στο Atlas"),
+            ("Den isxyei oti to {s} filoxeneitai sto Atlas.",
+             "To {s} filoxeneitai sto Atlas.", "hosted_on", "Atlas", "to {s} filoxeneitai sto Atlas"),
+            ("No, {s} is hosted on Atlas.",
+             "No, {s} is hosted on Atlas.", "hosted_on", "Atlas", "No, {s} is hosted on Atlas."),
+            ("Όχι, το {s} φιλοξενείται στο Atlas.",
+             "Όχι, το {s} φιλοξενείται στο Atlas.", "hosted_on", "Atlas", "Όχι, το {s} φιλοξενείται στο Atlas."),
+            ("{s} is hosted on Atlas, not really.",
+             "{s} is hosted on Atlas.", "hosted_on", "Atlas", "{s} is hosted on Atlas"),
+            ("{s} is hosted on Atlas \u2014 no, it runs on Orion.",
+             "{s} is hosted on Atlas.", "hosted_on", "Atlas", "{s} is hosted on Atlas"),
+            ("{s} is hosted on Atlas is not true.",
+             "{s} is hosted on Atlas.", "hosted_on", "Atlas", "{s} is hosted on Atlas"),
+            ("{s} is hosted on Atlas is false.",
+             "{s} is hosted on Atlas.", "hosted_on", "Atlas", "{s} is hosted on Atlas"),
+        )
+        for subj, (owner_t, fact_t, pred, obj, excerpt_t) in zip(subjects, templates):
+            owner = owner_t.format(s=subj)
+            fact = fact_t.format(s=subj)
+            excerpt = excerpt_t.format(s=subj)
+            with self.subTest(owner=owner):
+                res = self.curate(fact, subj, user_text=owner, relationships=[
+                    {"predicate": pred, "object": obj, "polarity": "positive", "evidence": excerpt},
+                ])
+                self.assertEqual(res["status"], "added")
+                self.assertEqual(self.edges(), [], f"False positive accepted for: {owner}")
+
+    def test_enclosing_context_positive_controls_and_clause_language_predicates(self):
+        cases = (
+            ("It's confirmed: Vortex is hosted on Atlas.",
+             "Vortex is hosted on Atlas.", "Vortex", "hosted_on", "Atlas", "positive", "Vortex is hosted on Atlas."),
+            ("Users' note: Nimbus is hosted on Atlas.",
+             "Nimbus is hosted on Atlas.", "Nimbus", "hosted_on", "Atlas", "positive", "Nimbus is hosted on Atlas."),
+            ("Juniper is hosted on Orion, not Atlas.",
+             "Juniper is hosted on Orion.", "Juniper", "hosted_on", "Orion", "positive", "Juniper is hosted on Orion"),
+            ("Το Solstice φιλοξενείται στο Atlas, όχι στο Orion.",
+             "Το Solstice φιλοξενείται στο Atlas.", "Solstice", "hosted_on", "Atlas", "positive", "Το Solstice φιλοξενείται στο Atlas"),
+            ("Cedar is not hosted on Orion, but Cedar is hosted on Atlas.",
+             "Cedar is hosted on Atlas.", "Cedar", "hosted_on", "Atlas", "positive", "Cedar is hosted on Atlas"),
+            ("Το Elm δεν φιλοξενείται στο Orion, αλλά το Elm φιλοξενείται στο Atlas.",
+             "Το Elm φιλοξενείται στο Atlas.", "Elm", "hosted_on", "Atlas", "positive", "το Elm φιλοξενείται στο Atlas"),
+            ("Harbor is hosted on Atlas. Maybe we will migrate it next month.",
+             "Harbor is hosted on Atlas.", "Harbor", "hosted_on", "Atlas", "positive", "Harbor is hosted on Atlas"),
+            ("Beacon is hosted on Atlas. Maybe we will migrate it next month.",
+             "Beacon is hosted on Atlas.", "Beacon", "hosted_on", "Atlas", "positive", "Beacon is hosted on Atlas."),
+            ("No, Kestrel is not hosted on Atlas.",
+             "No, Kestrel is not hosted on Atlas.", "Kestrel", "hosted_on", "Atlas", "negated", "No, Kestrel is not hosted on Atlas."),
+            ("Το Atlas συνδέεται με το Cedar.",
+             "Το Atlas συνδέεται με το Cedar.", "Atlas", "συνδέεται_με", "Cedar", "positive", "Το Atlas συνδέεται με το Cedar."),
+            ("To Relay syndeetai me to Cedar.",
+             "To Relay syndeetai me to Cedar.", "Relay", "syndeetai_me", "Cedar", "positive", "To Relay syndeetai me to Cedar."),
+        )
+        for owner, fact, subj, pred, obj, pol, excerpt in cases:
+            with self.subTest(owner=owner):
+                res = self.curate(fact, subj, user_text=owner, relationships=[
+                    {"predicate": pred, "object": obj, "polarity": pol, "evidence": excerpt},
+                ])
+                self.assertEqual(res["status"], "added")
+                added = [e for e in self.edges() if e["source_fact_id"] == res["id"]]
+                self.assertEqual(len(added), 1, f"Valid assertion rejected for: {owner}")
+                self.assertEqual(added[0]["polarity"], pol)
+
+    def test_split_update_checks_supported_assertions_not_endpoint_cooccurrence(self):
+        p1 = self.store.add_fact(
+            "Vortex is hosted on Atlas and deploys on Friday.", entity="Vortex", ctx=self.ctx,
+            relationships=[{"predicate": "hosted_on", "object": "Atlas"}], now=self.now,
+        )
+        # Positive control: child still asserts the edge verbatim without assigning it -> must reject.
+        unassigned = self.store.split_update_fact(
+            p1["id"],
+            [
+                {"content": "Vortex is hosted on Atlas.", "entity": "Vortex"},
+                {"content": "Vortex deploys on Monday.", "entity": "Vortex"},
+            ],
+            ctx=self.ctx, expected_revision=1, now=self.now + timedelta(minutes=1),
+        )
+        self.assertEqual(unassigned.get("reason"), "split_requires_relationship_assignment")
+
+        # Negating split cleanly retires old edge without bogus assignment error.
+        neg_split = self.store.split_update_fact(
+            p1["id"],
+            [
+                {"content": "Vortex is no longer hosted on Atlas.", "entity": "Vortex"},
+                {"content": "Vortex deploys on Monday.", "entity": "Vortex"},
+            ],
+            ctx=self.ctx, expected_revision=1,
+            relationship_evidence="Vortex is no longer hosted on Atlas and deploys on Monday.",
+            now=self.now + timedelta(minutes=1),
+        )
+        self.assertEqual(neg_split["status"], "split_updated", neg_split)
+        self.assertEqual([(e["status"], e["valid_until"]) for e in self.edges() if e["source_fact_id"] == p1["id"]],
+                         [("superseded", (self.now + timedelta(minutes=1)).isoformat())])
+
+        # Migration split mentioning old object while asserting new relationship succeeds,
+        # and cannot falsely retain the old hosted_on Atlas edge.
+        p2 = self.store.add_fact(
+            "Nimbus is hosted on Atlas and deploys on Friday.", entity="Nimbus", ctx=self.ctx,
+            relationships=[{"predicate": "hosted_on", "object": "Atlas"}], now=self.now,
+        )
+        mig_split = self.store.split_update_fact(
+            p2["id"],
+            [
+                {
+                    "content": "Nimbus runs on Orion (migrated from Atlas).",
+                    "entity": "Nimbus",
+                    "relationships": [
+                        {"predicate": "runs_on", "object": "Orion", "evidence": "Nimbus runs on Orion"},
+                        {"predicate": "hosted_on", "object": "Atlas"},
+                    ],
+                },
+                {"content": "Nimbus deploys on Monday.", "entity": "Nimbus"},
+            ],
+            ctx=self.ctx, expected_revision=1,
+            relationship_evidence="Nimbus runs on Orion (migrated from Atlas) and deploys on Monday.",
+            now=self.now + timedelta(minutes=2),
+        )
+        self.assertEqual(mig_split["status"], "split_updated", mig_split)
+        active = [(e["subject_name"], e["predicate"], e["object_name"])
+                  for e in self.edges() if e["status"] == "active"]
+        self.assertEqual(active, [("Nimbus", "runs_on", "Orion")])
+
+    def test_chained_and_partial_multisource_merges_preserve_only_surviving_edges(self):
+        a = self.store.add_fact(
+            "Kestrel runs on Harbor.", entity="Kestrel", ctx=self.ctx,
+            relationships=[{"predicate": "runs_on", "object": "Harbor"}], now=self.now,
+        )["id"]
+        b = self.store.add_fact(
+            "Kestrel uses Beacon.", entity="Kestrel", ctx=self.ctx,
+            relationships=[{"predicate": "uses", "object": "Beacon"}], now=self.now,
+        )["id"]
+        c = self.store.add_fact("Kestrel deploys on Mondays.", entity="Kestrel", ctx=self.ctx, now=self.now)["id"]
+
+        m1 = self.store.merge_facts(
+            [a, b], "Kestrel runs on Harbor. Kestrel uses Beacon.",
+            entity="Kestrel", ctx=self.ctx, now=self.now + timedelta(minutes=1),
+        )
+        self.assertEqual(m1["status"], "merged")
+        m2 = self.store.merge_facts(
+            [m1["id"], c], "Kestrel runs on Harbor. Kestrel uses Beacon. Kestrel deploys on Mondays.",
+            entity="Kestrel", ctx=self.ctx, now=self.now + timedelta(minutes=2),
+        )
+        self.assertEqual(m2["status"], "merged")
+        active_m2 = sorted(
+            (e["predicate"], e["object_name"])
+            for e in self.edges() if e["source_fact_id"] == m2["id"] and e["status"] == "active"
+        )
+        self.assertEqual(active_m2, [("runs_on", "Harbor"), ("uses", "Beacon")])
+
+        # Partial preservation from a multi-sentence source drops only the omitted sentence's edge.
+        d = self.store.add_fact("Kestrel owns Elm.", entity="Kestrel", ctx=self.ctx, now=self.now)["id"]
+        m3 = self.store.merge_facts(
+            [m2["id"], d], "Kestrel runs on Harbor. Kestrel owns Elm.",
+            entity="Kestrel", ctx=self.ctx, now=self.now + timedelta(minutes=3),
+        )
+        self.assertEqual(m3["status"], "merged")
+        active_m3 = [
+            (e["predicate"], e["object_name"])
+            for e in self.edges() if e["source_fact_id"] == m3["id"] and e["status"] == "active"
+        ]
+        self.assertEqual(active_m3, [("runs_on", "Harbor")])

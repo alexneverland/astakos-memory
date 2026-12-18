@@ -270,8 +270,24 @@ _OBJECT_LEADING_MODIFIERS = frozenset({
 })
 _HYPOTHETICAL_OR_QUOTE_CUE_RE = re.compile(
     r"\b(?:if|whether|suppose|assuming|maybe|perhaps|might|could|would|hypothetically|"
+    r"probably|possibly|unsure|"
     r"example|quote|quoted|sample|αν|εαν|μηπωσ|ισωσ|μαλλον|υποθετικα|παραδειγμα|"
-    r"an|ean|mipws|mipos|isws|isos|paradeigma)\b"
+    r"an|ean|mipws|mipos|isws|isos|mallon|paradeigma)\b"
+)
+_CLAUSE_RESET_RE = re.compile(
+    r"(?:;|,\s*(?:and|but|however|και|αλλα|ομωσ|kai|alla|omws)\b|\b(?:but|however|αλλα|ομωσ|alla|omws)\b)"
+)
+_LEADING_CONTRAST_RE = re.compile(r"^(?:but|however|αλλα|ομωσ|alla|omws)\b")
+_TRAILING_RETRACTION_RE = re.compile(
+    r"^\s*(?:"
+    r"[,—–\-]*\s*(?:not really|not actually|not true|not accurate|not correct|no longer|not anymore|"
+    r"just kidding|never mind|nevermind|δεν ισχυει|οχι αληθεια|oxi alitheia|"
+    r"οχι πραγματικα|oxi pragmatika|πλακα κανω|plaka kanw)\b"
+    r"|(?:is|was|are|were|that is|thats|which is|αυτο ειναι|auto einai)\s+"
+    r"(?:not\s+(?:true|right|accurate|correct|real|actually)|false|untrue|wrong|"
+    r"ψευδεσ|λαθοσ|lathos|psevdes|pseudes|ακυρο|akyro|akuro)\b"
+    r"|(?:,|—|–|-)+\s*(?:no|not|οχι|oxi)(?=\s*(?:[,—–\-.;!?\u037e]|$))"
+    r")"
 )
 _META_NON_ASSERTION_RE = re.compile(
     r"\b(?:only an example|just an example|for example|hypothetically|not real|just testing|"
@@ -443,6 +459,26 @@ def _clause_supports_relationship(clause: str, edge: Mapping[str, Any]) -> bool:
     return False
 
 
+def _clause_tokens(text: str) -> List[str]:
+    return re.findall(r"[^\W_]+", re.sub(r"(?<=\w)['’](?=\w)", "", fold_greek(text)))
+
+
+def _span_inside_quotes(stmt: str, pos: int, end: int) -> bool:
+    before, after = stmt[:pos], stmt[end:]
+    left_trimmed, right_trimmed = before.rstrip(), after.lstrip()
+    if (left_trimmed and left_trimmed[-1] in _QUOTE_CHARS) or (right_trimmed and right_trimmed[0] in _QUOTE_CHARS):
+        return True
+    if before.count('"') % 2 == 1 or before.count("`") % 2 == 1:
+        return True
+    if before.count("«") > before.count("»") or before.count("\u201c") > before.count("\u201d"):
+        return True
+    if before.count("\u2018") > len(re.findall(r"(?<!\w)\u2019|\u2019(?!\w)", before)):
+        return True
+    sq_before = re.sub(r"(?<=\w)'(?=\w)", "", before)
+    sq_after = re.sub(r"(?<=\w)'(?=\w)", "", after)
+    return sq_before.count("'") % 2 == 1 and "'" in sq_after
+
+
 def _supports_relationship(content: str, edge: Mapping[str, Any]) -> bool:
     """Verify a direct, directional, polarity-matched clause assertion in Greek, Greeklish or English."""
     text = " ".join((content or "").split())
@@ -454,13 +490,28 @@ def _supports_relationship(content: str, edge: Mapping[str, Any]) -> bool:
             continue
         if _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(fold_greek(sent)):
             continue
-        for sub in [sent, *(part.strip() for part in re.split(r"[,;]+", sent) if part.strip())]:
+        if _clause_supports_relationship(sent, edge):
+            return True
+        parts = [part.strip() for part in re.split(r"[,;]+", sent) if part.strip()]
+        for idx, sub in enumerate(parts):
+            if idx > 0 and edge["polarity"] == "positive" and not _LEADING_CONTRAST_RE.match(fold_greek(sub)):
+                prev_tokens = _clause_tokens(parts[idx - 1])
+                if prev_tokens and (
+                    prev_tokens[-1] in _NEGATION_TOKENS
+                    or (len(prev_tokens) <= 5 and any(tok in _NEGATION_TOKENS for tok in prev_tokens))
+                ):
+                    continue
             if _clause_supports_relationship(sub, edge):
                 return True
     return False
 
 
-def _owner_statement_supports_excerpt(owner_statements: Sequence[str], excerpt: str) -> bool:
+def _owner_statement_supports_excerpt(
+    owner_statements: Sequence[str],
+    excerpt: str,
+    *,
+    polarity: str = "positive",
+) -> bool:
     """Confirm excerpt appears literally in an owner message outside quotes, questions, or non-assertions."""
     clean_excerpt = " ".join(excerpt.split())
     if not clean_excerpt or len(excerpt) > 360:
@@ -484,29 +535,51 @@ def _owner_statement_supports_excerpt(owner_statements: Sequence[str], excerpt: 
             end = pos + len(clean_excerpt)
             if (pos > 0 and stmt[pos - 1].isalnum()) or (end < len(stmt) and stmt[end].isalnum()):
                 continue
-            left_trimmed = stmt[:pos].rstrip()
-            right_trimmed = stmt[end:].lstrip()
-            if (left_trimmed and left_trimmed[-1] in _QUOTE_CHARS) or (right_trimmed and right_trimmed[0] in _QUOTE_CHARS):
-                continue
-            if stmt[:pos].count('"') % 2 == 1:
+            if _span_inside_quotes(stmt, pos, end):
                 continue
             sent_start = 0
             for idx in range(pos - 1, -1, -1):
                 if stmt[idx] in ".!?\u037e\n":
                     sent_start = idx + 1
                     break
-            sent_end = len(stmt)
-            for idx in range(end, len(stmt)):
-                if stmt[idx] in ".!?\u037e\n" or (stmt[idx] == ";" and any("\u0370" <= c <= "\u03ff" for c in stmt[sent_start:idx + 1])):
-                    sent_end = idx + 1
-                    break
+            if clean_excerpt[-1] in ".!?\u037e\n" or (
+                clean_excerpt[-1] == ";" and any("\u0370" <= c <= "\u03ff" for c in stmt[sent_start:end])
+            ):
+                sent_end = end
+            else:
+                sent_end = len(stmt)
+                for idx in range(end, len(stmt)):
+                    if stmt[idx] in ".!?\u037e\n" or (
+                        stmt[idx] == ";" and any("\u0370" <= c <= "\u03ff" for c in stmt[sent_start:idx + 1])
+                    ):
+                        sent_end = idx + 1
+                        break
             enclosing = stmt[sent_start:sent_end].strip()
-            if _is_question_text(enclosing):
+            if _is_question_text(enclosing) or _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(fold_greek(enclosing)):
                 continue
-            if _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(fold_greek(stmt[sent_start:pos])):
-                continue
+            if polarity == "positive":
+                prefix_folded = fold_greek(stmt[sent_start:pos])
+                resets = list(_CLAUSE_RESET_RE.finditer(prefix_folded))
+                prefix_tail = prefix_folded[resets[-1].end():] if resets else prefix_folded
+                if any(tok in _NEGATION_TOKENS for tok in _clause_tokens(prefix_tail)):
+                    continue
+                suffix_folded = re.sub(r"(?<=\w)['’](?=\w)", "", fold_greek(stmt[end:sent_end]))
+                if _TRAILING_RETRACTION_RE.search(suffix_folded):
+                    continue
             return True
     return False
+
+
+def _split_child_supports_prior(parent_content: str, child_content: str, prior: Mapping[str, Any]) -> bool:
+    if _supports_relationship(child_content, prior):
+        return True
+    if _supports_relationship(parent_content, prior):
+        return False
+    if not relationship_mentions(child_content, prior):
+        return False
+    if prior["polarity"] == "positive" and extract_comparison_signals(child_content)["negated"]:
+        return False
+    return fold_greek(child_content).rstrip(".!?;\u037e ") in fold_greek(parent_content)
 
 
 def _normalize_relationships(
@@ -590,7 +663,7 @@ def _normalize_relationships(
         elif owner_statements is not None:
             excerpt = item.get("evidence")
             if (not isinstance(excerpt, str)
-                    or not _owner_statement_supports_excerpt(owner_statements, excerpt)
+                    or not _owner_statement_supports_excerpt(owner_statements, excerpt, polarity=pol)
                     or not _supports_relationship(excerpt, edge)
                     or supporting_text is None or not _supports_relationship(supporting_text, edge)):
                 counts["rejected_evidence"] += 1
@@ -2573,7 +2646,6 @@ class AstakosStore:
                 "AND status = 'active' AND interval_is_current(valid_from, valid_until, ?)",
                 (replaces_id, eff_ctx.profile_id, now_iso),
             ).fetchall()
-            prior_keys = {(_relationship_key(row), row["polarity"]) for row in live_edges}
             counts = Counter()
             child_edges = []
             for item, clean, *_ in prepared:
@@ -2584,19 +2656,24 @@ class AstakosStore:
                     None if relationship_evidence is None
                     else (relationship_evidence if child_vstate in {"user_confirmed", "verified"} else "")
                 )
+                child_retained = {
+                    (_relationship_key(row), row["polarity"])
+                    for row in live_edges
+                    if _split_child_supports_prior(parent["content"], clean, row)
+                }
                 child_edges.append(_normalize_relationships(
                     item.get("relationships"),
                     fallback_subject=str(item.get("entity") or parent["entity"]),
                     diagnostics=counts, supporting_text=clean,
                     owner_statement=child_evidence,
-                    retained_edges=prior_keys if prior_keys else None,
+                    retained_edges=child_retained or None,
                 ))
             if live_edges:
                 for prior in live_edges:
                     assigned = [edge for edges in child_edges for edge in edges
                                 if _relationship_key(edge) == _relationship_key(prior)]
                     if (len(assigned) > 1 or (not assigned and any(
-                            relationship_mentions(clean, prior) for _, clean, *_ in prepared))):
+                            _split_child_supports_prior(parent["content"], clean, prior) for _, clean, *_ in prepared))):
                         return {"status": "rejected", "reason": "split_requires_relationship_assignment"}
                     if assigned and assigned[0]["polarity"] == prior["polarity"]:
                         assigned[0]["valid_until"] = prior["valid_until"]
@@ -2859,11 +2936,24 @@ class AstakosStore:
             ).fetchall()
             # Only carry evidence whose original assertion appears unchanged
             # in the merged text (ignoring trailing sentence punctuation).
-            def _norm_sentence(text: str) -> str:
-                return " ".join(text.split()).rstrip(".!?;\u037e")
+            def _split_norm_sentences(text: str) -> List[str]:
+                return [
+                    " ".join(s.split()).rstrip(".!?;\u037e")
+                    for s in re.split(r"(?<=[.!?;…\u037e])\s+|[\r\n]+", text)
+                    if s.strip()
+                ]
 
-            sentences = {_norm_sentence(s) for s in re.split(r"(?<=[.!?;…\u037e])\s+|[\r\n]+", clean) if s.strip()}
-            preserved = {f["id"] for f in sources if _norm_sentence(f["content"]) in sentences}
+            merged_sents = set(_split_norm_sentences(clean))
+            source_sents = {f["id"]: _split_norm_sentences(f["content"]) for f in sources}
+
+            def _edge_preserved_in_merge(row: Mapping[str, Any]) -> bool:
+                sents = source_sents.get(row["source_fact_id"], [])
+                if not sents:
+                    return False
+                if all(s in merged_sents for s in sents):
+                    return True
+                return any(s in merged_sents and _supports_relationship(s, row) for s in sents)
+
             rel_counts = Counter()
             merge_evidence = (
                 None if relationship_evidence is None
@@ -2874,7 +2964,7 @@ class AstakosStore:
                 supporting_text=clean, owner_statement=merge_evidence,
             )
             rels: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-            for rel in [*(dict(row) for row in inherited_rels if row["source_fact_id"] in preserved), *explicit]:
+            for rel in [*(dict(row) for row in inherited_rels if _edge_preserved_in_merge(row)), *explicit]:
                 if "visibility" in rel and (
                     rel["visibility"] != src_vis or rel["owner_user_id"] != eff_owner
                     or (src_vis == "session" and rel["session_id"] != eff_sid)
