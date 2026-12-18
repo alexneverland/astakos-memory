@@ -402,7 +402,9 @@ def _core_matches_predicate(core: Tuple[str, ...], predicate: str) -> bool:
     return all(_predicate_token_matches(c, p, allow_ed=allow_ed) for c, p in zip(core, parts))
 
 
-def _clause_supports_relationship(clause: str, edge: Mapping[str, Any]) -> bool:
+def _clause_supports_relationship(
+    clause: str, edge: Mapping[str, Any], *, quote_context: Optional[Tuple[str, int]] = None,
+) -> bool:
     stripped = " ".join(clause.split())
     if not stripped or _is_question_text(stripped):
         return False
@@ -425,7 +427,12 @@ def _clause_supports_relationship(clause: str, edge: Mapping[str, Any]) -> bool:
         before_text = " ".join(tokens[:s_start])
         if _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(before_text):
             continue
-        if pol == "positive" and any(tok in _NEGATION_TOKENS for tok in tokens[max(0, s_start - 3):s_start]):
+        # Check the assertion's own prefix, not merely the last few words or
+        # the boundary of the model-selected evidence (which may be the whole sentence).
+        prefix = cleaned[:spans[s_start][1]]
+        resets = list(_CLAUSE_RESET_RE.finditer(prefix))
+        prefix_tail = prefix[resets[-1].end():] if resets else prefix
+        if pol == "positive" and any(tok in _NEGATION_TOKENS for tok in _clause_tokens(prefix_tail)):
             continue
         for o_start, o_end in obj_spans:
             if s_end >= o_start:
@@ -443,8 +450,22 @@ def _clause_supports_relationship(clause: str, edge: Mapping[str, Any]) -> bool:
             has_neg = any(tok in _NEGATION_TOKENS for tok in between)
             if (pol == "positive" and has_neg) or (pol == "negated" and not has_neg):
                 continue
+            # Test the actual predicate span for quotation. Inline backticks
+            # around individual entity names are not a quoted assertion.
+            quoted_text, offset = quote_context or (cleaned, 0)
+            if _span_inside_quotes(
+                quoted_text, offset + spans[s_end][1], offset + spans[o_start - 1][2],
+                adjacent=False,
+            ):
+                continue
+            suffix = cleaned[spans[o_end - 1][2]:].lstrip("`").lstrip()
+            if _TRAILING_RETRACTION_RE.search(suffix):
+                continue
             after = tokens[o_end:o_end + 3]
-            if pol == "positive" and after and after[0] in _NEGATION_TOKENS:
+            # "Orion, not Atlas" is an object contrast, not a retraction of
+            # Orion. The retraction regex above still rejects "not really".
+            if (pol == "positive" and after and after[0] in _NEGATION_TOKENS
+                    and not suffix.startswith((",", ";"))):
                 continue
             rem = [tok for tok in between if tok not in _NEGATION_TOKENS and tok not in _REL_AUX_ADVERBS]
             if not rem:
@@ -463,10 +484,11 @@ def _clause_tokens(text: str) -> List[str]:
     return re.findall(r"[^\W_]+", re.sub(r"(?<=\w)['’](?=\w)", "", fold_greek(text)))
 
 
-def _span_inside_quotes(stmt: str, pos: int, end: int) -> bool:
+def _span_inside_quotes(stmt: str, pos: int, end: int, *, adjacent: bool = True) -> bool:
     before, after = stmt[:pos], stmt[end:]
     left_trimmed, right_trimmed = before.rstrip(), after.lstrip()
-    if (left_trimmed and left_trimmed[-1] in _QUOTE_CHARS) or (right_trimmed and right_trimmed[0] in _QUOTE_CHARS):
+    if adjacent and ((left_trimmed and left_trimmed[-1] in _QUOTE_CHARS)
+                     or (right_trimmed and right_trimmed[0] in _QUOTE_CHARS)):
         return True
     if before.count('"') % 2 == 1 or before.count("`") % 2 == 1:
         return True
@@ -484,25 +506,19 @@ def _supports_relationship(content: str, edge: Mapping[str, Any]) -> bool:
     text = " ".join((content or "").split())
     if not text:
         return False
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?\u037e…])\s+|[\r\n]+", text) if s.strip()]
-    for sent in sentences:
-        if _is_question_text(sent) or sent[0] in _QUOTE_CHARS or sent[-1] in _QUOTE_CHARS:
-            continue
-        if _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(fold_greek(sent)):
-            continue
-        if _clause_supports_relationship(sent, edge):
-            return True
-        parts = [part.strip() for part in re.split(r"[,;]+", sent) if part.strip()]
-        for idx, sub in enumerate(parts):
-            if idx > 0 and edge["polarity"] == "positive" and not _LEADING_CONTRAST_RE.match(fold_greek(sub)):
-                prev_tokens = _clause_tokens(parts[idx - 1])
-                if prev_tokens and (
-                    prev_tokens[-1] in _NEGATION_TOKENS
-                    or (len(prev_tokens) <= 5 and any(tok in _NEGATION_TOKENS for tok in prev_tokens))
-                ):
-                    continue
-            if _clause_supports_relationship(sub, edge):
+    # Match each complete sentence while retaining quote state across sentence
+    # boundaries. Splitting again at commas can discard denial/retraction context.
+    folded = re.sub(r"(?<=\w)['\u2019](?=\w)", "", fold_greek(text))
+    boundaries = list(re.finditer(r"(?<=[.!?\u037e\u2026])\s+|[\r\n]+", folded))
+    start = 0
+    for boundary in [*boundaries, None]:
+        stop = boundary.start() if boundary is not None else len(folded)
+        sent = folded[start:stop]
+        if sent and not _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(sent):
+            if _clause_supports_relationship(sent, edge, quote_context=(folded, start)):
                 return True
+        if boundary is not None:
+            start = boundary.end()
     return False
 
 

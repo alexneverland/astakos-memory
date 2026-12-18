@@ -561,6 +561,30 @@ class RelationshipReliabilityTests(unittest.TestCase):
                 self.assertEqual(res["status"], "added")
                 self.assertEqual(self.edges(), [], f"False positive accepted for: {owner}")
 
+    def test_whole_evidence_cannot_hide_denial_quote_or_retraction(self):
+        cases = json.loads(r'''[["Δεν ισχύει ότι το Vortex φιλοξενείται στο Atlas.","Το Vortex φιλοξενείται στο Atlas.","Vortex","hosted_on","Atlas"],["Ο Νίκος είπε «Το Cedar τρέχει στον Atlas».","Το Cedar τρέχει στον Atlas.","Cedar","runs_on","Atlas"],["Lyra runs on Atlas, not really.","Lyra runs on Atlas.","Lyra","runs_on","Atlas"],["I don't think that the project Alder runs on Atlas.","Alder runs on Atlas.","Alder","runs_on","Atlas"],["Alex wrote 'Yesterday Birch runs on Atlas right now'.","Birch runs on Atlas.","Birch","runs_on","Atlas"],["The note says `prefix Elm uses Cedar suffix`.","Elm uses Cedar.","Elm","uses","Cedar"],["Juniper runs on Atlas — no, it runs on Orion.","Juniper runs on Atlas.","Juniper","runs_on","Atlas"],["Nimbus uses `Cedar`, not really.","Nimbus uses Cedar.","Nimbus","uses","Cedar"]]''')
+        for owner, fact, subject, predicate, obj in cases:
+            for saved in (fact, owner):
+                with self.subTest(owner=owner, saved=saved):
+                    before = len(self.edges())
+                    res = self.curate(saved, subject, user_text=owner, relationships=[{
+                        "subject": subject, "predicate": predicate, "object": obj,
+                        "polarity": "positive", "evidence": owner,
+                    }])
+                    self.assertEqual(len(self.edges()), before, f"Unsupported positive edge: {owner}")
+
+    def test_whole_evidence_preserves_natural_direct_assertions(self):
+        cases = json.loads(r'''[["Το Vortex φιλοξενείται στον server Atlas.","Vortex","hosted_on","Atlas","positive"],["To Home Assistant trexei sto Synology NAS.","Home Assistant","runs_on","Synology NAS","positive"],["Το Cedar συνδέεται με το Beacon.","Cedar","συνδέεται_με","Beacon","positive"],["Mira works at Northwind.","Mira","works_at","Northwind","positive"],["The `Lyra` uses `Vega`.","Lyra","uses","Vega","positive"],["Juniper runs on Orion, not Atlas.","Juniper","runs_on","Orion","positive"],["Alder is not hosted on Orion, but Alder is hosted on Atlas.","Alder","hosted_on","Atlas","positive"],["No, Kestrel is not hosted on Atlas.","Kestrel","hosted_on","Atlas","negated"],["Users' note: Nimbus is hosted on Atlas.","Nimbus","hosted_on","Atlas","positive"],["Το Elm λειτουργεί στον Atlas.","Elm","λειτουργεί_στον","Atlas","positive"]]''')
+        for statement, subject, predicate, obj, polarity in cases:
+            before = len(self.edges())
+            with self.subTest(statement=statement):
+                res = self.curate(statement, subject, relationships=[{
+                    "subject": subject, "predicate": predicate, "object": obj,
+                    "polarity": polarity, "evidence": statement,
+                }])
+                self.assertEqual(res["status"], "added")
+                self.assertEqual(len(self.edges()), before + 1)
+
     def test_enclosing_context_positive_controls_and_clause_language_predicates(self):
         cases = (
             ("It's confirmed: Vortex is hosted on Atlas.",
