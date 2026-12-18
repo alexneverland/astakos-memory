@@ -46,7 +46,7 @@ class QualityGateTests(unittest.TestCase):
         base = {"action":"ADD", "content":"Nimbus supports uploads."}
         for change in (
             {"content":["Nimbus","upload"]}, {"content":123}, {"entity":{"name":"Nimbus"}},
-            {"aliases":["Nimbus",42]}, {"relationships":[42]}, {"source_ids":{}},
+            {"aliases":["Nimbus",42]}, {"source_ids":{}},
             {"memory_type":"guess"}, {"verification_state":"trusted_by_magic"},
             {"visibility":"everyone"}, {"applicable_channel":"invalid"},
             {"visibility":"session","scope":"global"},

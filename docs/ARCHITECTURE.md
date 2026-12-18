@@ -58,6 +58,14 @@ includes the actual supporting facts and the terminal fact as related evidence,
 not a new inferred assertion. No new graph, schema, runtime dependency, or LLM
 call. The ordinary recall path and explicit history are not replaced.
 
+The curator can propose directed relationships from direct owner assertions
+within current owner messages (including steered updates). It supplies the
+literal supporting clause as transient `evidence`. The store verifies that the
+clause occurs outside quotes, questions, hypotheticals, or example disclaimers,
+and that both the clause and saved fact structurally match the predicate,
+direction, and polarity before persisting the edge. Rejected proposals leave
+the fact write intact. See [relationship lifecycle and rollout](RELATIONSHIP-LIFECYCLE.md).
+
 Synthetic reproducible evaluation: scripts/benchmark_two_hop.py, run against
 each checkout using --repo and an existing --cache-dir. It is not a universal
 accuracy benchmark. The initial evaluation also exposed a one-hop miss already

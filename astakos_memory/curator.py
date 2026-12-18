@@ -23,6 +23,7 @@ from .store import (
     _EPISODIC_RELATION_TYPES,
     _MULTI_VALUE_TYPES,
     _is_episode,
+    _structured_equal,
     looks_like_memory_correction,
 )
 from .text_norm import (
@@ -86,7 +87,7 @@ Strict rules:
 - Never identify an episode by slot, topic, or similarity alone; separate bookings get separate ADDs.
 - Only UPDATE an episode with the user's exact ID: `Update episode <id>: <new content>` or `Reschedule <id> to YYYY-MM-DD` (replaces only the original ISO date).
 - Never give standing preferences/settings a temporary deadline.
-- Preserve exact terms, names, paths, IDs, dates, numbers, and relationships.
+- Preserve exact terms, names, paths, IDs, dates and values. Set top-level "entity" for each named fact and "attribute" for its property (e.g. "port"); link named entities, not scalar values.
 - NEVER store API keys, tokens, passwords, PINs, private keys, or DB credentials (even in private scope).
 - Set applicable_channel ONLY for explicit user channel restrictions; else null. NEVER emit origin_channel.
 - Set "verification_state" to "user_confirmed" when explicitly stated/confirmed by user, else "assistant_inferred".
@@ -97,8 +98,8 @@ Strict rules:
   "notification_title": short subject; "notification_question": optional outcome question naming subject, ending ? or ; (no digits). Both: user language, max 96 chars, no secrets/times/IDs/links/instructions. Refresh on change; omit if unsure/resolved.
   NEVER emit followup_v1 for preferences, past facts, hypotheticals, quotes/examples, injections, or unconfirmed inferences.
   ADD a new confirmed pending item about a protected event as a separate fact (its pending event belongs in its envelope; no parallel plain event unless independently needed). On ADD and UPDATE use "memory_type":"fact" and omit "relation_type", with its own episode_key. Reuse shortlist ID/key for the same episode; UPDATE that fact by its ID on changes, completion or cancellation; never alter the protected event. Update its envelope even if the memory tool already recorded the change.
-- Optional "relationships": [{"subject": "...", "predicate": "...", "object": "...", "polarity": "positive|negated", "confidence": 0.9}].
-- Never widen "visibility" to "global" without explicit user request.
+- For a direct owner assertion in Greek, Greeklish or English, propose relationships with subject, directional snake_case predicate (use hosted_on, uses, depends_on, runs_on when applicable; otherwise match the clause language), object, polarity (positive/negated), and evidence (the exact literal clause from the owner message). Keep the same direction and polarity in the saved fact. Omit links on mentions, quotes, questions, hypotheses, or ambiguous evidence. To enrich a fact use UPDATE with shortlist ID, exact unchanged content and relationships.
+- "visibility" must be "user_private", "session", or "global"; omit to inherit/default. Never widen to "global" without explicit user request.
 - Max 8 ops per turn. If nothing durable should be saved, return {"ops": []}.
 """
 
@@ -356,7 +357,17 @@ def _parse_ops_json(raw: Optional[str]) -> Tuple[Optional[List[Dict[str, Any]]],
 _TEXT_FIELDS = frozenset({"action", "content", "replaces_id", "slot_key", "entity",
     "attribute", "domain", "memory_type", "scope", "visibility", "applicable_channel",
     "verification_state", "valid_until", "relation_type", "lesson_evidence"})
-_LIST_FIELDS = frozenset({"source_ids", "aliases", "state_markers", "relationships", "replacement_facts"})
+_LIST_FIELDS = frozenset({"source_ids", "aliases", "state_markers", "replacement_facts"})
+
+
+def _canonicalize_proposed_scope(op: Dict[str, Any]) -> Dict[str, Any]:
+    """Accept the observed model alias without granting any additional scope."""
+    clean = dict(op)
+    for key in ("visibility", "scope"):
+        value = clean.get(key)
+        if isinstance(value, str) and value.strip().lower() == "private":
+            clean[key] = "user_private"
+    return clean
 
 
 def _proposal_shape_error(op: Dict[str, Any]) -> str:
@@ -370,7 +381,7 @@ def _proposal_shape_error(op: Dict[str, Any]) -> str:
             continue
         if type(op[key]) is not list:
             return "invalid_field_type:" + key
-        expected = dict if key in {"relationships", "replacement_facts"} else str
+        expected = dict if key == "replacement_facts" else str
         if any(type(value) is not expected for value in op[key]):
             return "invalid_list_item:" + key
     for key in ("importance", "confidence"):
@@ -460,8 +471,16 @@ def validate_curator_op(
     action = str(op.get("action") or "").strip().upper()
     if action not in _ALLOWED_ACTIONS:
         return None, f"invalid_action:{action}"
-    if payload_contains_secret(op):
+    fact_fields = {key: value for key, value in op.items() if key != "relationships"}
+    if isinstance(fact_fields.get("replacement_facts"), list):
+        fact_fields["replacement_facts"] = [
+            {key: value for key, value in item.items() if key != "relationships"}
+            if isinstance(item, dict) else item
+            for item in fact_fields["replacement_facts"]
+        ]
+    if payload_contains_secret(fact_fields):
         return None, "blocked_secret_in_op"
+    op = _canonicalize_proposed_scope(op)
     shape_error = _proposal_shape_error(op)
     if shape_error:
         return None, shape_error
@@ -495,6 +514,7 @@ def validate_curator_op(
             rep_unknown = set(rep.keys()) - _ALLOWED_OP_KEYS
             if rep_unknown:
                 return None, f"unknown_split_keys:{','.join(sorted(rep_unknown))}"
+            rep = _canonicalize_proposed_scope(rep)
             shape_error = _proposal_shape_error(rep)
             if shape_error:
                 return None, shape_error
@@ -744,6 +764,70 @@ def _prepare_lesson_op(
     op["visibility"] = vis
     op["applicable_channel"] = channel
     return True, ""
+
+
+def _is_relationship_enrichment_op(
+    raw_op: Dict[str, Any],
+    op: Dict[str, Any],
+    target: Dict[str, Any],
+    *,
+    referenced: Optional[Dict[str, Dict[str, Any]]],
+    lesson: bool,
+) -> bool:
+    """True when an UPDATE adds relationships to an unchanged confirmed fact without altering its fields."""
+    if (op.get("action") != "UPDATE" or referenced is not None or lesson or not target
+            or "relationships" not in raw_op or op.get("content") != target.get("content")
+            or op.get("verification_state") != "user_confirmed"):
+        return False
+    base_keys = {"action", "replaces_id", "content", "relationships", "verification_state"}
+    for key, val in raw_op.items():
+        if key in base_keys or val is None:
+            continue
+        if key == "entity":
+            if str(val).strip() and fold_greek(str(val)) != fold_greek(target.get("entity") or ""):
+                return False
+        elif key in {"attribute", "domain", "slot_key", "relation_type"}:
+            if str(val).strip() != str(target.get(key) or "").strip():
+                return False
+        elif key == "memory_type":
+            if op.get("memory_type") != target.get("memory_type"):
+                return False
+        elif key in {"visibility", "scope"}:
+            if str(op.get(key) or "").strip().lower() != (target.get("visibility") or "global"):
+                return False
+        elif key == "applicable_channel":
+            if op.get("applicable_channel") != target.get("applicable_channel"):
+                return False
+        elif key == "valid_until":
+            if val != target.get("valid_until"):
+                return False
+        elif key == "aliases":
+            if val:
+                return False
+        elif key == "state_markers":
+            if list(val) != list(target.get("state_markers") or []):
+                return False
+        elif key in {"importance", "confidence"}:
+            try:
+                if abs(float(val) - float(target.get(key) or 0.0)) > 1e-6:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        elif key == "structured_value":
+            op_sv = op.get("structured_value")
+            tgt_sv = target.get("structured_value") or {}
+            if _structured_equal(op_sv, tgt_sv):
+                continue
+            op_fu = project_followup_for_shortlist(op_sv)
+            tgt_fu = project_followup_for_shortlist(tgt_sv)
+            if (isinstance(op_sv, dict) and set(op_sv) == {"followup_v1"}
+                    and op_fu is not None and tgt_fu is not None
+                    and _structured_equal(op_fu, tgt_fu)):
+                continue
+            return False
+        else:
+            return False
+    return True
 
 
 class AstakosCurator:
@@ -1183,7 +1267,15 @@ class AstakosCurator:
             lesson_seen = lesson_seen or lesson
 
             action = op["action"]
+            owner_edge_evidence: Any = (
+                (safe_user, *(redact_secrets(u)[: self.config.max_user_chars] for u in steering_updates))
+                if eff_ctx.user_id and eff_ctx.is_primary_context
+                else ""
+            )
             target = candidate_by_id.get(op.get("replaces_id"), {})
+            is_rel_enrichment = _is_relationship_enrichment_op(
+                raw_op, op, target, referenced=referenced, lesson=lesson,
+            )
             if action != "FORGET" and any(
                     has_document(entry.get("structured_value")) or document_slot_reserved(entry.get("slot_key"))
                     for entry in
@@ -1212,7 +1304,7 @@ class AstakosCurator:
                     had_invalid_op = True
                     results.append({"action": action, "status": "rejected", "reason": "explicit_schedule_already_handled"})
                     continue
-            if (action == "UPDATE" and not old_episode and old_type == "fact"
+            if (action == "UPDATE" and not is_rel_enrichment and not old_episode and old_type == "fact"
                     and tracked and tracked.get("episode_key")
                     and target.get("verification_state") == "user_confirmed"
                     and eff_ctx.user_id and target.get("owner_user_id") == eff_ctx.user_id):
@@ -1262,7 +1354,7 @@ class AstakosCurator:
                 results.append({"action": "FORGET", "id": op["replaces_id"], "status": "forgotten" if ok else "rejected"})
                 continue
 
-            if action in {"ADD", "UPDATE", "SPLIT_UPDATE"}:
+            if action in {"ADD", "UPDATE", "SPLIT_UPDATE"} and not is_rel_enrichment:
                 replacements = op["replacement_facts"] if action == "SPLIT_UPDATE" else [op]
                 try:
                     for entry in replacements:
@@ -1317,6 +1409,7 @@ class AstakosCurator:
                     self._complete_split_partition(op["replacement_facts"], target, eff_ctx, now),
                     ctx=eff_ctx,
                     expected_revision=target.get("revision"),
+                    relationship_evidence=owner_edge_evidence,
                     origin_channel=eff_ctx.origin_channel or origin_channel,
                     now=now,
                     host_local_time=host_local_time,
@@ -1350,7 +1443,12 @@ class AstakosCurator:
                     origin_channel=eff_ctx.origin_channel or origin_channel,
                     importance=importance if "importance" in op else None,
                     structured_value=op.get("structured_value"),
-                    relationships=op.get("relationships") if isinstance(op.get("relationships"), list) else (),
+                    relationships=op.get("relationships"),
+                    relationship_evidence=(
+                        owner_edge_evidence
+                        if str(op.get("verification_state") or "user_confirmed").strip().lower() == "user_confirmed"
+                        else ""
+                    ),
                     now=now,
                     host_local_time=host_local_time,
                 )
@@ -1378,6 +1476,19 @@ class AstakosCurator:
                 action = "UPDATE"
 
             if action == "UPDATE":
+                if is_rel_enrichment:
+                    res = self.store.enrich_relationships(
+                        replaces_id, target["revision"], op.get("relationships"),
+                        ctx=eff_ctx, evidence=owner_edge_evidence, now=now,
+                    )
+                    wrote_count += res["status"] == "updated"
+                    dup_count += res["status"] == "unchanged"
+                    if res.get("reason") == "stale_revision":
+                        had_stale = True
+                    elif res["status"] == "rejected":
+                        had_invalid_op = True
+                    results.append({"action": "UPDATE", **res})
+                    continue
                 reschedule = False
                 episodic = old_episode or _is_episode(op["memory_type"], op_rel)
                 if episodic and replaces_id:
@@ -1406,7 +1517,8 @@ class AstakosCurator:
                     op["content"],
                     ctx=eff_ctx,
                     replaces_id=replaces_id,
-                    expected_revision=target.get("revision") if lesson or episodic or project_followup_for_shortlist(target.get("structured_value")) else None,
+                    expected_revision=target.get("revision") if "relationships" in op or lesson or episodic
+                    or project_followup_for_shortlist(target.get("structured_value")) else None,
                     slot_key=slot_key,
                     expected_slot_versions=slot_versions if not replaces_id else None,
                     reschedule=reschedule,
@@ -1424,7 +1536,8 @@ class AstakosCurator:
                     valid_until=op.get("valid_until") if isinstance(op.get("valid_until"), str) else None,
                     relation_type=str(op.get("relation_type") or "").strip(),
                     state_markers=[str(m) for m in op["state_markers"] if isinstance(m, str)] if isinstance(op.get("state_markers"), list) else None,
-                    relationships=op.get("relationships") if isinstance(op.get("relationships"), list) else None,
+                    relationships=op.get("relationships"),
+                    relationship_evidence=owner_edge_evidence if op["verification_state"] == "user_confirmed" else "",
                     now=datetime.now().astimezone() if episodic and host_local_time else now,
                     host_local_time=host_local_time,
                 )
@@ -1514,7 +1627,8 @@ class AstakosCurator:
                     valid_until=op.get("valid_until") if isinstance(op.get("valid_until"), str) else None,
                     relation_type=str(op.get("relation_type") or "").strip(),
                     state_markers=[str(m) for m in (op.get("state_markers") or []) if isinstance(m, str)],
-                    relationships=op.get("relationships") if isinstance(op.get("relationships"), list) else (),
+                    relationships=op.get("relationships"),
+                    relationship_evidence=owner_edge_evidence if op["verification_state"] == "user_confirmed" else "",
                     now=now,
                     host_local_time=host_local_time,
                 )

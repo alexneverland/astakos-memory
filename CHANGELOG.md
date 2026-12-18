@@ -4,6 +4,23 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-rc.1] - 2026-12-18
+
+- First release candidate, including the relationship reliability improvements tested in the local beta.12 preview.
+- Validate assertion spans inside whole-sentence evidence, preserving direct multilingual assertions and bounded two-hop retrieval.
+- Disambiguate common Greeklish conditionals from English articles, including technical initialisms and inline code names.
+- Preserve explicit negative reinforcement while rejecting retracted statements; add regression controls for denials and quotes.
+- Schema v3 unchanged; no additional routine LLM calls, dependencies or automatic relationship backfill.
+- Release candidate status does not imply perfect linguistic extraction or production-stable certification.
+
+## [0.2.0-beta.12] - 2026-12-18
+
+- Evidence-backed multilingual relationship extraction and conservative validation; scoped negation and bounded recall.
+- Revision-safe enrichment, split/merge lineage and stale-edge retirement; relationship diagnostics.
+- Explicit curator scope and entity/attribute metadata; safe private alias normalization.
+- Schema v3, no new dependencies or routine model calls; no automatic backfill.
+- Synthetic real-model smoke test verified relationship persistence and two-hop recall.
+
 ## [0.2.0-beta.11] - 2026-12-16
 
 - Bounded evidence-backed two-hop recall, document excerpts and version-pinned code graph memory.

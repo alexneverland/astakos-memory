@@ -647,6 +647,7 @@ class AstakosMemoryProvider(MemoryProvider):
             limit=5,
         )
         related_evidence = False
+        relationship_hops = 1 if any(f.get("_bridge_via") for f in selected) else 0
         if not selected:
             anchor_ids = select_bounded_anchors(
                 query, direct_candidates, normalized_query=norm_query,
@@ -668,13 +669,14 @@ class AstakosMemoryProvider(MemoryProvider):
                     break
                 if evidence:
                     selected = evidence
+                    relationship_hops = hops
                     break
 
             related_evidence = bool(selected)
         if not selected:
             return ""
 
-        self._store.mark_recalled([f["id"] for f in selected], ctx=tctx)
+        self._store.mark_recalled([f["id"] for f in selected], ctx=tctx, relationship_hops=relationship_hops)
         status = RecallStatus("Astakos Memory", len(selected), glyph="🦞")
         logger.info("Astakos Memory recalled %d memories", len(selected))
         if slot is not None:
