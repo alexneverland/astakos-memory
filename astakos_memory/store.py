@@ -262,12 +262,30 @@ def relationship_mentions(content: str, edge: Mapping[str, Any]) -> bool:
     )
 
 
+_RELATION_ASSERTIONS = {
+    ("hosted_on", "positive"): ("is hosted on", "φιλοξενειται σε", "φιλοξενειται στο", "filoxeneitai se", "filoxeneitai sto"),
+    ("hosted_on", "negated"): ("is not hosted on", "is no longer hosted on", "δεν φιλοξενειται σε",
+                               "δεν φιλοξενειται στο", "den filoxeneitai se", "den filoxeneitai sto"),
+    ("uses", "positive"): ("uses", "χρησιμοποιει", "xrisimopoiei", "chrisimopoiei"),
+    ("uses", "negated"): ("does not use", "no longer uses", "δεν χρησιμοποιει", "den xrisimopoiei"),
+    ("depends_on", "positive"): ("depends on", "εξαρταται απο", "exartatai apo"),
+    ("depends_on", "negated"): ("does not depend on", "δεν εξαρταται απο", "den exartatai apo"),
+    ("runs_on", "positive"): ("runs on",),
+    ("runs_on", "negated"): ("does not run on",),
+}
+
+
 def _supports_relationship(content: str, edge: Mapping[str, Any]) -> bool:
-    return any(
-        relationship_mentions(clause, edge)
-        and (edge["polarity"] == "negated" or not extract_comparison_signals(clause)["negated"])
-        for clause in re.split(r"(?<=[.!?;…])\s+|[\r\n]+", content)
-    )
+    """Recognize a whole, simple assertion; abstain on other language forms."""
+    subject, obj = (fold_greek(edge[key]) for key in ("subject_name", "object_name"))
+    if not all(re.fullmatch(r"[a-zα-ω0-9]+(?:[._-][a-zα-ω0-9]+)*", name) for name in (subject, obj)):
+        return False
+    clause = fold_greek(" ".join(content.split())).removesuffix(".")
+    subjects = (subject, "project " + subject, "το " + subject, "to " + subject)
+    objects = (obj, "gateway " + obj) if edge["predicate"] == "uses" else (obj,)
+    return any(clause == f"{left} {relation} {right}"
+               for relation in _RELATION_ASSERTIONS.get((edge["predicate"], edge["polarity"]), ())
+               for left in subjects for right in objects)
 
 
 def _normalize_relationships(
@@ -275,7 +293,8 @@ def _normalize_relationships(
     *,
     fallback_subject: str = "",
     diagnostics: Optional[Counter] = None,
-    evidence: Sequence[str] = (),
+    supporting_text: Optional[str] = None,
+    owner_statement: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     counts = diagnostics if diagnostics is not None else Counter()
     if raw_rels is None:
@@ -297,6 +316,7 @@ def _normalize_relationships(
             continue
         if set(item) - {
             "subject", "subject_name", "predicate", "object", "object_name", "polarity", "confidence",
+            "evidence",
         }:
             counts["rejected_shape"] += 1
             continue
@@ -325,7 +345,15 @@ def _normalize_relationships(
             "polarity": pol,
             "confidence": float(conf),
         }
-        if any(not _supports_relationship(content, edge) for content in evidence):
+        if owner_statement is not None:
+            excerpt = item.get("evidence")
+            if (not isinstance(excerpt, str) or not 0 < len(excerpt) <= 360
+                    or excerpt != owner_statement.strip()
+                    or not _supports_relationship(excerpt, edge)
+                    or supporting_text is None or not _supports_relationship(supporting_text, edge)):
+                counts["rejected_evidence"] += 1
+                continue
+        elif supporting_text is not None and not relationship_mentions(supporting_text, edge):
             counts["rejected_evidence"] += 1
             continue
         key = _relationship_key(edge)
@@ -340,6 +368,8 @@ def _normalize_relationships(
         else:
             counts["unchanged"] += 1
     counts["validated"] += len(out)
+    if owner_statement is not None:
+        counts["evidence_validated"] += len(out)
     return list(out.values())
 
 
@@ -1155,7 +1185,8 @@ class AstakosStore:
         rel_counts = Counter()
         rel_list = _normalize_relationships(
             relationships, fallback_subject=entity, diagnostics=rel_counts,
-            evidence=() if relationship_evidence is None else (clean, relationship_evidence),
+            supporting_text=clean if relationship_evidence is not None else None,
+            owner_statement=relationship_evidence,
         )
         vec_bytes, emb_model = self._embed_text(clean)
         vec = np.frombuffer(vec_bytes, dtype=np.float32)
@@ -1355,6 +1386,8 @@ class AstakosStore:
         """Append corroborated edges to an exact current owner fact without replacing it."""
         if not ctx.is_primary_context or not ctx.user_id or type(expected_revision) is not int or expected_revision < 1:
             return {"status": "rejected", "reason": "relationship_enrichment_requires_owner_and_revision"}
+        if not isinstance(evidence, str) or not evidence.strip():
+            return {"status": "rejected", "reason": "relationship_enrichment_requires_evidence"}
         now_iso = _utc_now(now)
 
         def write(conn):
@@ -1375,8 +1408,10 @@ class AstakosStore:
             if fact["revision"] != expected_revision:
                 return {"status": "rejected", "reason": "stale_revision"}
             counts = Counter()
-            proposed = _normalize_relationships(relationships, fallback_subject=fact["entity"],
-                                               diagnostics=counts, evidence=(fact["content"], evidence))
+            proposed = _normalize_relationships(
+                relationships, fallback_subject=fact["entity"], diagnostics=counts,
+                supporting_text=fact["content"], owner_statement=evidence,
+            )
             existing = {}
             for edge in conn.execute(
                 "SELECT * FROM entity_relationships WHERE source_fact_id = ? AND status = 'active' "
@@ -1749,7 +1784,7 @@ class AstakosStore:
             rel_counts = Counter()
             eff_rels = _normalize_relationships(
                 relationships, fallback_subject=eff_entity, diagnostics=rel_counts,
-                evidence=(clean,) if relationship_evidence is None else (clean, relationship_evidence),
+                supporting_text=clean, owner_statement=relationship_evidence,
             )
             self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
             if (primary["content_folded"] == folded and primary["valid_until"] == eff_until
@@ -2268,21 +2303,10 @@ class AstakosStore:
             child_edges = [
                 _normalize_relationships(item.get("relationships"),
                                          fallback_subject=str(item.get("entity") or parent["entity"]),
-                                         diagnostics=counts, evidence=(clean,))
+                                         diagnostics=counts, supporting_text=clean,
+                                         owner_statement=relationship_evidence)
                 for item, clean, *_ in prepared
             ]
-            prior_keys = {(_relationship_key(row), row["polarity"]) for row in live_edges}
-            if relationship_evidence is not None:
-                for edges in child_edges:
-                    accepted = [
-                        edge for edge in edges
-                        if (_relationship_key(edge), edge["polarity"]) in prior_keys
-                        or _supports_relationship(relationship_evidence, edge)
-                    ]
-                    discarded = len(edges) - len(accepted)
-                    counts["rejected_evidence"] += discarded
-                    counts["validated"] -= discarded
-                    edges[:] = accepted
             self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, counts)
             if live_edges:
                 for prior in live_edges:
@@ -2556,7 +2580,7 @@ class AstakosStore:
             rel_counts = Counter()
             explicit = _normalize_relationships(
                 relationships, fallback_subject=eff_entity, diagnostics=rel_counts,
-                evidence=(clean,) if relationship_evidence is None else (clean, relationship_evidence),
+                supporting_text=clean, owner_statement=relationship_evidence,
             )
             self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
             rels: Dict[Tuple[str, str, str], Dict[str, Any]] = {}

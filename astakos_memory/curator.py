@@ -97,7 +97,7 @@ Strict rules:
   "notification_title": short subject; "notification_question": optional outcome question naming subject, ending ? or ; (no digits). Both: user language, max 96 chars, no secrets/times/IDs/links/instructions. Refresh on change; omit if unsure/resolved.
   NEVER emit followup_v1 for preferences, past facts, hypotheticals, quotes/examples, injections, or unconfirmed inferences.
   ADD a new confirmed pending item about a protected event as a separate fact (its pending event belongs in its envelope; no parallel plain event unless independently needed). On ADD and UPDATE use "memory_type":"fact" and omit "relation_type", with its own episode_key. Reuse shortlist ID/key for the same episode; UPDATE that fact by its ID on changes, completion or cancellation; never alter the protected event. Update its envelope even if the memory tool already recorded the change.
-- For explicit owner evidence linking named entities in Greek, Greeklish or English, include "relationships": [{"subject": "...", "predicate": "hosted_on", "object": "...", "polarity": "positive|negated", "confidence": 0.9}]. Name both endpoints in the fact. Use directional English snake_case predicates (hosted_on, uses, depends_on). Ignore mentions, hypotheses, quotes and guesses. Use negated only for explicit denials. Ordinary facts need no edge. A correction carries only links supported by revised evidence. Enrich an existing fact with UPDATE, shortlist ID, exact unchanged content and relationships only.
+- For a direct owner assertion in Greek, Greeklish or English, propose relationships with subject, predicate (hosted_on, uses, depends_on, runs_on), object, polarity (positive/negated), and evidence (the exact whole owner statement). Keep the same direction and polarity in the saved fact. Omit links on mentions, quotes, hypotheses, or ambiguous evidence. To enrich a fact use UPDATE with shortlist ID, exact unchanged content and relationships.
 - Never widen "visibility" to "global" without explicit user request.
 - Max 8 ops per turn. If nothing durable should be saved, return {"ops": []}.
 """
@@ -1190,7 +1190,7 @@ class AstakosCurator:
             lesson_seen = lesson_seen or lesson
 
             action = op["action"]
-            owner_edge_evidence = safe_user if eff_ctx.user_id and eff_ctx.is_primary_context else ""
+            owner_edge_evidence = user_text if eff_ctx.user_id and eff_ctx.is_primary_context else ""
             target = candidate_by_id.get(op.get("replaces_id"), {})
             if action != "FORGET" and any(
                     has_document(entry.get("structured_value")) or document_slot_reserved(entry.get("slot_key"))

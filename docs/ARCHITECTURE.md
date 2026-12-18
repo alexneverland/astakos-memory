@@ -58,10 +58,10 @@ includes the actual supporting facts and the terminal fact as related evidence,
 not a new inferred assertion. No new graph, schema, runtime dependency, or LLM
 call. The ordinary recall path and explicit history are not replaced.
 
-The curator can emit directed relationships from the current owner's explicit
-assertions. New proposals must name both endpoints in the saved fact and the
-owner's message. Predicate normalization and edge validation happen before
-persistence. Invalid optional edge metadata leaves the fact write intact.
+The curator can propose directed relationships from a standalone owner
+assertion. It supplies the exact owner statement. The store verifies that the
+statement and saved fact match a supported predicate, direction and polarity
+before persisting the edge. Rejected proposals leave the fact write intact.
 See [relationship lifecycle and rollout](RELATIONSHIP-LIFECYCLE.md).
 
 Synthetic reproducible evaluation: scripts/benchmark_two_hop.py, run against

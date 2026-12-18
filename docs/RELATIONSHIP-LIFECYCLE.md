@@ -14,12 +14,17 @@ It can extract an explicit directed link from Greek, Greeklish or English.
 It uses stable English predicates where possible. The store folds Greek
 accents and case, validates bounded identifiers, and maps known synonyms
 such as `φιλοξενείται_σε` and `filoxeneitai_se` to `hosted_on`. Valid
-unmapped Greek predicates keep a stable Unicode identifier. Optional edge
-validation rejects invalid shape, polarity, confidence, scope-independent
-identity, credentials, missing textual endpoint evidence, and conflicting
-proposals. Endpoint matching is literal after normalization. It does not
-prove semantic entailment, resolve coreference, or equate every translation.
-The curator is responsible for interpreting the assertion.
+unmapped Greek predicates keep a stable Unicode identifier in trusted
+structured writes. Curator proposals additionally require `evidence` equal
+to the whole owner statement, including any surrounding context, after
+trimming outer whitespace. Both that statement and the saved fact must
+match a supported direct assertion for the same subject, object, predicate,
+and polarity. The matcher supports a small set of forms for `hosted_on`,
+`uses`, `depends_on`, and `runs_on`. Unsupported wording, multiword
+endpoint names, quotations and hypothetical or compound statements abstain.
+This intentionally trades coverage for precision. The evidence text is
+transient and is never persisted. Invalid optional metadata leaves the fact
+write intact.
 
 An exact duplicate ADD never enriches a fact. The curator can enrich an
 unchanged confirmed owner fact with UPDATE, its exact shortlist ID, exact
@@ -49,6 +54,9 @@ lookup retain their separate contracts.
 `get_diagnostics()` exposes profile-level aggregate `relationship_outcomes`
 for proposals, validation, rejection by fixed code, persistence, duplicate
 attempts, unchanged edges, retirement, and successful recall by depth.
+The `evidence_validated` counter identifies edges that passed the statement
+check as distinct from `validated`, which also covers trusted structured
+writes that have no owner statement to check.
 These counters reuse the existing curator metrics table. They store no
 message text, fact content, endpoint labels, or supplied predicates.
 Current relationship status counts still use the existing retrieval scope.

@@ -46,30 +46,70 @@ class RelationshipReliabilityTests(unittest.TestCase):
             ("To Juniper filoxeneitai sto Elm.", "Juniper", "filoxeneitai se", "Elm"),
             ("Το Vega τροφοδοτεί το Cedar.", "Vega", "τροφοδοτεί", "Cedar"),
         ):
-            result = self.curate(text, entity, relationships=[{"predicate": predicate, "object": obj}])
+            result = self.curate(text, entity, relationships=[{"predicate": predicate, "object": obj, "evidence": text}])
             self.assertEqual(result["status"], "added")
         self.assertEqual(sorted(row["predicate"] for row in self.edges()),
-                         ["hosted_on", "hosted_on", "hosted_on", "τροφοδοτει"])
+                         ["hosted_on", "hosted_on", "hosted_on"])
+
+    def test_curator_requires_exact_predicate_direction_and_polarity_evidence(self):
+        affirmed = "Vortex is hosted on Atlas."
+        for owner, fact, predicate, polarity, quote in (
+            ("Vortex uses Atlas.", "Vortex uses Atlas.", "hosted_on", "positive", "Vortex uses Atlas."),
+            (affirmed, affirmed, "hosted_on", "negated", affirmed),
+            ("Vortex and Atlas are two unrelated project names.",
+             "Vortex and Atlas are two unrelated project names.", "hosted_on", "positive",
+             "Vortex and Atlas are two unrelated project names."),
+            ("Atlas is hosted on Vortex.", "Atlas is hosted on Vortex.", "hosted_on", "positive",
+             "Atlas is hosted on Vortex."),
+            ("If Vortex is hosted on Atlas, update the diagram.", affirmed, "hosted_on", "positive", affirmed),
+            ('Example: "Vortex is hosted on Atlas."', affirmed, "hosted_on", "positive", affirmed),
+            ('"Vortex is hosted on Atlas."', affirmed, "hosted_on", "positive", '"Vortex is hosted on Atlas."'),
+            (affirmed, affirmed, "hosted_on", "positive", None),
+            (affirmed + " That is only an example.", affirmed, "hosted_on", "positive", affirmed),
+            (affirmed, "Vortex uses Atlas.", "hosted_on", "positive", affirmed),
+        ):
+            with self.subTest(owner=owner, predicate=predicate, polarity=polarity, quote=quote):
+                edge = {"predicate": predicate, "object": "Atlas", "polarity": polarity}
+                if quote is not None:
+                    edge["evidence"] = quote
+                self.curate(fact, "Vortex", user_text=owner, relationships=[edge])
+                self.assertEqual(self.edges(), [])
+        metrics = self.store.get_diagnostics(ctx=self.ctx)["relationship_outcomes"]
+        self.assertEqual(metrics["rejected_evidence"], 10)
+        self.assertNotIn("evidence_validated", metrics)
+
+    def test_curator_persists_explicit_denials_in_three_languages(self):
+        for statement, subject in (
+            ("Vortex is not hosted on Atlas.", "Vortex"),
+            ("Το Nimbus δεν φιλοξενείται στο Atlas.", "Nimbus"),
+            ("To Juniper den filoxeneitai sto Atlas.", "Juniper"),
+        ):
+            self.curate(statement, subject, relationships=[
+                {"predicate": "hosted_on", "object": "Atlas", "polarity": "negated", "evidence": statement},
+            ])
+        self.assertEqual([row["polarity"] for row in self.edges()], ["negated"] * 3)
+        metrics = self.store.get_diagnostics(ctx=self.ctx)["relationship_outcomes"]
+        self.assertEqual(metrics["evidence_validated"], 3)
 
     def test_bad_optional_edges_are_rejected_without_discarding_the_fact(self):
         res = self.curate("Vortex runs on Atlas.", "Vortex", relationships=[
             42,
             {"predicate": "runs_on", "object": "Atlas", "polarity": "maybe"},
             {"predicate": "runs_on", "object": "Atlas", "confidence": "high"},
-            {"predicate": "runs_on", "object": "Unmentioned Orion"},
+            {"predicate": "runs_on", "object": "Unmentioned Orion", "evidence": "Vortex runs on Atlas."},
             {"predicate": "runs_on", "object": "Atlas", "password": "synthetic-password"},
-            {"predicate": "runs_on", "object": "Atlas"},
+            {"predicate": "runs_on", "object": "Atlas", "evidence": "Vortex runs on Atlas."},
         ])
         self.assertEqual(res["status"], "added")
         self.assertEqual(len(self.edges()), 1)
         metrics = self.store.get_diagnostics(ctx=self.ctx)["relationship_outcomes"]
         self.assertEqual(metrics, {"persisted": 1, "proposed": 6, "rejected_evidence": 1,
                                    "rejected_secret": 1, "rejected_shape": 1, "rejected_value": 2,
-                                   "validated": 1})
+                                   "validated": 1, "evidence_validated": 1})
 
     def test_curator_enrichment_is_idempotent_and_duplicate_add_does_not_write(self):
         sentence = "Vortex is hosted on Atlas."
-        edge = {"predicate": "hosted_on", "object": "Atlas"}
+        edge = {"predicate": "hosted_on", "object": "Atlas", "evidence": sentence}
         first = self.curate(sentence, "Vortex")
         dup = self.curate(sentence, "Vortex", relationships=[edge])
         self.assertEqual(dup["status"], "noop_duplicate")
@@ -89,7 +129,7 @@ class RelationshipReliabilityTests(unittest.TestCase):
     def test_owner_negation_cannot_support_a_positive_relationship(self):
         result = self.curate(
             "Vortex is hosted on Atlas.", "Vortex", user_text="Vortex is not hosted on Atlas.",
-            relationships=[{"predicate": "hosted_on", "object": "Atlas"}],
+            relationships=[{"predicate": "hosted_on", "object": "Atlas", "evidence": "Vortex is not hosted on Atlas."}],
         )
         self.assertEqual(result["status"], "added")
         self.assertEqual(self.edges(), [])
@@ -108,7 +148,7 @@ class RelationshipReliabilityTests(unittest.TestCase):
                                                   ctx=caller, evidence=sentence, now=self.now)
             self.assertEqual(res["status"], "rejected")
         self.assertEqual(self.edges(), [])
-        edge = {"predicate": "hosted_on", "object": "Atlas"}
+        edge = {"predicate": "hosted_on", "object": "Atlas", "evidence": sentence}
         stale = self.store.enrich_relationships(fact["id"], 2, [edge], ctx=ctx, evidence=sentence, now=self.now)
         self.assertEqual(stale["reason"], "stale_revision")
         self.assertEqual(self.store.enrich_relationships(
@@ -119,7 +159,7 @@ class RelationshipReliabilityTests(unittest.TestCase):
 
     def test_corrected_source_retires_relationship_at_supersession(self):
         first = self.curate("Vortex is hosted on Atlas.", "Vortex",
-                            relationships=[{"predicate": "hosted_on", "object": "Atlas"}])
+                            relationships=[{"predicate": "hosted_on", "object": "Atlas", "evidence": "Vortex is hosted on Atlas."}])
         changed_at = self.now + timedelta(minutes=1)
         second = self.curate("Vortex is hosted on Orion.", "Vortex", action="UPDATE",
                              replaces_id=first["id"], now=changed_at)
@@ -153,7 +193,7 @@ class RelationshipReliabilityTests(unittest.TestCase):
             ("Project Juniper is hosted on Elm.", "Juniper", {"predicate": "hosted_on", "object": "Elm"}, ""),
             ("Elm SSH port is 3333.", "Elm", None, "port"),
         ):
-            result = self.curate(content, entity, relationships=[edge] if edge else [], attribute=attr)
+            result = self.curate(content, entity, relationships=[{**edge, "evidence": content}] if edge else [], attribute=attr)
             self.assertEqual(result["status"], "added")
         one = self.provider.prefetch("What SSH port is used for project Juniper?")
         two = self.provider.prefetch("What SSH port is used for project Vortex?")
@@ -161,6 +201,7 @@ class RelationshipReliabilityTests(unittest.TestCase):
         self.assertTrue(all(term in two for term in ("Vortex is hosted on Atlas", "Atlas uses gateway Cedar", "2222")))
         stats = self.store.get_diagnostics(ctx=self.ctx)["relationship_outcomes"]
         self.assertEqual((stats["recalled_1_hop"], stats["recalled_2_hop"]), (1, 1))
-        self.curate("Juniper is no longer hosted on Elm.", "Juniper", memory_type="relationship",
-                    relationships=[{"predicate": "hosted_on", "object": "Elm", "polarity": "negated"}])
+        denial = "Juniper is no longer hosted on Elm."
+        self.curate(denial, "Juniper", memory_type="relationship",
+                    relationships=[{"predicate": "hosted_on", "object": "Elm", "polarity": "negated", "evidence": denial}])
         self.assertNotIn("3333", self.provider.prefetch("What SSH port is used for project Juniper?"))
