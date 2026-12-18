@@ -49,7 +49,7 @@ class RelationshipReliabilityTests(unittest.TestCase):
             result = self.curate(text, entity, relationships=[{"predicate": predicate, "object": obj, "evidence": text}])
             self.assertEqual(result["status"], "added")
         self.assertEqual(sorted(row["predicate"] for row in self.edges()),
-                         ["hosted_on", "hosted_on", "hosted_on"])
+                         ["hosted_on", "hosted_on", "hosted_on", "τροφοδοτει"])
 
     def test_curator_requires_exact_predicate_direction_and_polarity_evidence(self):
         affirmed = "Vortex is hosted on Atlas."
@@ -205,3 +205,252 @@ class RelationshipReliabilityTests(unittest.TestCase):
         self.curate(denial, "Juniper", memory_type="relationship",
                     relationships=[{"predicate": "hosted_on", "object": "Elm", "polarity": "negated", "evidence": denial}])
         self.assertNotIn("3333", self.provider.prefetch("What SSH port is used for project Juniper?"))
+
+    def test_curator_extracts_natural_multilingual_and_multiword_relationships(self):
+        cases = (
+            (
+                "Σημείωσε ότι το Nimbus φιλοξενείται στον Orion. Η πόρτα SSH είναι 2222.",
+                "Το Nimbus φιλοξενείται στον Orion.",
+                "Nimbus", "hosted_on", "Orion", "positive",
+                "το Nimbus φιλοξενείται στον Orion", "hosted_on",
+            ),
+            (
+                "Ο Kestrel χρησιμοποιεί το Beacon.",
+                "Ο Kestrel χρησιμοποιεί το Beacon.",
+                "Kestrel", "uses", "Beacon", "positive",
+                "Ο Kestrel χρησιμοποιεί το Beacon.", "uses",
+            ),
+            (
+                "Η υπηρεσία Solstice τρέχει στον Harbor!",
+                "Το Solstice τρέχει στον Harbor.",
+                "Solstice", "runs_on", "Harbor", "positive",
+                "Η υπηρεσία Solstice τρέχει στον Harbor!", "runs_on",
+            ),
+            (
+                "To Solstice trexei sto Harbor.",
+                "To Solstice trexei sto Harbor.",
+                "Solstice", "τρέχει_στο", "Harbor", "positive",
+                "To Solstice trexei sto Harbor.", "runs_on",
+            ),
+            (
+                "To Juniper filoxeneitai sto Elm.",
+                "To Juniper filoxeneitai sto Elm.",
+                "Juniper", "φιλοξενείται στο", "Elm", "positive",
+                "To Juniper filoxeneitai sto Elm.", "hosted_on",
+            ),
+            (
+                "To Kestrel den chrisimopoiei to Beacon.",
+                "To Kestrel den chrisimopoiei to Beacon.",
+                "Kestrel", "uses", "Beacon", "negated",
+                "To Kestrel den chrisimopoiei to Beacon.", "uses",
+            ),
+            (
+                "North Relay runs on Core Cluster.",
+                "North Relay runs on Core Cluster.",
+                "North Relay", "runs_on", "Core Cluster", "positive",
+                "North Relay runs on Core Cluster.", "runs_on",
+            ),
+            (
+                "Vortex is currently hosted on Atlas, and deploys every Monday.",
+                "Vortex is currently hosted on Atlas.",
+                "Vortex", "hosted_on", "Atlas", "positive",
+                "Vortex is currently hosted on Atlas", "hosted_on",
+            ),
+            (
+                "Το Nimbus δεν φιλοξενείται πια στη Vega.",
+                "Το Nimbus δεν φιλοξενείται πια στη Vega.",
+                "Nimbus", "hosted_on", "Vega", "negated",
+                "Το Nimbus δεν φιλοξενείται πια στη Vega.", "hosted_on",
+            ),
+            (
+                "Vortex doesn't use Cedar anymore.",
+                "Vortex doesn't use Cedar anymore.",
+                "Vortex", "uses", "Cedar", "negated",
+                "Vortex doesn't use Cedar anymore.", "uses",
+            ),
+            (
+                "Atlas connects to Cedar.",
+                "Atlas connects to Cedar.",
+                "Atlas", "connects_to", "Cedar", "positive",
+                "Atlas connects to Cedar.", "connects_to",
+            ),
+            (
+                "Το Nimbus φιλοξενείται στον Ορίωνα.",
+                "Το Nimbus φιλοξενείται στον Ορίωνα.",
+                "Nimbus", "hosted_on", "Ορίωνας", "positive",
+                "Το Nimbus φιλοξενείται στον Ορίωνα.", "hosted_on",
+            ),
+        )
+        for owner, fact, subj, pred, obj, pol, excerpt, expected_pred in cases:
+            with self.subTest(owner=owner, expected_pred=expected_pred):
+                res = self.curate(
+                    fact, subj, user_text=owner,
+                    relationships=[{"subject": subj, "predicate": pred, "object": obj,
+                                    "polarity": pol, "evidence": excerpt}],
+                )
+                self.assertEqual(res["status"], "added")
+                added = [e for e in self.edges() if e["source_fact_id"] == res["id"]]
+                self.assertEqual(len(added), 1, f"Edge rejected for: {owner}")
+                self.assertEqual((added[0]["predicate"], added[0]["polarity"]), (expected_pred, pol))
+
+    def test_curator_rejects_false_positive_constructions_and_non_assertions(self):
+        cases = (
+            ("Atlas uses Docker to connect to Cedar.", "Atlas", "uses", "Cedar", "positive"),
+            ("Atlas is used by Cedar.", "Atlas", "uses", "Cedar", "positive"),
+            ("Το Atlas χρησιμοποιείται από το Cedar.", "Atlas", "uses", "Cedar", "positive"),
+            ("Vortex is hosted on Orion, not Atlas.", "Vortex", "hosted_on", "Atlas", "positive"),
+            ("Αν το Vortex φιλοξενείται στο Atlas, ενημέρωσέ με.", "Vortex", "hosted_on", "Atlas", "positive"),
+            ("Μήπως το Vortex φιλοξενείται στο Atlas;", "Vortex", "hosted_on", "Atlas", "positive"),
+            ("Το Vega και το Cedar είναι άσχετα.", "Vega", "τροφοδοτεί", "Cedar", "positive"),
+            ("Atlas is fed by Vortex.", "Atlas", "feeds", "Vortex", "positive"),
+        )
+        for owner, subj, pred, obj, pol in cases:
+            with self.subTest(owner=owner, pred=pred):
+                self.curate(
+                    owner, subj, user_text=owner,
+                    relationships=[{"subject": subj, "predicate": pred, "object": obj,
+                                    "polarity": pol, "evidence": owner}],
+                )
+                self.assertEqual(self.edges(), [], f"False positive accepted for: {owner}")
+
+    def test_curator_split_update_retains_existing_parent_edge_without_re_stating_it(self):
+        expiry = (self.now + timedelta(days=5)).isoformat()
+        parent = self.store.add_fact(
+            "Vortex is hosted on Atlas and deploys on Friday.", entity="Vortex", ctx=self.ctx,
+            relationships=[{"predicate": "hosted_on", "object": "Atlas"}],
+            valid_until=expiry, now=self.now,
+        )
+        self.assertEqual(parent["status"], "added")
+        res = self.curate(
+            "", None, action="SPLIT_UPDATE", replaces_id=parent["id"],
+            user_text="Actually Vortex deploys on Monday.",
+            replacement_facts=[
+                {
+                    "content": "Vortex is hosted on Atlas.",
+                    "entity": "Vortex",
+                    "relationships": [
+                        {"predicate": "hosted_on", "object": "Atlas"},
+                        {"predicate": "uses", "object": "Cedar", "evidence": "Actually Vortex deploys on Monday."},
+                    ],
+                },
+                {"content": "Vortex deploys on Monday.", "entity": "Vortex"},
+            ],
+        )
+        self.assertEqual(res["status"], "split_updated", res)
+        active_edges = [e for e in self.edges() if e["status"] == "active"]
+        self.assertEqual(len(active_edges), 1)
+        self.assertEqual((active_edges[0]["source_fact_id"], active_edges[0]["predicate"],
+                          active_edges[0]["object_name"], active_edges[0]["valid_until"]),
+                         (res["new_ids"][0], "hosted_on", "Atlas", expiry))
+
+    def test_enrichment_preserves_fact_id_and_revision_with_unchanged_metadata_and_bridge_followup(self):
+        plain_text = "Vortex is hosted on Atlas."
+        plain = self.curate(plain_text, "Vortex")
+        enriched_plain = self.curate(
+            plain_text, "Vortex", action="UPDATE", replaces_id=plain["id"],
+            memory_type="fact",
+            relationships=[{"predicate": "hosted_on", "object": "Atlas", "evidence": plain_text}],
+        )
+        self.assertEqual((enriched_plain["status"], enriched_plain["id"], enriched_plain["revision"]),
+                         ("updated", plain["id"], 1))
+
+        fu_text = "Nimbus depends on Orion."
+        envelope = {"followup_v1": {
+            "category": "dependency", "status": "pending",
+            "episode_key": "nimbus-orion", "responsibility": "owner",
+        }}
+        tracked = self.curate(fu_text, "Nimbus", structured_value=envelope)
+        self.assertEqual(tracked["status"], "added")
+        enriched_omitted = self.curate(
+            fu_text, "Nimbus", action="UPDATE", replaces_id=tracked["id"],
+            relationships=[{"predicate": "depends_on", "object": "Orion", "evidence": fu_text}],
+        )
+        self.assertEqual((enriched_omitted["status"], enriched_omitted["id"], enriched_omitted["revision"]),
+                         ("updated", tracked["id"], 1))
+        enriched_echoed = self.curate(
+            fu_text, "Nimbus", action="UPDATE", replaces_id=tracked["id"],
+            structured_value=envelope,
+            relationships=[{"predicate": "depends_on", "object": "Orion", "evidence": fu_text}],
+        )
+        self.assertEqual((enriched_echoed["status"], enriched_echoed["id"], enriched_echoed["revision"]),
+                         ("unchanged", tracked["id"], 1))
+        self.assertEqual(len(self.store.history(ctx=self.ctx)), 2)
+
+    def test_merge_preserves_edges_without_trailing_period_and_accepts_curated_clause_edge(self):
+        a = self.store.add_fact(
+            "Vortex is hosted on Atlas", entity="Vortex", ctx=self.ctx,
+            relationships=[{"predicate": "hosted_on", "object": "Atlas"}], now=self.now,
+        )["id"]
+        b = self.store.add_fact(
+            "Vortex uses Cedar", entity="Vortex", ctx=self.ctx, now=self.now,
+        )["id"]
+        merged_text = "Vortex is hosted on Atlas. Vortex uses Cedar."
+        res = self.curate(
+            merged_text, "Vortex", action="MERGE", source_ids=[a, b],
+            user_text="Vortex uses Cedar.",
+            relationships=[{"predicate": "uses", "object": "Cedar", "evidence": "Vortex uses Cedar."}],
+        )
+        self.assertEqual(res["status"], "merged", res)
+        active_edges = sorted((e["predicate"], e["object_name"]) for e in self.edges() if e["status"] == "active")
+        self.assertEqual(active_edges, [("hosted_on", "Atlas"), ("uses", "Cedar")])
+
+    def test_update_fact_with_identical_relationships_is_idempotent_and_rejects_opposite_polarity(self):
+        sentence = "Vortex is hosted on Atlas."
+        first = self.store.add_fact(
+            sentence, entity="Vortex", ctx=self.ctx,
+            relationships=[{"predicate": "hosted_on", "object": "Atlas"}], now=self.now,
+        )
+        same = self.store.update_fact(
+            sentence, entity="Vortex", ctx=self.ctx, replaces_id=first["id"],
+            relationships=[{"predicate": "hosted_on", "object": "Atlas"}], now=self.now,
+        )
+        self.assertEqual((same["status"], same["id"], same["revision"]), ("unchanged", first["id"], 1))
+        conflict = self.store.update_fact(
+            sentence, entity="Vortex", ctx=self.ctx, replaces_id=first["id"],
+            relationships=[{"predicate": "hosted_on", "object": "Atlas", "polarity": "negated"}], now=self.now,
+        )
+        self.assertEqual((conflict["status"], conflict["id"], conflict["revision"]), ("unchanged", first["id"], 1))
+        active = [e for e in self.edges() if e["status"] == "active"]
+        self.assertEqual([(e["predicate"], e["polarity"]) for e in active], [("hosted_on", "positive")])
+        metrics = self.store.get_diagnostics(ctx=self.ctx)["relationship_outcomes"]
+        self.assertGreaterEqual(metrics.get("unchanged", 0), 1)
+        self.assertGreaterEqual(metrics.get("rejected_conflict", 0), 1)
+
+    def test_curated_edges_honor_steered_updates_and_reject_unconfirmed_split_or_merge(self):
+        stmt = "Vortex is hosted on Atlas."
+        judge = Mock(return_value=json.dumps({"ops": [{
+            "action": "ADD", "content": stmt, "entity": "Vortex",
+            "verification_state": "user_confirmed",
+            "relationships": [{"predicate": "hosted_on", "object": "Atlas", "evidence": stmt}],
+        }]}))
+        steered = AstakosCurator(self.store, llm_fn=judge).curate_turn(
+            "Hold on.", "Noted.", ctx=self.ctx, now=self.now, steering_updates=[stmt],
+        )
+        self.assertEqual(steered["results"][0]["status"], "added")
+        self.assertEqual(len(self.edges()), 1)
+
+        a = self.store.add_fact("Nimbus uses Atlas.", entity="Nimbus", ctx=self.ctx,
+                                verification_state="assistant_inferred", now=self.now)["id"]
+        b = self.store.add_fact("Nimbus uses Cedar.", entity="Nimbus", ctx=self.ctx,
+                                verification_state="assistant_inferred", now=self.now)["id"]
+        merged = self.curate(
+            "Nimbus uses Atlas. Nimbus uses Cedar.", "Nimbus", action="MERGE", source_ids=[a, b],
+            user_text="Nimbus uses Cedar.",
+            relationships=[{"predicate": "uses", "object": "Cedar", "evidence": "Nimbus uses Cedar."}],
+        )
+        self.assertEqual(merged["status"], "merged")
+        self.assertEqual(len(self.edges()), 1)
+
+    def test_rejected_writes_do_not_inflate_validated_relationship_metrics(self):
+        first = self.store.add_fact(
+            "Vortex is hosted on Atlas.", entity="Vortex", slot_key="vortex.host", ctx=self.ctx, now=self.now,
+        )
+        self.assertEqual(first["status"], "added")
+        conflict = self.store.add_fact(
+            "Vortex is hosted on Orion.", entity="Vortex", slot_key="vortex.host", ctx=self.ctx,
+            relationships=[{"predicate": "hosted_on", "object": "Orion"}], now=self.now,
+        )
+        self.assertEqual(conflict["status"], "conflict_active_slot")
+        metrics = self.store.get_diagnostics(ctx=self.ctx)["relationship_outcomes"]
+        self.assertEqual(metrics.get("validated", 0), 0)
+        self.assertEqual(metrics.get("persisted", 0), 0)

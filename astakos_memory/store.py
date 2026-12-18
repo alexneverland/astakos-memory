@@ -241,12 +241,65 @@ def _structured_equal(left: Any, right: Any) -> bool:
     return left == right
 
 
-_PREDICATE_ALIASES = {
-    "φιλοξενειται_σε": "hosted_on", "filoxeneitai_se": "hosted_on",
+_GR_LOC_PREPS = frozenset({
+    "σε", "στο", "στη", "στην", "στον", "στα",
+    "se", "sto", "sti", "stin", "ston", "sta",
+})
+_PREDICATE_STEM_ALIASES = {
+    "φιλοξενειται": "hosted_on", "filoxeneitai": "hosted_on",
+    "τρεχει": "runs_on", "trexei": "runs_on", "trechei": "runs_on",
     "χρησιμοποιει": "uses", "xrisimopoiei": "uses", "chrisimopoiei": "uses",
-    "εξαρταται_απο": "depends_on", "exartatai_apo": "depends_on",
+    "εξαρταται": "depends_on", "exartatai": "depends_on",
 }
 _RELATION_FIELDS = ("subject_entity_id", "predicate", "object_entity_id")
+_QUOTE_CHARS = frozenset("\"'`«»“”")
+_NEGATION_TOKENS = frozenset({
+    "not", "no", "never", "isnt", "arent", "wasnt", "werent", "doesnt", "dont", "didnt",
+    "cant", "wont", "δεν", "μην", "οχι", "den", "min", "oxi",
+})
+_REL_AUX_ADVERBS = frozenset({
+    "is", "are", "was", "were", "does", "do", "did", "has", "have", "still", "currently",
+    "now", "also", "always", "actually", "longer", "anymore",
+    "πια", "πλεον", "τωρα", "ακομα", "επισησ", "pia", "pleon", "twra", "tora", "akoma",
+})
+_OBJECT_LEADING_MODIFIERS = frozenset({
+    "the", "a", "an", "ο", "η", "το", "τον", "την", "τη", "τα", "του", "τησ", "των", "τουσ", "τισ",
+    "o", "i", "to", "ton", "tin", "thn", "ta",
+    "project", "gateway", "server", "service", "node", "cluster", "host", "system",
+    "υπηρεσια", "κομβο", "κομβοσ", "εργο", "συστημα",
+})
+_HYPOTHETICAL_OR_QUOTE_CUE_RE = re.compile(
+    r"\b(?:if|whether|suppose|assuming|maybe|perhaps|might|could|would|hypothetically|"
+    r"example|quote|quoted|sample|αν|εαν|μηπωσ|ισωσ|μαλλον|υποθετικα|παραδειγμα|"
+    r"an|ean|mipws|mipos|isws|isos|paradeigma)\b"
+)
+_META_NON_ASSERTION_RE = re.compile(
+    r"\b(?:only an example|just an example|for example|hypothetically|not real|just testing|"
+    r"μονο παραδειγμα|ενα παραδειγμα|υποθετικα|mono paradeigma|ena paradeigma|ypothetika)\b"
+)
+_CORE_PREDICATE_VERBS = {
+    "hosted_on": (frozenset({"hosted"}), frozenset({"on", "in", "at"}),
+                  frozenset({"φιλοξενειται", "filoxeneitai"}), _GR_LOC_PREPS),
+    "runs_on": (frozenset({"runs", "run", "running"}), frozenset({"on"}),
+                frozenset({"τρεχει", "trexei", "trechei"}), _GR_LOC_PREPS),
+    "depends_on": (frozenset({"depends", "depend", "depending"}), frozenset({"on"}),
+                   frozenset({"εξαρταται", "exartatai"}), frozenset({"απο", "apo"})),
+}
+_USES_VERBS = frozenset({"uses", "use", "using", "χρησιμοποιει", "xrisimopoiei", "chrisimopoiei"})
+
+
+def _canonical_predicate(pred: str) -> str:
+    if pred in _PREDICATE_STEM_ALIASES:
+        return _PREDICATE_STEM_ALIASES[pred]
+    head, sep, tail = pred.partition("_")
+    if sep:
+        if head in {"φιλοξενειται", "filoxeneitai"} and tail in _GR_LOC_PREPS:
+            return "hosted_on"
+        if head in {"τρεχει", "trexei", "trechei"} and tail in _GR_LOC_PREPS:
+            return "runs_on"
+        if head in {"εξαρταται", "exartatai"} and tail in {"απο", "apo"}:
+            return "depends_on"
+    return pred
 
 
 def _relationship_key(edge):
@@ -262,30 +315,198 @@ def relationship_mentions(content: str, edge: Mapping[str, Any]) -> bool:
     )
 
 
-_RELATION_ASSERTIONS = {
-    ("hosted_on", "positive"): ("is hosted on", "φιλοξενειται σε", "φιλοξενειται στο", "filoxeneitai se", "filoxeneitai sto"),
-    ("hosted_on", "negated"): ("is not hosted on", "is no longer hosted on", "δεν φιλοξενειται σε",
-                               "δεν φιλοξενειται στο", "den filoxeneitai se", "den filoxeneitai sto"),
-    ("uses", "positive"): ("uses", "χρησιμοποιει", "xrisimopoiei", "chrisimopoiei"),
-    ("uses", "negated"): ("does not use", "no longer uses", "δεν χρησιμοποιει", "den xrisimopoiei"),
-    ("depends_on", "positive"): ("depends on", "εξαρταται απο", "exartatai apo"),
-    ("depends_on", "negated"): ("does not depend on", "δεν εξαρταται απο", "den exartatai apo"),
-    ("runs_on", "positive"): ("runs on",),
-    ("runs_on", "negated"): ("does not run on",),
-}
+def _is_question_text(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped.endswith(("?", "\u037e")):
+        return True
+    return stripped.endswith(";") and any("\u0370" <= ch <= "\u03ff" for ch in stripped)
+
+
+def _entity_token_matches(token: str, entity_token: str) -> bool:
+    if token == entity_token:
+        return True
+    if len(token) >= 5 and len(entity_token) >= 5 and not token.isascii() and not entity_token.isascii():
+        return greek_stem(token) == greek_stem(entity_token)
+    return False
+
+
+def _find_entity_spans(tokens: Sequence[str], entity_tokens: Sequence[str]) -> List[Tuple[int, int]]:
+    width = len(entity_tokens)
+    if not width or width > len(tokens):
+        return []
+    return [
+        (idx, idx + width)
+        for idx in range(len(tokens) - width + 1)
+        if all(_entity_token_matches(tokens[idx + offset], entity_tokens[offset]) for offset in range(width))
+    ]
+
+
+def _english_verb_stem(word: str) -> str:
+    if len(word) >= 5 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) >= 5 and word.endswith("ing"):
+        return word[:-3]
+    if len(word) >= 4 and word.endswith(("es", "ed")):
+        return word[:-2]
+    if len(word) >= 4 and word.endswith(("s", "e")):
+        return word[:-1]
+    return word
+
+
+def _predicate_token_matches(clause_tok: str, pred_tok: str, *, allow_ed: bool) -> bool:
+    if clause_tok == pred_tok:
+        return True
+    if clause_tok.isascii() and pred_tok.isascii() and len(clause_tok) >= 3 and len(pred_tok) >= 3:
+        if clause_tok.endswith("ed") and not allow_ed and not pred_tok.endswith("ed"):
+            return False
+        return _english_verb_stem(clause_tok) == _english_verb_stem(pred_tok)
+    if (not clause_tok.isascii() and not pred_tok.isascii()
+            and len(clause_tok) >= 5 and len(pred_tok) >= 5):
+        return greek_stem(clause_tok) == greek_stem(pred_tok)
+    return False
+
+
+def _core_matches_predicate(core: Tuple[str, ...], predicate: str) -> bool:
+    if not core:
+        return False
+    if predicate == "uses":
+        return len(core) == 1 and core[0] in _USES_VERBS
+    if predicate in _CORE_PREDICATE_VERBS:
+        en_verbs, en_preps, gr_verbs, gr_preps = _CORE_PREDICATE_VERBS[predicate]
+        return len(core) == 2 and (
+            (core[0] in en_verbs and core[1] in en_preps)
+            or (core[0] in gr_verbs and core[1] in gr_preps)
+        )
+    parts = tuple(p for p in predicate.split("_") if p)
+    if not 1 <= len(parts) <= 3 or len(core) != len(parts) or not any(len(p) >= 3 for p in parts):
+        return False
+    allow_ed = predicate.endswith(("_by", "_on", "_in", "_at", "_to"))
+    return all(_predicate_token_matches(c, p, allow_ed=allow_ed) for c, p in zip(core, parts))
+
+
+def _clause_supports_relationship(clause: str, edge: Mapping[str, Any]) -> bool:
+    stripped = " ".join(clause.split())
+    if not stripped or _is_question_text(stripped):
+        return False
+    if stripped[0] in _QUOTE_CHARS or stripped[-1] in _QUOTE_CHARS:
+        return False
+    subj_tokens = folded_tokens(edge["subject_name"])
+    obj_tokens = folded_tokens(edge["object_name"])
+    if not subj_tokens or not obj_tokens or len(subj_tokens) > 6 or len(obj_tokens) > 6:
+        return False
+    cleaned = re.sub(r"(?<=\w)['’](?=\w)", "", fold_greek(stripped))
+    spans = [(m.group(0), m.start(), m.end()) for m in re.finditer(r"[^\W_]+", cleaned)]
+    tokens = [tok for tok, _, _ in spans]
+    subj_spans = _find_entity_spans(tokens, subj_tokens)
+    obj_spans = _find_entity_spans(tokens, obj_tokens)
+    if not subj_spans or not obj_spans:
+        return False
+    pred = edge["predicate"]
+    pol = edge["polarity"]
+    for s_start, s_end in subj_spans:
+        before_text = " ".join(tokens[:s_start])
+        if _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(before_text):
+            continue
+        if pol == "positive" and any(tok in _NEGATION_TOKENS for tok in tokens[max(0, s_start - 3):s_start]):
+            continue
+        for o_start, o_end in obj_spans:
+            if s_end >= o_start:
+                continue
+            gap_raw = cleaned[spans[s_end - 1][2]:spans[o_start][1]]
+            if any(ch in gap_raw for ch in ",;:()\"«»"):
+                continue
+            between = tokens[s_end:o_start]
+            if not 1 <= len(between) <= 6:
+                continue
+            if "by" in between and not pred.endswith("_by"):
+                continue
+            if "απο" in between and pred != "depends_on" and not pred.endswith(("_απο", "_by")):
+                continue
+            has_neg = any(tok in _NEGATION_TOKENS for tok in between)
+            if (pol == "positive" and has_neg) or (pol == "negated" and not has_neg):
+                continue
+            after = tokens[o_end:o_end + 3]
+            if pol == "positive" and after and after[0] in _NEGATION_TOKENS:
+                continue
+            rem = [tok for tok in between if tok not in _NEGATION_TOKENS and tok not in _REL_AUX_ADVERBS]
+            if not rem:
+                continue
+            # Try exact predicate core and up to two trailing object articles/classifiers.
+            for strip_n in range(min(3, len(rem))):
+                if strip_n > 0 and rem[-strip_n] not in _OBJECT_LEADING_MODIFIERS:
+                    break
+                core = tuple(rem[:len(rem) - strip_n] if strip_n else rem)
+                if _core_matches_predicate(core, pred):
+                    return True
+    return False
 
 
 def _supports_relationship(content: str, edge: Mapping[str, Any]) -> bool:
-    """Recognize a whole, simple assertion; abstain on other language forms."""
-    subject, obj = (fold_greek(edge[key]) for key in ("subject_name", "object_name"))
-    if not all(re.fullmatch(r"[a-zα-ω0-9]+(?:[._-][a-zα-ω0-9]+)*", name) for name in (subject, obj)):
+    """Verify a direct, directional, polarity-matched clause assertion in Greek, Greeklish or English."""
+    text = " ".join((content or "").split())
+    if not text:
         return False
-    clause = fold_greek(" ".join(content.split())).removesuffix(".")
-    subjects = (subject, "project " + subject, "το " + subject, "to " + subject)
-    objects = (obj, "gateway " + obj) if edge["predicate"] == "uses" else (obj,)
-    return any(clause == f"{left} {relation} {right}"
-               for relation in _RELATION_ASSERTIONS.get((edge["predicate"], edge["polarity"]), ())
-               for left in subjects for right in objects)
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?\u037e…])\s+|[\r\n]+", text) if s.strip()]
+    for sent in sentences:
+        if _is_question_text(sent) or sent[0] in _QUOTE_CHARS or sent[-1] in _QUOTE_CHARS:
+            continue
+        if _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(fold_greek(sent)):
+            continue
+        for sub in [sent, *(part.strip() for part in re.split(r"[,;]+", sent) if part.strip())]:
+            if _clause_supports_relationship(sub, edge):
+                return True
+    return False
+
+
+def _owner_statement_supports_excerpt(owner_statements: Sequence[str], excerpt: str) -> bool:
+    """Confirm excerpt appears literally in an owner message outside quotes, questions, or non-assertions."""
+    clean_excerpt = " ".join(excerpt.split())
+    if not clean_excerpt or len(excerpt) > 360:
+        return False
+    if clean_excerpt[0] in _QUOTE_CHARS or clean_excerpt[-1] in _QUOTE_CHARS or _is_question_text(clean_excerpt):
+        return False
+    if _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(fold_greek(clean_excerpt)):
+        return False
+    for raw_stmt in owner_statements:
+        if not isinstance(raw_stmt, str) or not raw_stmt.strip():
+            continue
+        stmt = " ".join(raw_stmt.split())
+        if _META_NON_ASSERTION_RE.search(fold_greek(stmt)):
+            continue
+        search_from = 0
+        while True:
+            pos = stmt.find(clean_excerpt, search_from)
+            if pos == -1:
+                break
+            search_from = pos + 1
+            end = pos + len(clean_excerpt)
+            if (pos > 0 and stmt[pos - 1].isalnum()) or (end < len(stmt) and stmt[end].isalnum()):
+                continue
+            left_trimmed = stmt[:pos].rstrip()
+            right_trimmed = stmt[end:].lstrip()
+            if (left_trimmed and left_trimmed[-1] in _QUOTE_CHARS) or (right_trimmed and right_trimmed[0] in _QUOTE_CHARS):
+                continue
+            if stmt[:pos].count('"') % 2 == 1:
+                continue
+            sent_start = 0
+            for idx in range(pos - 1, -1, -1):
+                if stmt[idx] in ".!?\u037e\n":
+                    sent_start = idx + 1
+                    break
+            sent_end = len(stmt)
+            for idx in range(end, len(stmt)):
+                if stmt[idx] in ".!?\u037e\n" or (stmt[idx] == ";" and any("\u0370" <= c <= "\u03ff" for c in stmt[sent_start:idx + 1])):
+                    sent_end = idx + 1
+                    break
+            enclosing = stmt[sent_start:sent_end].strip()
+            if _is_question_text(enclosing):
+                continue
+            if _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(fold_greek(stmt[sent_start:pos])):
+                continue
+            return True
+    return False
 
 
 def _normalize_relationships(
@@ -294,7 +515,8 @@ def _normalize_relationships(
     fallback_subject: str = "",
     diagnostics: Optional[Counter] = None,
     supporting_text: Optional[str] = None,
-    owner_statement: Optional[str] = None,
+    owner_statement: Optional[Any] = None,
+    retained_edges: Optional[Set[Tuple[Tuple[str, str, str], str]]] = None,
 ) -> List[Dict[str, Any]]:
     counts = diagnostics if diagnostics is not None else Counter()
     if raw_rels is None:
@@ -305,8 +527,17 @@ def _normalize_relationships(
     counts["proposed"] += len(raw_rels)
     if len(raw_rels) > 16:
         counts["rejected_limit"] += len(raw_rels) - 16
+    owner_statements: Optional[Tuple[str, ...]] = None
+    if owner_statement is not None:
+        if isinstance(owner_statement, str):
+            owner_statements = (owner_statement,) if owner_statement.strip() else ()
+        elif isinstance(owner_statement, (list, tuple)):
+            owner_statements = tuple(s for s in owner_statement if isinstance(s, str) and s.strip())
+        else:
+            owner_statements = ()
     out = {}
     conflicted = set()
+    evidenced_keys: Set[Tuple[str, str, str]] = set()
     for item in raw_rels[:16]:
         if not isinstance(item, dict):
             counts["rejected_shape"] += 1
@@ -340,36 +571,50 @@ def _normalize_relationships(
             continue
         edge = {
             "subject_name": subj, "subject_entity_id": sid,
-            "predicate": _PREDICATE_ALIASES.get(pred, pred),
+            "predicate": _canonical_predicate(pred),
             "object_name": obj, "object_entity_id": oid,
             "polarity": pol,
             "confidence": float(conf),
         }
-        if owner_statement is not None:
+        key = _relationship_key(edge)
+        is_retained = retained_edges is not None and (key, pol) in retained_edges
+        passed_owner_evidence = False
+        if is_retained:
+            if supporting_text is not None and (
+                not relationship_mentions(supporting_text, edge)
+                or (pol == "positive" and extract_comparison_signals(supporting_text)["negated"]
+                    and not _supports_relationship(supporting_text, edge))
+            ):
+                counts["rejected_evidence"] += 1
+                continue
+        elif owner_statements is not None:
             excerpt = item.get("evidence")
-            if (not isinstance(excerpt, str) or not 0 < len(excerpt) <= 360
-                    or excerpt != owner_statement.strip()
+            if (not isinstance(excerpt, str)
+                    or not _owner_statement_supports_excerpt(owner_statements, excerpt)
                     or not _supports_relationship(excerpt, edge)
                     or supporting_text is None or not _supports_relationship(supporting_text, edge)):
                 counts["rejected_evidence"] += 1
                 continue
+            passed_owner_evidence = True
         elif supporting_text is not None and not relationship_mentions(supporting_text, edge):
             counts["rejected_evidence"] += 1
             continue
-        key = _relationship_key(edge)
         if key in conflicted:
             counts["rejected_conflict"] += 1
         elif key not in out:
             out[key] = edge
+            if passed_owner_evidence:
+                evidenced_keys.add(key)
         elif out[key]["polarity"] != pol:
             del out[key]
+            evidenced_keys.discard(key)
             conflicted.add(key)
             counts["rejected_conflict"] += 2
         else:
             counts["unchanged"] += 1
     counts["validated"] += len(out)
-    if owner_statement is not None:
-        counts["evidence_validated"] += len(out)
+    if evidenced_keys:
+        counts["evidence_validated"] += len(evidenced_keys)
     return list(out.values())
 
 
@@ -1200,7 +1445,6 @@ class AstakosStore:
         )
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
-            self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
             clause, params = sql_read_filter(eff_ctx, alias="")
             rows = conn.execute(
                 f"SELECT * FROM facts WHERE status = 'active' AND {clause}",
@@ -1275,8 +1519,14 @@ class AstakosStore:
                         )
                         self._log(conn, "UPDATE", profile_id=eff_ctx.profile_id, session_id=eff_sid,
                                   target_id=old["id"], reason="tightened_expiry", source=source, ts=now_iso)
+                        self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
+                        if rel_list:
+                            self._record_relationship_counts(
+                                conn, eff_ctx.profile_id, now_iso, {"duplicate_add": len(rel_list)},
+                            )
                         return {"status": "updated", "id": old["id"]}
                     self._log(conn, "NOOP_DEDUP", profile_id=eff_ctx.profile_id, session_id=eff_sid, target_id=old["id"], slot_key=slot_key or old["slot_key"], reason="exact_match", source=source, ts=now_iso)
+                    self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
                     if rel_list:
                         self._record_relationship_counts(
                             conn, eff_ctx.profile_id, now_iso, {"duplicate_add": len(rel_list)},
@@ -1292,8 +1542,14 @@ class AstakosStore:
                     clean, old["content"], new_memory_type=mtype, new_relation_type=relation_type, new_state_markers=state_markers
                 ):
                     self._log(conn, "NOOP_DEDUP", profile_id=eff_ctx.profile_id, session_id=eff_sid, target_id=old["id"], slot_key=slot_key or old["slot_key"], reason=f"semantic_dup(sim={sim:.3f})", source=source, ts=now_iso)
+                    self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
+                    if rel_list:
+                        self._record_relationship_counts(
+                            conn, eff_ctx.profile_id, now_iso, {"duplicate_add": len(rel_list)},
+                        )
                     return {"status": "noop_duplicate", "id": old["id"]}
 
+            self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
             for expired_id in expired_slot_ids:
                 conn.execute(
                     "UPDATE facts SET status = 'archived', updated_at = ? WHERE id = ?",
@@ -1381,12 +1637,18 @@ class AstakosStore:
 
     def enrich_relationships(
         self, fact_id: str, expected_revision: int, relationships: Any, *,
-        ctx: AccessContext, evidence: str, now: Optional[datetime] = None,
+        ctx: AccessContext, evidence: Any, now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """Append corroborated edges to an exact current owner fact without replacing it."""
         if not ctx.is_primary_context or not ctx.user_id or type(expected_revision) is not int or expected_revision < 1:
             return {"status": "rejected", "reason": "relationship_enrichment_requires_owner_and_revision"}
-        if not isinstance(evidence, str) or not evidence.strip():
+        if isinstance(evidence, str):
+            has_evidence = bool(evidence.strip())
+        elif isinstance(evidence, (list, tuple)):
+            has_evidence = any(isinstance(item, str) and item.strip() for item in evidence)
+        else:
+            has_evidence = False
+        if not has_evidence:
             return {"status": "rejected", "reason": "relationship_enrichment_requires_evidence"}
         now_iso = _utc_now(now)
 
@@ -1781,35 +2043,17 @@ class AstakosStore:
             eff_imp = max(0.0, min(1.0, float(primary["importance"] if importance is None else importance)))
             eff_conf = max(0.0, min(1.0, float(primary.get("confidence", 0.9) if confidence is None else confidence)))
             eff_markers = list(primary["state_markers"] if state_markers is None else state_markers)
+            eff_owner = primary["owner_user_id"]
+            if not eff_owner and eff_vis != primary["visibility"]:
+                return {"status": "rejected", "reason": "ownerless_fact_scope_change_denied"}
+            eff_sid = str(primary.get("session_id") or eff_ctx.session_id or "")
             rel_counts = Counter()
             eff_rels = _normalize_relationships(
                 relationships, fallback_subject=eff_entity, diagnostics=rel_counts,
                 supporting_text=clean, owner_statement=relationship_evidence,
             )
-            self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
-            if (primary["content_folded"] == folded and primary["valid_until"] == eff_until
-                and primary["memory_type"] == eff_mtype and _structured_equal(old_struct, eff_struct)
-                and eff_vis == primary["visibility"] and eff_ch == primary["applicable_channel"]
-                and (eff_entity, eff_attr, eff_domain, eff_slot) == tuple(primary[k] for k in ("entity", "attribute", "domain", "slot_key"))
-                and eff_imp == primary["importance"] and eff_conf == primary["confidence"]
-                and vstate == primary["verification_state"] and eff_relation == primary["relation_type"]
-                and eff_markers == primary["state_markers"] and not aliases and not eff_rels):
-                self._log(conn, "NOOP_UNCHANGED", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=primary["id"], slot_key=eff_slot, reason="identical_value", source=source, ts=now_iso)
-                return {"status": "unchanged", "id": primary["id"], "revision": primary["revision"]}
-            # A correction is logged with its actual writer, but must not erase
-            # the explicit tool-scoped origin used by shared owner capture.
-            eff_provenance_source = provenance_source
-            if (source == "curator" and eff_ch and eff_ch == primary.get("applicable_channel")
-                    and primary.get("provenance_source") in {"tool", "document"}):
-                eff_provenance_source = primary["provenance_source"]
-            eff_owner = primary["owner_user_id"]
-            if not eff_owner and eff_vis != primary["visibility"]:
-                return {"status": "rejected", "reason": "ownerless_fact_scope_change_denied"}
-            eff_sid = str(primary.get("session_id") or eff_ctx.session_id or "")
-            next_rev = max(int(t.get("revision") or 1) for t in targets) + 1
-            new_id = uuid4().hex
-            superseded_ids = [t["id"] for t in targets]
-
+            inherited: List[Dict[str, Any]] = []
+            added_rels = eff_rels
             if (clean == primary["content"] and canonical_entity_id(eff_entity) == primary["entity_id"]
                     and eff_vis == primary["visibility"] and eff_ch == primary["applicable_channel"]):
                 clause, params = sql_retrieval_filter(eff_ctx, alias="")
@@ -1820,8 +2064,38 @@ class AstakosStore:
                 ) if row["visibility"] == primary["visibility"] and row["owner_user_id"] == eff_owner
                     and row["applicable_channel"] == primary["applicable_channel"]
                     and (row["visibility"] != "session" or row["session_id"] == eff_sid)]
-                inherited_keys = {_relationship_key(edge) for edge in inherited}
-                eff_rels = inherited + [edge for edge in eff_rels if _relationship_key(edge) not in inherited_keys]
+                existing_pols: Dict[Tuple[str, str, str], Set[str]] = {}
+                for edge in inherited:
+                    existing_pols.setdefault(_relationship_key(edge), set()).add(edge["polarity"])
+                added_rels = []
+                for edge in eff_rels:
+                    key = _relationship_key(edge)
+                    if key in existing_pols:
+                        same_pol = existing_pols[key] == {edge["polarity"]}
+                        rel_counts["unchanged" if same_pol else "rejected_conflict"] += 1
+                    else:
+                        added_rels.append(edge)
+            if (primary["content_folded"] == folded and primary["valid_until"] == eff_until
+                and primary["memory_type"] == eff_mtype and _structured_equal(old_struct, eff_struct)
+                and eff_vis == primary["visibility"] and eff_ch == primary["applicable_channel"]
+                and (eff_entity, eff_attr, eff_domain, eff_slot) == tuple(primary[k] for k in ("entity", "attribute", "domain", "slot_key"))
+                and eff_imp == primary["importance"] and eff_conf == primary["confidence"]
+                and vstate == primary["verification_state"] and eff_relation == primary["relation_type"]
+                and eff_markers == primary["state_markers"] and not aliases and not added_rels):
+                self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
+                self._log(conn, "NOOP_UNCHANGED", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=primary["id"], slot_key=eff_slot, reason="identical_value", source=source, ts=now_iso)
+                return {"status": "unchanged", "id": primary["id"], "revision": primary["revision"]}
+            self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
+            # A correction is logged with its actual writer, but must not erase
+            # the explicit tool-scoped origin used by shared owner capture.
+            eff_provenance_source = provenance_source
+            if (source == "curator" and eff_ch and eff_ch == primary.get("applicable_channel")
+                    and primary.get("provenance_source") in {"tool", "document"}):
+                eff_provenance_source = primary["provenance_source"]
+            next_rev = max(int(t.get("revision") or 1) for t in targets) + 1
+            new_id = uuid4().hex
+            superseded_ids = [t["id"] for t in targets]
+            eff_rels = inherited + added_rels
 
             # Supersede old target(s) FIRST so unique single-slot partial index stays satisfied
             for old_id in superseded_ids:
@@ -2299,15 +2573,24 @@ class AstakosStore:
                 "AND status = 'active' AND interval_is_current(valid_from, valid_until, ?)",
                 (replaces_id, eff_ctx.profile_id, now_iso),
             ).fetchall()
+            prior_keys = {(_relationship_key(row), row["polarity"]) for row in live_edges}
             counts = Counter()
-            child_edges = [
-                _normalize_relationships(item.get("relationships"),
-                                         fallback_subject=str(item.get("entity") or parent["entity"]),
-                                         diagnostics=counts, supporting_text=clean,
-                                         owner_statement=relationship_evidence)
-                for item, clean, *_ in prepared
-            ]
-            self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, counts)
+            child_edges = []
+            for item, clean, *_ in prepared:
+                child_vstate = str(
+                    item.get("verification_state") or parent.get("verification_state") or "user_confirmed"
+                ).strip().lower()
+                child_evidence = (
+                    None if relationship_evidence is None
+                    else (relationship_evidence if child_vstate in {"user_confirmed", "verified"} else "")
+                )
+                child_edges.append(_normalize_relationships(
+                    item.get("relationships"),
+                    fallback_subject=str(item.get("entity") or parent["entity"]),
+                    diagnostics=counts, supporting_text=clean,
+                    owner_statement=child_evidence,
+                    retained_edges=prior_keys if prior_keys else None,
+                ))
             if live_edges:
                 for prior in live_edges:
                     assigned = [edge for edges in child_edges for edge in edges
@@ -2317,6 +2600,7 @@ class AstakosStore:
                         return {"status": "rejected", "reason": "split_requires_relationship_assignment"}
                     if assigned and assigned[0]["polarity"] == prior["polarity"]:
                         assigned[0]["valid_until"] = prior["valid_until"]
+            self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, counts)
 
             next_rev = int(parent.get("revision") or 1) + 1
             new_ids = [uuid4().hex for _ in prepared]
@@ -2574,15 +2858,21 @@ class AstakosStore:
                 (*valid_ids, now_iso, *rel_params),
             ).fetchall()
             # Only carry evidence whose original assertion appears unchanged
-            # in the merged text. An old entity name by itself proves nothing.
-            sentences = set(re.split(r"(?<=[.!?])\s+", clean))
-            preserved = {f["id"] for f in sources if f["content"] in sentences}
+            # in the merged text (ignoring trailing sentence punctuation).
+            def _norm_sentence(text: str) -> str:
+                return " ".join(text.split()).rstrip(".!?;\u037e")
+
+            sentences = {_norm_sentence(s) for s in re.split(r"(?<=[.!?;…\u037e])\s+|[\r\n]+", clean) if s.strip()}
+            preserved = {f["id"] for f in sources if _norm_sentence(f["content"]) in sentences}
             rel_counts = Counter()
+            merge_evidence = (
+                None if relationship_evidence is None
+                else (relationship_evidence if vstate in {"user_confirmed", "verified"} else "")
+            )
             explicit = _normalize_relationships(
                 relationships, fallback_subject=eff_entity, diagnostics=rel_counts,
-                supporting_text=clean, owner_statement=relationship_evidence,
+                supporting_text=clean, owner_statement=merge_evidence,
             )
-            self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
             rels: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
             for rel in [*(dict(row) for row in inherited_rels if row["source_fact_id"] in preserved), *explicit]:
                 if "visibility" in rel and (
@@ -2598,6 +2888,7 @@ class AstakosStore:
                     return {"status": "rejected", "reason": "conflicting_relationships_in_merge"}
                 if prior is None or rel["confidence"] < prior["confidence"]:
                     rels[key] = rel
+            self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
 
             for old_id in valid_ids:
                 conn.execute(

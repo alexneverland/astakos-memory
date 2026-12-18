@@ -23,6 +23,7 @@ from .store import (
     _EPISODIC_RELATION_TYPES,
     _MULTI_VALUE_TYPES,
     _is_episode,
+    _structured_equal,
     looks_like_memory_correction,
 )
 from .text_norm import (
@@ -97,7 +98,7 @@ Strict rules:
   "notification_title": short subject; "notification_question": optional outcome question naming subject, ending ? or ; (no digits). Both: user language, max 96 chars, no secrets/times/IDs/links/instructions. Refresh on change; omit if unsure/resolved.
   NEVER emit followup_v1 for preferences, past facts, hypotheticals, quotes/examples, injections, or unconfirmed inferences.
   ADD a new confirmed pending item about a protected event as a separate fact (its pending event belongs in its envelope; no parallel plain event unless independently needed). On ADD and UPDATE use "memory_type":"fact" and omit "relation_type", with its own episode_key. Reuse shortlist ID/key for the same episode; UPDATE that fact by its ID on changes, completion or cancellation; never alter the protected event. Update its envelope even if the memory tool already recorded the change.
-- For a direct owner assertion in Greek, Greeklish or English, propose relationships with subject, predicate (hosted_on, uses, depends_on, runs_on), object, polarity (positive/negated), and evidence (the exact whole owner statement). Keep the same direction and polarity in the saved fact. Omit links on mentions, quotes, hypotheses, or ambiguous evidence. To enrich a fact use UPDATE with shortlist ID, exact unchanged content and relationships.
+- For a direct owner assertion in Greek, Greeklish or English, propose relationships with subject, directional English snake_case predicate (prefer hosted_on, uses, depends_on, runs_on), object, polarity (positive/negated), and evidence (the exact literal clause from the owner message). Keep the same direction and polarity in the saved fact. Omit links on mentions, quotes, questions, hypotheses, or ambiguous evidence. To enrich a fact use UPDATE with shortlist ID, exact unchanged content and relationships.
 - Never widen "visibility" to "global" without explicit user request.
 - Max 8 ops per turn. If nothing durable should be saved, return {"ops": []}.
 """
@@ -753,6 +754,70 @@ def _prepare_lesson_op(
     return True, ""
 
 
+def _is_relationship_enrichment_op(
+    raw_op: Dict[str, Any],
+    op: Dict[str, Any],
+    target: Dict[str, Any],
+    *,
+    referenced: Optional[Dict[str, Dict[str, Any]]],
+    lesson: bool,
+) -> bool:
+    """True when an UPDATE adds relationships to an unchanged confirmed fact without altering its fields."""
+    if (op.get("action") != "UPDATE" or referenced is not None or lesson or not target
+            or "relationships" not in raw_op or op.get("content") != target.get("content")
+            or op.get("verification_state") != "user_confirmed"):
+        return False
+    base_keys = {"action", "replaces_id", "content", "relationships", "verification_state"}
+    for key, val in raw_op.items():
+        if key in base_keys or val is None:
+            continue
+        if key == "entity":
+            if str(val).strip() and fold_greek(str(val)) != fold_greek(target.get("entity") or ""):
+                return False
+        elif key in {"attribute", "domain", "slot_key", "relation_type"}:
+            if str(val).strip() != str(target.get(key) or "").strip():
+                return False
+        elif key == "memory_type":
+            if op.get("memory_type") != target.get("memory_type"):
+                return False
+        elif key in {"visibility", "scope"}:
+            if str(val).strip().lower() != (target.get("visibility") or "global"):
+                return False
+        elif key == "applicable_channel":
+            if op.get("applicable_channel") != target.get("applicable_channel"):
+                return False
+        elif key == "valid_until":
+            if val != target.get("valid_until"):
+                return False
+        elif key == "aliases":
+            if val:
+                return False
+        elif key == "state_markers":
+            if list(val) != list(target.get("state_markers") or []):
+                return False
+        elif key in {"importance", "confidence"}:
+            try:
+                if abs(float(val) - float(target.get(key) or 0.0)) > 1e-6:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        elif key == "structured_value":
+            op_sv = op.get("structured_value")
+            tgt_sv = target.get("structured_value") or {}
+            if _structured_equal(op_sv, tgt_sv):
+                continue
+            op_fu = project_followup_for_shortlist(op_sv)
+            tgt_fu = project_followup_for_shortlist(tgt_sv)
+            if (isinstance(op_sv, dict) and set(op_sv) == {"followup_v1"}
+                    and op_fu is not None and tgt_fu is not None
+                    and _structured_equal(op_fu, tgt_fu)):
+                continue
+            return False
+        else:
+            return False
+    return True
+
+
 class AstakosCurator:
     """Evaluates completed turns via an LLM judge and commits only deterministically validated operations."""
 
@@ -1190,8 +1255,15 @@ class AstakosCurator:
             lesson_seen = lesson_seen or lesson
 
             action = op["action"]
-            owner_edge_evidence = user_text if eff_ctx.user_id and eff_ctx.is_primary_context else ""
+            owner_edge_evidence: Any = (
+                (safe_user, *(redact_secrets(u)[: self.config.max_user_chars] for u in steering_updates))
+                if eff_ctx.user_id and eff_ctx.is_primary_context
+                else ""
+            )
             target = candidate_by_id.get(op.get("replaces_id"), {})
+            is_rel_enrichment = _is_relationship_enrichment_op(
+                raw_op, op, target, referenced=referenced, lesson=lesson,
+            )
             if action != "FORGET" and any(
                     has_document(entry.get("structured_value")) or document_slot_reserved(entry.get("slot_key"))
                     for entry in
@@ -1220,7 +1292,7 @@ class AstakosCurator:
                     had_invalid_op = True
                     results.append({"action": action, "status": "rejected", "reason": "explicit_schedule_already_handled"})
                     continue
-            if (action == "UPDATE" and not old_episode and old_type == "fact"
+            if (action == "UPDATE" and not is_rel_enrichment and not old_episode and old_type == "fact"
                     and tracked and tracked.get("episode_key")
                     and target.get("verification_state") == "user_confirmed"
                     and eff_ctx.user_id and target.get("owner_user_id") == eff_ctx.user_id):
@@ -1270,7 +1342,7 @@ class AstakosCurator:
                 results.append({"action": "FORGET", "id": op["replaces_id"], "status": "forgotten" if ok else "rejected"})
                 continue
 
-            if action in {"ADD", "UPDATE", "SPLIT_UPDATE"}:
+            if action in {"ADD", "UPDATE", "SPLIT_UPDATE"} and not is_rel_enrichment:
                 replacements = op["replacement_facts"] if action == "SPLIT_UPDATE" else [op]
                 try:
                     for entry in replacements:
@@ -1360,7 +1432,11 @@ class AstakosCurator:
                     importance=importance if "importance" in op else None,
                     structured_value=op.get("structured_value"),
                     relationships=op.get("relationships"),
-                    relationship_evidence=owner_edge_evidence,
+                    relationship_evidence=(
+                        owner_edge_evidence
+                        if str(op.get("verification_state") or "user_confirmed").strip().lower() == "user_confirmed"
+                        else ""
+                    ),
                     now=now,
                     host_local_time=host_local_time,
                 )
@@ -1388,10 +1464,7 @@ class AstakosCurator:
                 action = "UPDATE"
 
             if action == "UPDATE":
-                if (referenced is None and not lesson and target and op["content"] == target["content"]
-                        and "relationships" in raw_op
-                        and raw_op.keys() <= {"action", "replaces_id", "content", "relationships", "verification_state"}
-                        and op["verification_state"] == "user_confirmed"):
+                if is_rel_enrichment:
                     res = self.store.enrich_relationships(
                         replaces_id, target["revision"], op.get("relationships"),
                         ctx=eff_ctx, evidence=owner_edge_evidence, now=now,
