@@ -58,6 +58,12 @@ includes the actual supporting facts and the terminal fact as related evidence,
 not a new inferred assertion. No new graph, schema, runtime dependency, or LLM
 call. The ordinary recall path and explicit history are not replaced.
 
+The curator can emit directed relationships from the current owner's explicit
+assertions. New proposals must name both endpoints in the saved fact and the
+owner's message. Predicate normalization and edge validation happen before
+persistence. Invalid optional edge metadata leaves the fact write intact.
+See [relationship lifecycle and rollout](RELATIONSHIP-LIFECYCLE.md).
+
 Synthetic reproducible evaluation: scripts/benchmark_two_hop.py, run against
 each checkout using --repo and an existing --cache-dir. It is not a universal
 accuracy benchmark. The initial evaluation also exposed a one-hop miss already

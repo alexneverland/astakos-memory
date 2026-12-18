@@ -150,9 +150,9 @@ class SplitMergeLineageTests(unittest.TestCase):
                                                       ctx=self.ctx, now=self.now)
                 self.assertEqual(single.get("reason"), "secret_detected")
 
-    def test_merge_keeps_complementary_fields_and_source_evidence(self):
+    def test_merge_keeps_complementary_fields_and_only_supported_edges(self):
         a = self.store.add_fact(
-            "Aster Observatory stores plate scans.", entity="Aster Observatory", aliases=["Plate Annex"],
+            "Aster Observatory stores plate scans at Nimbus Archive.", entity="Aster Observatory", aliases=["Plate Annex"],
             structured_value={"storage": {"scans": "tiff"}}, state_markers=["catalogued"],
             verification_state="verified", confidence=0.82, provenance_source="catalog", provenance_ref="record-34",
             relationships=[{"predicate": "archives_at", "object": "Nimbus Archive", "confidence": 0.79}],
@@ -164,7 +164,8 @@ class SplitMergeLineageTests(unittest.TestCase):
             verification_state="assistant_inferred", confidence=0.61, provenance_source="survey", provenance_ref="survey-7",
             relationships=[{"predicate": "maintained_by", "object": "Fern Society"}], now=self.now,
         )["id"]
-        result = self.store.merge_facts([b, a], "Aster Observatory stores scans and field notes.", ctx=self.ctx,
+        result = self.store.merge_facts([b, a], "Aster Observatory stores plate scans at Nimbus Archive. "
+                                        "Aster Observatory keeps bound notes.", ctx=self.ctx,
                                         aliases=["Aster Site"], now=self.now)
         self.assertEqual(result["status"], "merged")
         merged, = self.store.list_active(ctx=self.ctx, now=self.now)
@@ -183,7 +184,7 @@ class SplitMergeLineageTests(unittest.TestCase):
         rows = self.store._conn.execute("SELECT source_fact_id, predicate, status FROM entity_relationships").fetchall()
         self.assertEqual({(r["source_fact_id"], r["predicate"], r["status"]) for r in rows}, {
             (a, "archives_at", "superseded"), (b, "maintained_by", "superseded"),
-            (merged["id"], "archives_at", "active"), (merged["id"], "maintained_by", "active"),
+            (merged["id"], "archives_at", "active"),
         })
 
     def test_merge_compatibility_is_not_granted_by_output_label(self):

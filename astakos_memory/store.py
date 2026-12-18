@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -241,40 +241,106 @@ def _structured_equal(left: Any, right: Any) -> bool:
     return left == right
 
 
+_PREDICATE_ALIASES = {
+    "φιλοξενειται_σε": "hosted_on", "filoxeneitai_se": "hosted_on",
+    "χρησιμοποιει": "uses", "xrisimopoiei": "uses", "chrisimopoiei": "uses",
+    "εξαρταται_απο": "depends_on", "exartatai_apo": "depends_on",
+}
+_RELATION_FIELDS = ("subject_entity_id", "predicate", "object_entity_id")
+
+
+def _relationship_key(edge):
+    return tuple(edge[field] for field in _RELATION_FIELDS)
+
+
+def relationship_mentions(content: str, edge: Mapping[str, Any]) -> bool:
+    """Check that the two named endpoints occur in the supporting text."""
+    words = " " + " ".join(folded_tokens(content)) + " "
+    return all(
+        " " + " ".join(tokens) + " " in words
+        for tokens in (folded_tokens(edge["subject_name"]), folded_tokens(edge["object_name"]))
+    )
+
+
+def _supports_relationship(content: str, edge: Mapping[str, Any]) -> bool:
+    return any(
+        relationship_mentions(clause, edge)
+        and (edge["polarity"] == "negated" or not extract_comparison_signals(clause)["negated"])
+        for clause in re.split(r"(?<=[.!?;…])\s+|[\r\n]+", content)
+    )
+
+
 def _normalize_relationships(
     raw_rels: Optional[Sequence[Dict[str, Any]]],
     *,
     fallback_subject: str = "",
+    diagnostics: Optional[Counter] = None,
+    evidence: Sequence[str] = (),
 ) -> List[Dict[str, Any]]:
-    if not raw_rels:
+    counts = diagnostics if diagnostics is not None else Counter()
+    if raw_rels is None:
         return []
-    out: List[Dict[str, Any]] = []
-    for item in raw_rels:
+    if not isinstance(raw_rels, (list, tuple)):
+        counts.update({"proposed": 1, "rejected_shape": 1})
+        return []
+    counts["proposed"] += len(raw_rels)
+    if len(raw_rels) > 16:
+        counts["rejected_limit"] += len(raw_rels) - 16
+    out = {}
+    conflicted = set()
+    for item in raw_rels[:16]:
         if not isinstance(item, dict):
+            counts["rejected_shape"] += 1
             continue
-        subj = " ".join(str(item.get("subject") or item.get("subject_name") or fallback_subject or "").split())
-        pred = re.sub(r"[^a-z0-9_]+", "_", fold_greek(str(item.get("predicate") or "")).replace(" ", "_")).strip("_")
-        obj = " ".join(str(item.get("object") or item.get("object_name") or "").split())
-        pol = str(item.get("polarity") or "positive").strip().lower()
-        if pol not in {"positive", "negated"}:
-            pol = "positive"
-        if not subj or not pred or not obj:
+        if payload_contains_secret(item):
+            counts["rejected_secret"] += 1
             continue
-        if canonical_entity_id(subj) == canonical_entity_id(obj):
+        if set(item) - {
+            "subject", "subject_name", "predicate", "object", "object_name", "polarity", "confidence",
+        }:
+            counts["rejected_shape"] += 1
             continue
-        if contains_secret(subj) or contains_secret(obj):
+        subj = item.get("subject", item.get("subject_name", fallback_subject))
+        obj = item.get("object", item.get("object_name"))
+        raw_pred = item.get("predicate")
+        pol = item.get("polarity", "positive")
+        conf = item.get("confidence", 0.9)
+        if (not all(isinstance(value, str) and 0 < len(value) <= 120 for value in (subj, obj, raw_pred))
+                or pol not in ("positive", "negated")
+                or type(conf) not in (int, float) or not 0 < conf <= 1):
+            counts["rejected_value"] += 1
             continue
-        conf = max(0.0, min(1.0, float(item.get("confidence", 0.9))))
-        out.append({
-            "subject_name": subj[:120],
-            "subject_entity_id": canonical_entity_id(subj),
-            "predicate": pred[:64],
-            "object_name": obj[:120],
-            "object_entity_id": canonical_entity_id(obj),
+        subj, obj = " ".join(subj.split()), " ".join(obj.split())
+        pred = re.sub(r"[ _-]+", "_", fold_greek(raw_pred).strip())
+        sid, oid = canonical_entity_id(subj), canonical_entity_id(obj)
+        if (not sid or not oid or sid == oid or not folded_tokens(subj) or not folded_tokens(obj)
+                or not re.fullmatch(r"[a-zα-ω][a-zα-ω0-9]*(?:_[a-zα-ω0-9]+)*", pred)
+                or len(pred) > 64):
+            counts["rejected_identity"] += 1
+            continue
+        edge = {
+            "subject_name": subj, "subject_entity_id": sid,
+            "predicate": _PREDICATE_ALIASES.get(pred, pred),
+            "object_name": obj, "object_entity_id": oid,
             "polarity": pol,
-            "confidence": conf,
-        })
-    return out
+            "confidence": float(conf),
+        }
+        if any(not _supports_relationship(content, edge) for content in evidence):
+            counts["rejected_evidence"] += 1
+            continue
+        key = _relationship_key(edge)
+        if key in conflicted:
+            counts["rejected_conflict"] += 1
+        elif key not in out:
+            out[key] = edge
+        elif out[key]["polarity"] != pol:
+            del out[key]
+            conflicted.add(key)
+            counts["rejected_conflict"] += 2
+        else:
+            counts["unchanged"] += 1
+    counts["validated"] += len(out)
+    return list(out.values())
 
 
 def _overlay_split_fields(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
@@ -806,6 +872,13 @@ class AstakosStore:
         )
 
     @staticmethod
+    def _record_relationship_counts(conn, profile_id, now_iso, counts):
+        conn.executemany(
+            "INSERT INTO curator_metrics (ts, profile_id, outcome, ops_applied) VALUES (?, ?, ?, ?)",
+            [(now_iso, profile_id, "relationship:" + key, count) for key, count in counts.items() if count],
+        )
+
+    @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         d = dict(row)
         blob = d.pop("embedding", None)
@@ -936,6 +1009,8 @@ class AstakosStore:
                     now_iso,
                 ),
             )
+        if relationships:
+            self._record_relationship_counts(conn, profile_id, now_iso, {"persisted": len(relationships)})
         return eid
 
     @staticmethod
@@ -949,11 +1024,14 @@ class AstakosStore:
         if not fact_ids:
             return
         ph = ",".join("?" for _ in fact_ids)
-        conn.execute(
-            f"UPDATE entity_relationships SET status = ?, valid_until = COALESCE(valid_until, ?), updated_at = ? "
-            f"WHERE source_fact_id IN ({ph}) AND status = 'active'",
-            (new_status, now_iso, now_iso, *fact_ids),
-        )
+        affected = conn.execute(
+            f"UPDATE entity_relationships SET status = ?, valid_until = "
+            f"CASE WHEN expiry_is_current(valid_until, ?) THEN ? ELSE valid_until END, updated_at = ? "
+            f"WHERE source_fact_id IN ({ph}) AND status = 'active' RETURNING profile_id",
+            (new_status, now_iso, now_iso, now_iso, *fact_ids),
+        ).fetchall()
+        for profile_id, count in Counter(row[0] for row in affected).items():
+            AstakosStore._record_relationship_counts(conn, profile_id, now_iso, {new_status: count})
 
     def add_fact(
         self,
@@ -982,6 +1060,7 @@ class AstakosStore:
         relation_type: str = "",
         state_markers: Sequence[str] = (),
         relationships: Sequence[Dict[str, Any]] = (),
+        relationship_evidence: Optional[str] = None,
         source: str = "curator",
         now: Optional[datetime] = None,
         host_local_time: bool = False,
@@ -1073,7 +1152,11 @@ class AstakosStore:
         conf = max(0.0, min(1.0, float(confidence)))
         folded = fold_greek(clean)
         now_iso = _utc_now(now)
-        rel_list = _normalize_relationships(relationships, fallback_subject=entity)
+        rel_counts = Counter()
+        rel_list = _normalize_relationships(
+            relationships, fallback_subject=entity, diagnostics=rel_counts,
+            evidence=() if relationship_evidence is None else (clean, relationship_evidence),
+        )
         vec_bytes, emb_model = self._embed_text(clean)
         vec = np.frombuffer(vec_bytes, dtype=np.float32)
         slot_key = slot_key.strip()
@@ -1086,6 +1169,7 @@ class AstakosStore:
         )
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
             clause, params = sql_read_filter(eff_ctx, alias="")
             rows = conn.execute(
                 f"SELECT * FROM facts WHERE status = 'active' AND {clause}",
@@ -1162,7 +1246,12 @@ class AstakosStore:
                                   target_id=old["id"], reason="tightened_expiry", source=source, ts=now_iso)
                         return {"status": "updated", "id": old["id"]}
                     self._log(conn, "NOOP_DEDUP", profile_id=eff_ctx.profile_id, session_id=eff_sid, target_id=old["id"], slot_key=slot_key or old["slot_key"], reason="exact_match", source=source, ts=now_iso)
-                    return {"status": "noop_duplicate", "id": old["id"]}
+                    if rel_list:
+                        self._record_relationship_counts(
+                            conn, eff_ctx.profile_id, now_iso, {"duplicate_add": len(rel_list)},
+                        )
+                    return {"status": "noop_duplicate", "id": old["id"],
+                            **({"relationship_status": "requires_revision_fenced_update"} if rel_list else {})}
 
                 # Guard against collapsing numbers/ports/times/dates/polarity changes!
                 conflict = _signals_conflict(clean, old["content"], struct_val, old.get("structured_value") or {})
@@ -1259,6 +1348,70 @@ class AstakosStore:
             return None
         return self._row_to_dict(row)
 
+    def enrich_relationships(
+        self, fact_id: str, expected_revision: int, relationships: Any, *,
+        ctx: AccessContext, evidence: str, now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Append corroborated edges to an exact current owner fact without replacing it."""
+        if not ctx.is_primary_context or not ctx.user_id or type(expected_revision) is not int or expected_revision < 1:
+            return {"status": "rejected", "reason": "relationship_enrichment_requires_owner_and_revision"}
+        now_iso = _utc_now(now)
+
+        def write(conn):
+            clause, params = sql_retrieval_filter(ctx, alias="")
+            row = conn.execute(
+                f"SELECT * FROM facts WHERE id = ? AND status = 'active' "
+                f"AND interval_is_current(valid_from, valid_until, ?) AND {clause}",
+                (fact_id, now_iso, *params),
+            ).fetchone()
+            if row is None:
+                return {"status": "rejected", "reason": "target_not_found_or_unauthorized"}
+            fact = self._row_to_dict(row)
+            if (fact["owner_user_id"] != ctx.user_id or not can_mutate_target(ctx, fact)[0]
+                    or fact["verification_state"] != "user_confirmed"
+                    or is_reserved_lesson_write(fact["attribute"], fact["slot_key"])
+                    or has_document(fact["structured_value"]) or document_slot_reserved(fact["slot_key"])):
+                return {"status": "rejected", "reason": "relationship_enrichment_target_denied"}
+            if fact["revision"] != expected_revision:
+                return {"status": "rejected", "reason": "stale_revision"}
+            counts = Counter()
+            proposed = _normalize_relationships(relationships, fallback_subject=fact["entity"],
+                                               diagnostics=counts, evidence=(fact["content"], evidence))
+            existing = {}
+            for edge in conn.execute(
+                "SELECT * FROM entity_relationships WHERE source_fact_id = ? AND status = 'active' "
+                "AND interval_is_current(valid_from, valid_until, ?)",
+                (fact_id, now_iso),
+            ):
+                existing.setdefault(_relationship_key(edge), set()).add(edge["polarity"])
+            new_edges = []
+            for edge in proposed:
+                key = _relationship_key(edge)
+                if key in existing:
+                    same = existing[key] == {edge["polarity"]}
+                    counts["unchanged" if same else "rejected_conflict"] += 1
+                elif len(existing) + len(new_edges) >= 16:
+                    counts["rejected_limit"] += 1
+                else:
+                    new_edges.append(edge)
+            self._record_relationship_counts(conn, ctx.profile_id, now_iso, counts)
+            if not new_edges:
+                return {"status": "unchanged", "id": fact_id, "revision": expected_revision}
+            # The fact revision identifies its content and lifecycle for
+            # Bridge receipts. An additive edge has its own validity interval.
+            self._upsert_entity_and_rels(
+                conn, profile_id=ctx.profile_id, entity=fact["entity"], aliases=(), fact_id=fact_id,
+                relationships=new_edges, visibility=fact["visibility"], session_id=fact["session_id"],
+                owner_user_id=fact["owner_user_id"], applicable_channel=fact["applicable_channel"],
+                valid_from=now_iso, valid_until=fact["valid_until"], now_iso=now_iso,
+            )
+            self._log(conn, "RELATIONSHIP_ENRICHMENT", profile_id=ctx.profile_id,
+                      session_id=ctx.session_id, target_id=fact_id, ts=now_iso)
+            return {"status": "updated", "id": fact_id, "revision": expected_revision,
+                    "relationships_added": len(new_edges)}
+
+        return self._write_tx("enrich_relationships", write)
+
     def update_fact(
         self,
         content: str,
@@ -1292,6 +1445,7 @@ class AstakosStore:
         relation_type: str = "",
         state_markers: Optional[Sequence[str]] = None,
         relationships: Optional[Sequence[Dict[str, Any]]] = None,
+        relationship_evidence: Optional[str] = None,
         source: str = "curator",
         now: Optional[datetime] = None,
         host_local_time: bool = False,
@@ -1362,7 +1516,6 @@ class AstakosStore:
         vstate = str(verification_state or "user_confirmed").strip().lower()
         if vstate not in VERIFICATION_STATES:
             vstate = "user_confirmed"
-        rel_list = _normalize_relationships(relationships, fallback_subject=entity)
         slot_versions = expected_slot_versions
         if not replaces_id and slot_key and slot_versions is None:
             slot_versions = self._active_slot_versions(eff_ctx, now=now, slot_key=slot_key)
@@ -1593,13 +1746,19 @@ class AstakosStore:
             eff_imp = max(0.0, min(1.0, float(primary["importance"] if importance is None else importance)))
             eff_conf = max(0.0, min(1.0, float(primary.get("confidence", 0.9) if confidence is None else confidence)))
             eff_markers = list(primary["state_markers"] if state_markers is None else state_markers)
+            rel_counts = Counter()
+            eff_rels = _normalize_relationships(
+                relationships, fallback_subject=eff_entity, diagnostics=rel_counts,
+                evidence=(clean,) if relationship_evidence is None else (clean, relationship_evidence),
+            )
+            self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
             if (primary["content_folded"] == folded and primary["valid_until"] == eff_until
                 and primary["memory_type"] == eff_mtype and _structured_equal(old_struct, eff_struct)
                 and eff_vis == primary["visibility"] and eff_ch == primary["applicable_channel"]
                 and (eff_entity, eff_attr, eff_domain, eff_slot) == tuple(primary[k] for k in ("entity", "attribute", "domain", "slot_key"))
                 and eff_imp == primary["importance"] and eff_conf == primary["confidence"]
                 and vstate == primary["verification_state"] and eff_relation == primary["relation_type"]
-                and eff_markers == primary["state_markers"] and not aliases and relationships is None):
+                and eff_markers == primary["state_markers"] and not aliases and not eff_rels):
                 self._log(conn, "NOOP_UNCHANGED", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=primary["id"], slot_key=eff_slot, reason="identical_value", source=source, ts=now_iso)
                 return {"status": "unchanged", "id": primary["id"], "revision": primary["revision"]}
             # A correction is logged with its actual writer, but must not erase
@@ -1616,16 +1775,18 @@ class AstakosStore:
             new_id = uuid4().hex
             superseded_ids = [t["id"] for t in targets]
 
-            eff_rels = rel_list or _normalize_relationships(relationships, fallback_subject=eff_entity)
-            if relationships is None and canonical_entity_id(eff_entity) == primary["entity_id"]:
+            if (clean == primary["content"] and canonical_entity_id(eff_entity) == primary["entity_id"]
+                    and eff_vis == primary["visibility"] and eff_ch == primary["applicable_channel"]):
                 clause, params = sql_retrieval_filter(eff_ctx, alias="")
-                eff_rels = [dict(row) for row in conn.execute(
+                inherited = [dict(row) for row in conn.execute(
                     f"SELECT * FROM entity_relationships WHERE source_fact_id = ? AND status = 'active' "
                     f"AND interval_is_current(valid_from, valid_until, ?) AND {clause}",
                     (primary["id"], now_iso, *params),
                 ) if row["visibility"] == primary["visibility"] and row["owner_user_id"] == eff_owner
                     and row["applicable_channel"] == primary["applicable_channel"]
                     and (row["visibility"] != "session" or row["session_id"] == eff_sid)]
+                inherited_keys = {_relationship_key(edge) for edge in inherited}
+                eff_rels = inherited + [edge for edge in eff_rels if _relationship_key(edge) not in inherited_keys]
 
             # Supersede old target(s) FIRST so unique single-slot partial index stays satisfied
             for old_id in superseded_ids:
@@ -1987,6 +2148,7 @@ class AstakosStore:
         *,
         ctx: Optional[AccessContext] = None,
         expected_revision: Optional[int] = None,
+        relationship_evidence: Optional[str] = None,
         allow_visibility_expansion: bool = False,
         session_id: str = "",
         origin_channel: str = "",
@@ -2009,7 +2171,7 @@ class AstakosStore:
             clean = " ".join(str(item.get("content") or "").split())
             if not clean:
                 return {"status": "rejected", "reason": "empty_replacement_content"}
-            if contains_secret(clean) or payload_contains_secret(item):
+            if contains_secret(clean) or payload_contains_secret({k: v for k, v in item.items() if k != "relationships"}):
                 self._write_tx(
                     "log_secret_split",
                     lambda c: self._log(c, "REJECT_SECRET", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=replaces_id, reason="secret_in_split", source=source, ts=now_iso),
@@ -2098,19 +2260,39 @@ class AstakosStore:
                     fields["migration_batch_id"] = batch_id
 
             live_edges = conn.execute(
-                "SELECT subject_entity_id, predicate, object_entity_id, polarity FROM entity_relationships "
-                "WHERE source_fact_id = ? AND profile_id = ? AND status = 'active' AND expiry_is_current(valid_until, ?)",
+                "SELECT * FROM entity_relationships WHERE source_fact_id = ? AND profile_id = ? "
+                "AND status = 'active' AND interval_is_current(valid_from, valid_until, ?)",
                 (replaces_id, eff_ctx.profile_id, now_iso),
             ).fetchall()
+            counts = Counter()
             child_edges = [
-                _normalize_relationships(item.get("relationships"), fallback_subject=str(item.get("entity") or parent["entity"]))
-                for item, *_ in prepared
+                _normalize_relationships(item.get("relationships"),
+                                         fallback_subject=str(item.get("entity") or parent["entity"]),
+                                         diagnostics=counts, evidence=(clean,))
+                for item, clean, *_ in prepared
             ]
+            prior_keys = {(_relationship_key(row), row["polarity"]) for row in live_edges}
+            if relationship_evidence is not None:
+                for edges in child_edges:
+                    accepted = [
+                        edge for edge in edges
+                        if (_relationship_key(edge), edge["polarity"]) in prior_keys
+                        or _supports_relationship(relationship_evidence, edge)
+                    ]
+                    discarded = len(edges) - len(accepted)
+                    counts["rejected_evidence"] += discarded
+                    counts["validated"] -= discarded
+                    edges[:] = accepted
+            self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, counts)
             if live_edges:
-                edge_fields = ("subject_entity_id", "predicate", "object_entity_id", "polarity")
-                assigned = {tuple(edge[key] for key in edge_fields) for edges in child_edges for edge in edges}
-                if any(tuple(row) not in assigned for row in live_edges):
-                    return {"status": "rejected", "reason": "split_requires_relationship_assignment"}
+                for prior in live_edges:
+                    assigned = [edge for edges in child_edges for edge in edges
+                                if _relationship_key(edge) == _relationship_key(prior)]
+                    if (len(assigned) > 1 or (not assigned and any(
+                            relationship_mentions(clean, prior) for _, clean, *_ in prepared))):
+                        return {"status": "rejected", "reason": "split_requires_relationship_assignment"}
+                    if assigned and assigned[0]["polarity"] == prior["polarity"]:
+                        assigned[0]["valid_until"] = prior["valid_until"]
 
             next_rev = int(parent.get("revision") or 1) + 1
             new_ids = [uuid4().hex for _ in prepared]
@@ -2207,6 +2389,7 @@ class AstakosStore:
         importance: Optional[float] = None,
         structured_value: Optional[Dict[str, Any]] = None,
         relationships: Sequence[Dict[str, Any]] = (),
+        relationship_evidence: Optional[str] = None,
         source: str = "curator",
         now: Optional[datetime] = None,
         host_local_time: bool = False,
@@ -2218,7 +2401,7 @@ class AstakosStore:
             return {"status": "rejected", "reason": "empty_content"}
         if contains_secret(clean) or payload_contains_secret({
             "entity": entity, "attribute": attribute, "slot_key": slot_key, "domain": domain,
-            "aliases": aliases, "relationships": relationships, "structured_value": structured_value,
+            "aliases": aliases, "structured_value": structured_value,
         }):
             self._write_tx(
                 "log_secret_merge",
@@ -2363,11 +2546,21 @@ class AstakosStore:
             rel_clause, rel_params = sql_retrieval_filter(eff_ctx, alias="")
             inherited_rels = conn.execute(
                 f"SELECT * FROM entity_relationships WHERE source_fact_id IN ({ph}) AND status = 'active' "
-                f"AND expiry_is_current(valid_until, ?) AND {rel_clause} ORDER BY id",
+                f"AND interval_is_current(valid_from, valid_until, ?) AND {rel_clause} ORDER BY id",
                 (*valid_ids, now_iso, *rel_params),
             ).fetchall()
+            # Only carry evidence whose original assertion appears unchanged
+            # in the merged text. An old entity name by itself proves nothing.
+            sentences = set(re.split(r"(?<=[.!?])\s+", clean))
+            preserved = {f["id"] for f in sources if f["content"] in sentences}
+            rel_counts = Counter()
+            explicit = _normalize_relationships(
+                relationships, fallback_subject=eff_entity, diagnostics=rel_counts,
+                evidence=(clean,) if relationship_evidence is None else (clean, relationship_evidence),
+            )
+            self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, rel_counts)
             rels: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-            for rel in [*(dict(row) for row in inherited_rels), *_normalize_relationships(relationships, fallback_subject=eff_entity)]:
+            for rel in [*(dict(row) for row in inherited_rels if row["source_fact_id"] in preserved), *explicit]:
                 if "visibility" in rel and (
                     rel["visibility"] != src_vis or rel["owner_user_id"] != eff_owner
                     or (src_vis == "session" and rel["session_id"] != eff_sid)
@@ -2604,7 +2797,8 @@ class AstakosStore:
 
         return int(self._write_tx("reindex", _tx))
 
-    def mark_recalled(self, fact_ids: Sequence[str], *, ctx: Optional[AccessContext] = None, now: Optional[datetime] = None) -> None:
+    def mark_recalled(self, fact_ids: Sequence[str], *, ctx: Optional[AccessContext] = None,
+                      now: Optional[datetime] = None, relationship_hops: int = 0) -> None:
         if not fact_ids:
             return
         eff_ctx = ctx or self._ctx()
@@ -2622,7 +2816,13 @@ class AstakosStore:
                         (now_iso, fid),
                     )
 
-        self._write_tx("mark_recalled", _tx)
+        def write(conn):
+            _tx(conn)
+            if relationship_hops in (1, 2):
+                self._record_relationship_counts(
+                    conn, eff_ctx.profile_id, now_iso, {f"recalled_{relationship_hops}_hop": 1},
+                )
+        self._write_tx("mark_recalled", write)
 
     def list_active(
         self,
@@ -2879,18 +3079,19 @@ class AstakosStore:
                     WHERE profile_id = ?
                       AND subject_entity_id = ?
                       AND status = 'active'
-                      AND polarity = 'positive'
                       AND interval_is_current(valid_from, valid_until, ?)
                     """,
                     (eff_ctx.profile_id, subj_id, now_iso),
                 ).fetchall()
-                for rr in rel_rows:
-                    rel = dict(rr)
-                    ok_rel, _ = can_expand_relationship(eff_ctx, rel)
-                    if not ok_rel:
-                        continue
-                    # The supporting fact may differ from the anchor, but both must be current and visible.
-                    if rel["source_fact_id"] not in active_by_id:
+                visible = [
+                    dict(row) for row in rel_rows
+                    if row["source_fact_id"] in active_by_id
+                    and _source_channel_allowed(eff_ctx, row["applicable_channel"])
+                    and can_expand_relationship(eff_ctx, {**dict(row), "polarity": "positive"})[0]
+                ]
+                negated = {_relationship_key(rel) for rel in visible if rel["polarity"] == "negated"}
+                for rel in visible:
+                    if rel["polarity"] != "positive" or rel["confidence"] <= 0 or _relationship_key(rel) in negated:
                         continue
                     obj_id = rel["object_entity_id"]
                     for target_fact in active_by_ent.get(obj_id, []):
@@ -3222,10 +3423,16 @@ class AstakosStore:
             ).fetchall())
             metric_counts = dict(
                 self._conn.execute(
-                    "SELECT outcome, COUNT(*) FROM curator_metrics WHERE profile_id = ? GROUP BY outcome",
+                    "SELECT outcome, COUNT(*) FROM curator_metrics WHERE profile_id = ? "
+                    "AND outcome NOT LIKE 'relationship:%' GROUP BY outcome",
                     (eff_ctx.profile_id,),
                 ).fetchall()
             )
+            relationship_metrics = dict(self._conn.execute(
+                "SELECT substr(outcome, 14), SUM(ops_applied) FROM curator_metrics "
+                "WHERE profile_id = ? AND outcome LIKE 'relationship:%' GROUP BY outcome",
+                (eff_ctx.profile_id,),
+            ).fetchall())
             qc = self._conn.execute("PRAGMA quick_check").fetchone()[0]
         return {
             "profile_id_hash": canonical_entity_id(eff_ctx.profile_id)[:16],
@@ -3236,6 +3443,7 @@ class AstakosStore:
             "active_facts_by_type": type_counts,
             "entity_count": ent_count,
             "relationship_counts_by_status": rel_counts,
+            "relationship_outcomes": relationship_metrics,
             "curator_outcomes": metric_counts,
             "embedder_cache": self.embedder.cache_stats(),
             "vector_cache": {
