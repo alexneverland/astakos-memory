@@ -623,6 +623,72 @@ class RelationshipReliabilityTests(unittest.TestCase):
                         }], supporting_text=owner, owner_statement=owner, diagnostics=counts)
                         self.assertEqual(bool(result), expected, counts)
 
+    def test_final_audit_relationship_controls(self):
+        from astakos_memory.store import _normalize_relationships
+
+        cases = (
+            ("Vortex uses Cedar an arxise to backup.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", False),
+            ("Vortex uses Cedar an irthe o Nikos.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", False),
+            ("Vortex uses Cedar an anoikse to port.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", False),
+            ("Vortex uses Cedar an exete xrono.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", False),
+            ("Vortex uses Cedar an exeis time.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", False),
+            ("Vortex uses Cedar an eiste ready.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", False),
+            ("Vortex uses Cedar an ekane update.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", False),
+            ("Vortex uses Cedar an elave minima.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", False),
+            ("Vortex uses Cedar an epese.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", False),
+            ("Vortex uses Cedar, an overview service.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", True),
+            ("Vortex uses Cedar, an airflow controller.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", True),
+            ("Vortex uses Cedar, an LLM agent.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", True),
+            ("Vortex uses Cedar, an S3 bucket.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", True),
+            ("Vortex uses Cedar, an SQLite database.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar", "positive", True),
+            ("Vortex uses Atlas, an `API` gateway.",
+             "Vortex uses Atlas", "Vortex", "uses", "Atlas", "positive", True),
+            ("`Vortex` uses `Atlas`.",
+             "`Vortex` uses `Atlas`", "Vortex", "uses", "Atlas", "positive", True),
+            ("Vortex uses `Atlas`",
+             "Vortex uses `Atlas`", "Vortex", "uses", "Atlas", "positive", True),
+            ("`Vortex uses Atlas`.",
+             "`Vortex uses Atlas`", "Vortex", "uses", "Atlas", "positive", False),
+            ("Alex quoted `Vortex uses Atlas`.",
+             "`Vortex uses Atlas`", "Vortex", "uses", "Atlas", "positive", False),
+            ("Vortex is not hosted on Atlas, not anymore.",
+             "Vortex is not hosted on Atlas", "Vortex", "hosted_on", "Atlas", "negated", True),
+            ("Vortex does not use Cedar \u2014 no longer.",
+             "Vortex does not use Cedar", "Vortex", "uses", "Cedar", "negated", True),
+            ("Vortex does not use Cedar, just kidding.",
+             "Vortex does not use Cedar", "Vortex", "uses", "Cedar", "negated", False),
+            ("Vortex runs on Atlas, wait no, it runs on Orion.",
+             "Vortex runs on Atlas", "Vortex", "runs_on", "Atlas", "positive", False),
+            ("Vortex runs on Atlas, actually no, it runs on Orion.",
+             "Vortex runs on Atlas", "Vortex", "runs_on", "Atlas", "positive", False),
+            ("It is false that Vortex runs on Atlas.",
+             "Vortex runs on Atlas", "Vortex", "runs_on", "Atlas", "positive", False),
+            ("\u039b\u03ac\u03b8\u03bf\u03c2 \u03cc\u03c4\u03b9 \u03c4\u03bf Vortex \u03c4\u03c1\u03ad\u03c7\u03b5\u03b9 \u03c3\u03c4\u03bf Atlas.",
+             "\u03c4\u03bf Vortex \u03c4\u03c1\u03ad\u03c7\u03b5\u03b9 \u03c3\u03c4\u03bf Atlas", "Vortex", "runs_on", "Atlas", "positive", False),
+        )
+        for owner, excerpt, subject, predicate, obj, polarity, expected in cases:
+            for evidence in (excerpt, owner):
+                with self.subTest(owner=owner, evidence=evidence):
+                    result = _normalize_relationships([{
+                        "subject": subject, "predicate": predicate, "object": obj,
+                        "polarity": polarity, "evidence": evidence,
+                    }], supporting_text=owner, owner_statement=owner)
+                    self.assertEqual(bool(result), expected)
+
     def test_whole_evidence_cannot_hide_denial_quote_or_retraction(self):
         cases = json.loads(r'''[["Δεν ισχύει ότι το Vortex φιλοξενείται στο Atlas.","Το Vortex φιλοξενείται στο Atlas.","Vortex","hosted_on","Atlas"],["Ο Νίκος είπε «Το Cedar τρέχει στον Atlas».","Το Cedar τρέχει στον Atlas.","Cedar","runs_on","Atlas"],["Lyra runs on Atlas, not really.","Lyra runs on Atlas.","Lyra","runs_on","Atlas"],["I don't think that the project Alder runs on Atlas.","Alder runs on Atlas.","Alder","runs_on","Atlas"],["Alex wrote 'Yesterday Birch runs on Atlas right now'.","Birch runs on Atlas.","Birch","runs_on","Atlas"],["The note says `prefix Elm uses Cedar suffix`.","Elm uses Cedar.","Elm","uses","Cedar"],["Juniper runs on Atlas — no, it runs on Orion.","Juniper runs on Atlas.","Juniper","runs_on","Atlas"],["Nimbus uses `Cedar`, not really.","Nimbus uses Cedar.","Nimbus","uses","Cedar"]]''')
         for owner, fact, subject, predicate, obj in cases:

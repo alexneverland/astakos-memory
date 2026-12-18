@@ -97,3 +97,7 @@ historical facts rather than backdating or transferring their edges.
    graph data written since rollout in place and restores beta.11 behavior.
    If those writes also need rollback, restore the consistent backup and
    reconcile any later Memory writes explicitly.
+
+### RC validation boundary
+
+The deterministic evidence matcher is a conservative secondary guard, not a general natural-language parser. The Latin token an can be an English article or a Greeklish conditional. Common Greeklish verb forms and English noun/initialism contexts are distinguished, but ambiguous code-switched clauses (for example, an Orion fails) still depend on the curator's semantic decision. A rejected optional edge does not by itself discard a valid fact. No extra inference call or automatic backfill is introduced. Production observation is required before stable release.

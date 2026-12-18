@@ -275,7 +275,7 @@ _HYPOTHETICAL_OR_QUOTE_CUE_RE = re.compile(
     r"example|quote|quoted|sample|αν|εαν|μηπωσ|ισωσ|μαλλον|υποθετικα|παραδειγμα|"
     r"ean|mipws|mipos|isws|isos|mallon|paradeigma)\b"
 )
-# "an" is both an English determiner and the Greeklish conditional "??".
+# "an" is both an English determiner and the Greeklish conditional "an" (Greek).
 # Recognize plausible English article heads, but retain explicit Greek/Greeklish
 # conditional cues even in code-switched sentences. This is a conservative
 # lexical heuristic, not a general language classifier.
@@ -283,16 +283,18 @@ _AN_RE = re.compile(r"\ban\b")
 _AN_ENGLISH_INITIALISMS = frozenset({
     "ai", "api", "fbi", "fda", "fhir", "hmac", "http", "https", "html", "id",
     "ip", "mri", "mcp", "nfc", "nft", "rna", "sql", "ssh", "ssl", "tls",
-    "xml", "xray", "x-ray",
+    "xml", "xray", "x-ray", "llm", "lxc", "nginx", "nvme", "s3", "sqlite",
 })
 _AN_ENGLISH_START_RE = re.compile(r"(?:[aeiou][a-z0-9-]+|h(?:onest|our|eir|onor)[a-z-]*)")
 _AN_GREEKLISH_HEAD_RE = re.compile(
     r"(?:ola|oloi|oles|autos|auto|afto|aftos|afti|emeis|eseis|egw|ego|esy|esi|"
-    r"ertho|erthw|eltho|elthw|[a-z]{2,}(?:ei|ai|oun|oune|oume|w))"
+    r"ertho|erthw|eltho|elthw|arxise|arxisei|anoikse|anikse|irthe|hrthe|"
+    r"ekane|elave|epese|exeis|exete|eiste|[a-z]{2,}(?:ei|ai|oun|oune|oume))"
 )
 _AN_GREEKLISH_CONTEXT_RE = re.compile(
     r"\b(?:den|tha|prepei|kai|alla|petyxei|petuxei|doulepsei|"
     r"allaksei|allaxei|ginei|einai|exei|exoume|erthei|leitourgei|"
+    r"arxise|anoikse|irthe|ekane|elave|epese|exeis|exete|eiste|"
     r"[a-z]{3,}(?:psei|tsei|fsei|thei|xei|tai|oun|oune|oume))\b"
 )
 
@@ -303,10 +305,10 @@ def _has_hypothetical_or_quote_cue(text: str) -> bool:
         return True
     for match in _AN_RE.finditer(folded):
         tail = re.split(r"[,;.!?\u037e]", folded[match.end():], maxsplit=1)[0].strip()
-        head_match = re.match(r"[a-z0-9-]+", tail)
+        head_match = re.match(r"`([a-z0-9-]+)`|([a-z0-9-]+)", tail)
         if not head_match:
             return True
-        head = head_match.group()
+        head = head_match.group(1) or head_match.group(2)
         if head not in _AN_ENGLISH_INITIALISMS and (
             not _AN_ENGLISH_START_RE.fullmatch(head)
             or _AN_GREEKLISH_HEAD_RE.fullmatch(head)
@@ -330,9 +332,20 @@ _TRAILING_RETRACTION_RE = re.compile(
     r"|(?:is|was|are|were|that is|thats|which is|αυτο ειναι|auto einai)\s+"
     r"(?:not\s+(?:true|right|accurate|correct|real|actually)|false|untrue|wrong|"
     r"ψευδεσ|λαθοσ|lathos|psevdes|pseudes|ακυρο|akyro|akuro)\b"
-    r"|(?:,|—|–|-)+\s*(?:no|not|οχι|oxi)(?=\s*(?:[,—–\-.;!?\u037e]|$))"
+    r"|(?:,|—|–|-)+\s*(?:(?:wait|actually|sorry)\s+)?(?:no|not|οχι|oxi)(?=\s*(?:[,—–\-.;!?\u037e]|$))"
     r")"
 )
+_NEGATIVE_REINFORCEMENT_RE = re.compile(
+    r"^\s*[,\u2014\u2013-]*\s*(?:not anymore|no longer)[.!?;]?\s*$"
+)
+_PREFIX_DENIAL_RE = re.compile(r"\b(?:false|wrong|\u03c8\u03b5\u03c5\u03b4\u03b5\u03c3|\u03bb\u03b1\u03b8\u03bf\u03c3)\s+(?:that|\u03bf\u03c4\u03b9)\b")
+
+
+def _prefix_denies_assertion(prefix: str) -> bool:
+    return (_PREFIX_DENIAL_RE.search(prefix) is not None
+            or any(tok in _NEGATION_TOKENS for tok in _clause_tokens(prefix)))
+
+
 _META_NON_ASSERTION_RE = re.compile(
     r"\b(?:only an example|just an example|for example|hypothetically|not real|just testing|"
     r"μονο παραδειγμα|ενα παραδειγμα|υποθετικα|mono paradeigma|ena paradeigma|ypothetika)\b"
@@ -452,7 +465,7 @@ def _clause_supports_relationship(
     stripped = " ".join(clause.split())
     if not stripped or _is_question_text(stripped):
         return False
-    if stripped[0] in _QUOTE_CHARS or stripped[-1] in _QUOTE_CHARS:
+    if stripped[0] in (_QUOTE_CHARS - {"`"}) or stripped[-1] in (_QUOTE_CHARS - {"`"}):
         return False
     subj_tokens = folded_tokens(edge["subject_name"])
     obj_tokens = folded_tokens(edge["object_name"])
@@ -473,7 +486,7 @@ def _clause_supports_relationship(
         prefix = cleaned[:spans[s_start][1]]
         resets = list(_CLAUSE_RESET_RE.finditer(prefix))
         prefix_tail = prefix[resets[-1].end():] if resets else prefix
-        if pol == "positive" and any(tok in _NEGATION_TOKENS for tok in _clause_tokens(prefix_tail)):
+        if pol == "positive" and _prefix_denies_assertion(prefix_tail):
             continue
         for o_start, o_end in obj_spans:
             if s_end >= o_start:
@@ -500,7 +513,8 @@ def _clause_supports_relationship(
             ):
                 continue
             suffix = cleaned[spans[o_end - 1][2]:].lstrip("`").lstrip()
-            if _TRAILING_RETRACTION_RE.search(suffix):
+            if (_TRAILING_RETRACTION_RE.search(suffix)
+                    and not (pol == "negated" and _NEGATIVE_REINFORCEMENT_RE.fullmatch(suffix))):
                 continue
             after = tokens[o_end:o_end + 3]
             # "Orion, not Atlas" is an object contrast, not a retraction of
@@ -573,7 +587,8 @@ def _owner_statement_supports_excerpt(
     clean_excerpt = " ".join(excerpt.split())
     if not clean_excerpt or len(excerpt) > 360:
         return False
-    if clean_excerpt[0] in _QUOTE_CHARS or clean_excerpt[-1] in _QUOTE_CHARS or _is_question_text(clean_excerpt):
+    if (clean_excerpt[0] in (_QUOTE_CHARS - {"`"})
+            or clean_excerpt[-1] in (_QUOTE_CHARS - {"`"}) or _is_question_text(clean_excerpt)):
         return False
     if _has_hypothetical_or_quote_cue(clean_excerpt):
         return False
@@ -618,11 +633,12 @@ def _owner_statement_supports_excerpt(
                 prefix_folded = fold_greek(stmt[sent_start:pos])
                 resets = list(_CLAUSE_RESET_RE.finditer(prefix_folded))
                 prefix_tail = prefix_folded[resets[-1].end():] if resets else prefix_folded
-                if any(tok in _NEGATION_TOKENS for tok in _clause_tokens(prefix_tail)):
+                if _prefix_denies_assertion(prefix_tail):
                     continue
-                suffix_folded = re.sub(r"(?<=\w)['’](?=\w)", "", fold_greek(stmt[end:sent_end]))
-                if _TRAILING_RETRACTION_RE.search(suffix_folded):
-                    continue
+            suffix_folded = re.sub(r"(?<=\w)['’](?=\w)", "", fold_greek(stmt[end:sent_end]))
+            if (_TRAILING_RETRACTION_RE.search(suffix_folded)
+                    and not (polarity == "negated" and _NEGATIVE_REINFORCEMENT_RE.fullmatch(suffix_folded))):
+                continue
             return True
     return False
 
