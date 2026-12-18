@@ -39,6 +39,51 @@ class RelationshipReliabilityTests(unittest.TestCase):
             "SELECT * FROM entity_relationships ORDER BY created_at, id",
         )]
 
+    def test_live_visibility_alias_replay(self):
+        statements = (
+            ("Το project Vortex φιλοξενείται στο Atlas.", "Vortex", "hosted_on", "Atlas"),
+            ("Ο Atlas χρησιμοποιεί το gateway Cedar.", "Atlas", "uses", "Cedar"),
+        )
+        for text, entity, pred, obj in statements:
+            result = self.curate(text, entity, visibility="private",
+                                 relationships=[{"subject": entity, "predicate": pred,
+                                                 "object": obj, "evidence": text}])
+            self.assertEqual(result["status"], "added")
+        rows = self.store._conn.execute("SELECT visibility FROM facts").fetchall()
+        self.assertEqual([r[0] for r in rows], ["user_private", "user_private"])
+        self.assertEqual(len(self.edges()), 2)
+
+    def test_live_prompt_names_scope_and_recall_metadata(self):
+        from astakos_memory.curator import _CURATOR_SYSTEM_PROMPT
+        for marker in ('"user_private", "session", or "global"', 'top-level "entity"',
+                       '"attribute" for its property', 'not scalar values'):
+            self.assertIn(marker, _CURATOR_SYSTEM_PROMPT)
+        self.assertLess(len(_CURATOR_SYSTEM_PROMPT), 5900)
+
+    def test_visibility_alias_does_not_relax_validation(self):
+        from astakos_memory.curator import validate_curator_op
+        base = {"action": "ADD", "content": "Vortex uses Atlas."}
+        def validate(fields):
+            return validate_curator_op({**base, **fields}, allowed_ids=set(),
+                                       user_text=base["content"], allow_forget=False)
+        op, error = validate({"visibility": "private", "scope": "user_private"})
+        self.assertFalse(error)
+        self.assertEqual(op["visibility"], "user_private")
+        for fields, reason in (
+            ({"visibility": "private", "scope": "global"}, "conflicting_visibility"),
+            ({"visibility": "public"}, "invalid_enum:visibility"),
+            ({"visibility": 42}, "invalid_field_type:visibility"),
+        ):
+            op, error = validate(fields)
+            self.assertIsNone(op)
+            self.assertEqual(error, reason)
+        op, error = validate_curator_op(
+            {"action": "SPLIT_UPDATE", "replaces_id": "parent",
+             "replacement_facts": [{"content": "Vortex uses Atlas.", "scope": "private"}]},
+            allowed_ids={"parent"}, user_text=base["content"], allow_forget=False)
+        self.assertFalse(error)
+        self.assertEqual(op["replacement_facts"][0]["scope"], "user_private")
+
     def test_curator_persists_equivalent_predicates_in_three_languages(self):
         for text, entity, predicate, obj in (
             ("Project Vortex is hosted on Atlas.", "Vortex", "hosted_on", "Atlas"),

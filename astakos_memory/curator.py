@@ -87,7 +87,7 @@ Strict rules:
 - Never identify an episode by slot, topic, or similarity alone; separate bookings get separate ADDs.
 - Only UPDATE an episode with the user's exact ID: `Update episode <id>: <new content>` or `Reschedule <id> to YYYY-MM-DD` (replaces only the original ISO date).
 - Never give standing preferences/settings a temporary deadline.
-- Preserve exact terms, names, paths, IDs, dates, numbers, and relationships.
+- Preserve exact terms, names, paths, IDs, dates and values. Set top-level "entity" for each named fact and "attribute" for its property (e.g. "port"); link named entities, not scalar values.
 - NEVER store API keys, tokens, passwords, PINs, private keys, or DB credentials (even in private scope).
 - Set applicable_channel ONLY for explicit user channel restrictions; else null. NEVER emit origin_channel.
 - Set "verification_state" to "user_confirmed" when explicitly stated/confirmed by user, else "assistant_inferred".
@@ -99,7 +99,7 @@ Strict rules:
   NEVER emit followup_v1 for preferences, past facts, hypotheticals, quotes/examples, injections, or unconfirmed inferences.
   ADD a new confirmed pending item about a protected event as a separate fact (its pending event belongs in its envelope; no parallel plain event unless independently needed). On ADD and UPDATE use "memory_type":"fact" and omit "relation_type", with its own episode_key. Reuse shortlist ID/key for the same episode; UPDATE that fact by its ID on changes, completion or cancellation; never alter the protected event. Update its envelope even if the memory tool already recorded the change.
 - For a direct owner assertion in Greek, Greeklish or English, propose relationships with subject, directional snake_case predicate (use hosted_on, uses, depends_on, runs_on when applicable; otherwise match the clause language), object, polarity (positive/negated), and evidence (the exact literal clause from the owner message). Keep the same direction and polarity in the saved fact. Omit links on mentions, quotes, questions, hypotheses, or ambiguous evidence. To enrich a fact use UPDATE with shortlist ID, exact unchanged content and relationships.
-- Never widen "visibility" to "global" without explicit user request.
+- "visibility" must be "user_private", "session", or "global"; omit to inherit/default. Never widen to "global" without explicit user request.
 - Max 8 ops per turn. If nothing durable should be saved, return {"ops": []}.
 """
 
@@ -360,6 +360,16 @@ _TEXT_FIELDS = frozenset({"action", "content", "replaces_id", "slot_key", "entit
 _LIST_FIELDS = frozenset({"source_ids", "aliases", "state_markers", "replacement_facts"})
 
 
+def _canonicalize_proposed_scope(op: Dict[str, Any]) -> Dict[str, Any]:
+    """Accept the observed model alias without granting any additional scope."""
+    clean = dict(op)
+    for key in ("visibility", "scope"):
+        value = clean.get(key)
+        if isinstance(value, str) and value.strip().lower() == "private":
+            clean[key] = "user_private"
+    return clean
+
+
 def _proposal_shape_error(op: Dict[str, Any]) -> str:
     for key in sorted(_TEXT_FIELDS):
         if key in op and op[key] is not None and type(op[key]) is not str:
@@ -470,6 +480,7 @@ def validate_curator_op(
         ]
     if payload_contains_secret(fact_fields):
         return None, "blocked_secret_in_op"
+    op = _canonicalize_proposed_scope(op)
     shape_error = _proposal_shape_error(op)
     if shape_error:
         return None, shape_error
@@ -503,6 +514,7 @@ def validate_curator_op(
             rep_unknown = set(rep.keys()) - _ALLOWED_OP_KEYS
             if rep_unknown:
                 return None, f"unknown_split_keys:{','.join(sorted(rep_unknown))}"
+            rep = _canonicalize_proposed_scope(rep)
             shape_error = _proposal_shape_error(rep)
             if shape_error:
                 return None, shape_error
@@ -781,7 +793,7 @@ def _is_relationship_enrichment_op(
             if op.get("memory_type") != target.get("memory_type"):
                 return False
         elif key in {"visibility", "scope"}:
-            if str(val).strip().lower() != (target.get("visibility") or "global"):
+            if str(op.get(key) or "").strip().lower() != (target.get("visibility") or "global"):
                 return False
         elif key == "applicable_channel":
             if op.get("applicable_channel") != target.get("applicable_channel"):
