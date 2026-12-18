@@ -561,6 +561,68 @@ class RelationshipReliabilityTests(unittest.TestCase):
                 self.assertEqual(res["status"], "added")
                 self.assertEqual(self.edges(), [], f"False positive accepted for: {owner}")
 
+    def test_english_an_article_and_greeklish_conditional(self):
+        from collections import Counter
+        from astakos_memory.store import _normalize_relationships
+
+        positive = (
+            ("Vortex uses Cedar, an internal gateway.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar"),
+            ("Lyra uses Vega, an API.",
+             "Lyra uses Vega", "Lyra", "uses", "Vega"),
+            ("Mira works at Northwind, an engineering company.",
+             "Mira works at Northwind", "Mira", "works_at", "Northwind"),
+            ("Alder runs on Atlas, an old server.",
+             "Alder runs on Atlas", "Alder", "runs_on", "Atlas"),
+            ("An engineer confirmed that Cedar uses Beacon.",
+             "Cedar uses Beacon", "Cedar", "uses", "Beacon"),
+            ("Elm uses an API Gateway.",
+             "Elm uses an API Gateway", "Elm", "uses", "API Gateway"),
+            ("To Juniper trexei sto Atlas, an internal gateway.",
+             "To Juniper trexei sto Atlas", "Juniper", "runs_on", "Atlas"),
+            ("An API Gateway uses Atlas.",
+             "An API Gateway uses Atlas", "API Gateway", "uses", "Atlas"),
+            ("Rowan uses Atlas, an endpoint to connect systems.",
+             "Rowan uses Atlas", "Rowan", "uses", "Atlas"),
+            ("Kestrel uses Cedar, an enterprise application.",
+             "Kestrel uses Cedar", "Kestrel", "uses", "Cedar"),
+        )
+        negative = (
+            ("To Vortex trexei sto Atlas an petyxei i metafora.",
+             "To Vortex trexei sto Atlas", "Vortex", "runs_on", "Atlas"),
+            ("Lyra runs on Vega, an exei diktyo.",
+             "Lyra runs on Vega", "Lyra", "runs_on", "Vega"),
+            ("Cedar uses Beacon an allaksei.",
+             "Cedar uses Beacon", "Cedar", "uses", "Beacon"),
+            ("An ola pane kala, Alder runs on Atlas.",
+             "Alder runs on Atlas", "Alder", "runs_on", "Atlas"),
+            ("Elm uses Atlas an einai etoimo.",
+             "Elm uses Atlas", "Elm", "uses", "Atlas"),
+            ("Juniper runs on Atlas an o server doulepsei.",
+             "Juniper runs on Atlas", "Juniper", "runs_on", "Atlas"),
+            ("To Mira trexei sto Northwind \u03b1\u03bd \u03c0\u03b5\u03c4\u03cd\u03c7\u03b5\u03b9.",
+             "To Mira trexei sto Northwind", "Mira", "runs_on", "Northwind"),
+            ("Vortex uses Cedar ean petyxei.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar"),
+            ("Vortex uses Cedar an Atlas trexei.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar"),
+            ("Vortex uses Cedar an erthei.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar"),
+            ("Vortex uses Cedar an auto doulepsei.",
+             "Vortex uses Cedar", "Vortex", "uses", "Cedar"),
+        )
+        for expected, cases in ((True, positive), (False, negative)):
+            for owner, excerpt, subject, predicate, obj in cases:
+                # Check both selected clause and whole-sentence evidence.
+                for evidence in (excerpt, owner):
+                    with self.subTest(owner=owner, evidence=evidence):
+                        counts = Counter()
+                        result = _normalize_relationships([{
+                            "subject": subject, "predicate": predicate, "object": obj,
+                            "polarity": "positive", "evidence": evidence,
+                        }], supporting_text=owner, owner_statement=owner, diagnostics=counts)
+                        self.assertEqual(bool(result), expected, counts)
+
     def test_whole_evidence_cannot_hide_denial_quote_or_retraction(self):
         cases = json.loads(r'''[["Δεν ισχύει ότι το Vortex φιλοξενείται στο Atlas.","Το Vortex φιλοξενείται στο Atlas.","Vortex","hosted_on","Atlas"],["Ο Νίκος είπε «Το Cedar τρέχει στον Atlas».","Το Cedar τρέχει στον Atlas.","Cedar","runs_on","Atlas"],["Lyra runs on Atlas, not really.","Lyra runs on Atlas.","Lyra","runs_on","Atlas"],["I don't think that the project Alder runs on Atlas.","Alder runs on Atlas.","Alder","runs_on","Atlas"],["Alex wrote 'Yesterday Birch runs on Atlas right now'.","Birch runs on Atlas.","Birch","runs_on","Atlas"],["The note says `prefix Elm uses Cedar suffix`.","Elm uses Cedar.","Elm","uses","Cedar"],["Juniper runs on Atlas — no, it runs on Orion.","Juniper runs on Atlas.","Juniper","runs_on","Atlas"],["Nimbus uses `Cedar`, not really.","Nimbus uses Cedar.","Nimbus","uses","Cedar"]]''')
         for owner, fact, subject, predicate, obj in cases:

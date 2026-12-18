@@ -41,6 +41,7 @@ from .text_norm import (
     fold_greek,
     folded_tokens,
     greek_stem,
+    is_greeklish_query,
     memory_validity,
     normalize_greeklish_query,
     payload_contains_secret,
@@ -272,12 +273,55 @@ _HYPOTHETICAL_OR_QUOTE_CUE_RE = re.compile(
     r"\b(?:if|whether|suppose|assuming|maybe|perhaps|might|could|would|hypothetically|"
     r"probably|possibly|unsure|"
     r"example|quote|quoted|sample|αν|εαν|μηπωσ|ισωσ|μαλλον|υποθετικα|παραδειγμα|"
-    r"an|ean|mipws|mipos|isws|isos|mallon|paradeigma)\b"
+    r"ean|mipws|mipos|isws|isos|mallon|paradeigma)\b"
 )
+# "an" is both an English determiner and the Greeklish conditional "??".
+# Recognize plausible English article heads, but retain explicit Greek/Greeklish
+# conditional cues even in code-switched sentences. This is a conservative
+# lexical heuristic, not a general language classifier.
+_AN_RE = re.compile(r"\ban\b")
+_AN_ENGLISH_INITIALISMS = frozenset({
+    "ai", "api", "fbi", "fda", "fhir", "hmac", "http", "https", "html", "id",
+    "ip", "mri", "mcp", "nfc", "nft", "rna", "sql", "ssh", "ssl", "tls",
+    "xml", "xray", "x-ray",
+})
+_AN_ENGLISH_START_RE = re.compile(r"(?:[aeiou][a-z0-9-]+|h(?:onest|our|eir|onor)[a-z-]*)")
+_AN_GREEKLISH_HEAD_RE = re.compile(
+    r"(?:ola|oloi|oles|autos|auto|afto|aftos|afti|emeis|eseis|egw|ego|esy|esi|"
+    r"ertho|erthw|eltho|elthw|[a-z]{2,}(?:ei|ai|oun|oune|oume|w))"
+)
+_AN_GREEKLISH_CONTEXT_RE = re.compile(
+    r"\b(?:den|tha|prepei|kai|alla|petyxei|petuxei|doulepsei|"
+    r"allaksei|allaxei|ginei|einai|exei|exoume|erthei|leitourgei|"
+    r"[a-z]{3,}(?:psei|tsei|fsei|thei|xei|tai|oun|oune|oume))\b"
+)
+
+
+def _has_hypothetical_or_quote_cue(text: str) -> bool:
+    folded = fold_greek(text)
+    if _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(folded):
+        return True
+    for match in _AN_RE.finditer(folded):
+        tail = re.split(r"[,;.!?\u037e]", folded[match.end():], maxsplit=1)[0].strip()
+        head_match = re.match(r"[a-z0-9-]+", tail)
+        if not head_match:
+            return True
+        head = head_match.group()
+        if head not in _AN_ENGLISH_INITIALISMS and (
+            not _AN_ENGLISH_START_RE.fullmatch(head)
+            or _AN_GREEKLISH_HEAD_RE.fullmatch(head)
+        ):
+            return True
+        context = tail[head_match.end():] if head in _AN_ENGLISH_INITIALISMS else tail
+        if (re.search(r"[\u0370-\u03ff]", tail) or is_greeklish_query(context)
+                or _AN_GREEKLISH_CONTEXT_RE.search(context)):
+            return True
+    return False
+
+
 _CLAUSE_RESET_RE = re.compile(
     r"(?:;|,\s*(?:and|but|however|και|αλλα|ομωσ|kai|alla|omws)\b|\b(?:but|however|αλλα|ομωσ|alla|omws)\b)"
 )
-_LEADING_CONTRAST_RE = re.compile(r"^(?:but|however|αλλα|ομωσ|alla|omws)\b")
 _TRAILING_RETRACTION_RE = re.compile(
     r"^\s*(?:"
     r"[,—–\-]*\s*(?:not really|not actually|not true|not accurate|not correct|no longer|not anymore|"
@@ -424,9 +468,6 @@ def _clause_supports_relationship(
     pred = edge["predicate"]
     pol = edge["polarity"]
     for s_start, s_end in subj_spans:
-        before_text = " ".join(tokens[:s_start])
-        if _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(before_text):
-            continue
         # Check the assertion's own prefix, not merely the last few words or
         # the boundary of the model-selected evidence (which may be the whole sentence).
         prefix = cleaned[:spans[s_start][1]]
@@ -514,7 +555,7 @@ def _supports_relationship(content: str, edge: Mapping[str, Any]) -> bool:
     for boundary in [*boundaries, None]:
         stop = boundary.start() if boundary is not None else len(folded)
         sent = folded[start:stop]
-        if sent and not _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(sent):
+        if sent and not _has_hypothetical_or_quote_cue(sent):
             if _clause_supports_relationship(sent, edge, quote_context=(folded, start)):
                 return True
         if boundary is not None:
@@ -534,7 +575,7 @@ def _owner_statement_supports_excerpt(
         return False
     if clean_excerpt[0] in _QUOTE_CHARS or clean_excerpt[-1] in _QUOTE_CHARS or _is_question_text(clean_excerpt):
         return False
-    if _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(fold_greek(clean_excerpt)):
+    if _has_hypothetical_or_quote_cue(clean_excerpt):
         return False
     for raw_stmt in owner_statements:
         if not isinstance(raw_stmt, str) or not raw_stmt.strip():
@@ -571,7 +612,7 @@ def _owner_statement_supports_excerpt(
                         sent_end = idx + 1
                         break
             enclosing = stmt[sent_start:sent_end].strip()
-            if _is_question_text(enclosing) or _HYPOTHETICAL_OR_QUOTE_CUE_RE.search(fold_greek(enclosing)):
+            if _is_question_text(enclosing) or _has_hypothetical_or_quote_cue(enclosing):
                 continue
             if polarity == "positive":
                 prefix_folded = fold_greek(stmt[sent_start:pos])
