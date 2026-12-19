@@ -1149,37 +1149,50 @@ def scrub_recall_traces_on_conn(
             conn.execute("DELETE FROM recall_traces WHERE seq = ?", (seq,))
             scrubbed_items_total += 1
             continue
-        new_cands = [c for c in cands if str(c.get("fact_id") or "") not in fid_set]
-        new_rejs = [r for r in rejs if str(r.get("fact_id") or "") not in fid_set]
-        new_edges = _merge_edge_list([
-            e for e in edges if not _edge_refs_any(e, fid_set, rid_set)
-        ])
-        new_sels = [s for s in sels if s not in fid_set]
-        removed = (
-            (len(cands) - len(new_cands))
-            + (len(rejs) - len(new_rejs))
-            + (len(edges) - len(new_edges))
-            + (len(sels) - len(new_sels))
-        )
+        try:
+            # Keep validation/data conversions separate from SQLite writes. A corrupt
+            # diagnostic row must not veto an otherwise authorized forget or purge.
+            for value in (cands, rejs, edges, sels):
+                _json_dumps(value).encode("utf-8")
+            new_cands = [c for c in cands if str(c.get("fact_id") or "") not in fid_set]
+            new_rejs = [r for r in rejs if str(r.get("fact_id") or "") not in fid_set]
+            # Validate hop conversion before filtering, including edges being removed.
+            for edge in edges:
+                _edge_key_of(edge)
+            new_edges = _merge_edge_list([
+                e for e in edges if not _edge_refs_any(e, fid_set, rid_set)
+            ])
+            new_sels = [s for s in sels if s not in fid_set]
+            removed = (
+                (len(cands) - len(new_cands))
+                + (len(rejs) - len(new_rejs))
+                + (len(edges) - len(new_edges))
+                + (len(sels) - len(new_sels))
+            )
+            redacted_count = int(row[7] or 0) + removed
+            cj = _json_dumps(new_cands)
+            rj = _json_dumps(new_rejs)
+            ej = _json_dumps(new_edges)
+            sj = _json_dumps(new_sels)
+            h1, h2, mx = _compute_unique_hops(new_edges)
+            ctx_inc = row[8]
+            if len(sels) > 0 and len(new_sels) == 0 and ctx_inc in _ALLOWED_CONTEXT_INCLUSIONS:
+                ctx_inc = None
+            pbytes = (
+                len(str(row[5] or "").encode("utf-8"))
+                + len(cj.encode("utf-8"))
+                + len(rj.encode("utf-8"))
+                + len(ej.encode("utf-8"))
+                + len(sj.encode("utf-8"))
+                + len(str(row[6] or "").encode("utf-8"))
+            )
+        except (ValueError, TypeError, OverflowError, UnicodeError):
+            conn.execute("DELETE FROM recall_traces WHERE seq = ?", (seq,))
+            scrubbed_items_total += 1
+            continue
         if removed <= 0:
             continue
         scrubbed_items_total += removed
-        cj = _json_dumps(new_cands)
-        rj = _json_dumps(new_rejs)
-        ej = _json_dumps(new_edges)
-        sj = _json_dumps(new_sels)
-        h1, h2, mx = _compute_unique_hops(new_edges)
-        ctx_inc = row[8]
-        if len(sels) > 0 and len(new_sels) == 0 and ctx_inc in _ALLOWED_CONTEXT_INCLUSIONS:
-            ctx_inc = None
-        pbytes = (
-            len(str(row[5] or "").encode("utf-8"))
-            + len(cj.encode("utf-8"))
-            + len(rj.encode("utf-8"))
-            + len(ej.encode("utf-8"))
-            + len(sj.encode("utf-8"))
-            + len(str(row[6] or "").encode("utf-8"))
-        )
         conn.execute(
             """
             UPDATE recall_traces
@@ -1195,7 +1208,7 @@ def scrub_recall_traces_on_conn(
                 payload_bytes = ?
             WHERE seq = ?
             """,
-            (cj, rj, ej, sj, h1, h2, mx, ctx_inc, int(row[7] or 0) + removed, pbytes, seq),
+            (cj, rj, ej, sj, h1, h2, mx, ctx_inc, redacted_count, pbytes, seq),
         )
     return scrubbed_items_total
 
