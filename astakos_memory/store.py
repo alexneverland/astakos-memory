@@ -47,6 +47,23 @@ from .text_norm import (
     payload_contains_secret,
 )
 from .document import KEY as DOCUMENT_KEY, document_slot, document_slot_reserved, has_document, project_document, validate_code_query, validate_document
+from .recall_trace import (
+    DEFAULT_MAX_TRACES_PER_PROFILE,
+    PreparedRecallTrace,
+    RecallTraceCollector,
+    _is_plausible_native_actor_id,
+    clamp_max_traces,
+    cleanup_legacy_v1_trace_files,
+    drop_recall_trace_schema,
+    get_recall_trace_rollback_seq,
+    get_recall_trace_state,
+    has_recall_trace_table,
+    insert_prepared_trace_on_conn,
+    is_unsafe_trace_path,
+    read_tracing_config_under_lock,
+    scrub_recall_traces_on_conn,
+    set_recall_trace_authorized_on_conn,
+)
 from .vector_backend import NumpyExactCosineBackend, SqliteVecBackend, VectorSearchBackend
 
 SCHEMA_VERSION = 3
@@ -810,12 +827,24 @@ class AstakosStore:
         vector_backend: Optional[VectorSearchBackend] = None,
         use_sqlite_vec: bool = False,
         busy_timeout_ms: int = 5000,
+        recall_tracing_enabled: Optional[bool] = False,
+        recall_trace_max_per_profile: Optional[int] = DEFAULT_MAX_TRACES_PER_PROFILE,
+        recall_tracing_config_path: Optional[Path] = None,
+        recall_trace_db_path: Optional[Path] = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.embedder = embedder
         self.profile_id = profile_id or canonical_profile_id(self.db_path.parent.parent)
         self.busy_timeout_ms = max(500, int(busy_timeout_ms))
+        del recall_trace_db_path  # deprecated; optional recall_traces table lives in astakos_memory.db
+        self._recall_tracing_enabled = False
+        self._recall_trace_max_per_profile = clamp_max_traces(
+            DEFAULT_MAX_TRACES_PER_PROFILE if recall_trace_max_per_profile is None else recall_trace_max_per_profile
+        )
+        self._trace_fault_hook: Optional[Callable[[str], None]] = None
+        self._trace_rollback_seq_at_init = 0
+        self._trace_schema_ready = False
         self._lock = threading.RLock()
         self._closed = False
         self._fault_hook: Optional[Callable[[str], None]] = None
@@ -848,6 +877,19 @@ class AstakosStore:
             self._conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._init_schema()
+            self._init_recall_tracing_boundary(
+                requested_enabled=recall_tracing_enabled,
+                requested_max_traces=recall_trace_max_per_profile,
+                config_path=(
+                    Path(recall_tracing_config_path)
+                    if recall_tracing_config_path is not None
+                    else (self.db_path.parent / "config.json")
+                ),
+            )
+            try:
+                cleanup_legacy_v1_trace_files(self.db_path.parent)
+            except ValueError:
+                pass
             if isinstance(self.vector_backend, SqliteVecBackend):
                 self._write_tx("init_vec", lambda c: self.vector_backend.ensure_schema(c, self.embedder.dim, self.embedder.model_name))
 
@@ -869,6 +911,95 @@ class AstakosStore:
                 self._conn.close()
             except Exception:
                 pass
+
+    @property
+    def recall_tracing_enabled(self) -> bool:
+        return bool(self._recall_tracing_enabled)
+
+    def _init_recall_tracing_boundary(
+        self,
+        *,
+        requested_enabled: Optional[bool],
+        requested_max_traces: Optional[int],
+        config_path: Optional[Path],
+    ) -> None:
+        """Resolve tracing authorization with SQLite schema_meta as the sole authoritative source.
+
+        Stale config.json entries, unrelated Hermes settings saves, and stale startup kwargs can
+        never restore tracing after rollback/revocation. Fails closed for telemetry while leaving
+        normal memory functionality unaffected.
+        """
+        tx_open = False
+        try:
+            self._conn.execute("BEGIN")
+            tx_open = True
+            # Execute reads first so SQLite acquires the WAL read lock before inspecting config.json.
+            seq_before, authz_before = get_recall_trace_state(self._conn)
+            schema_ready = has_recall_trace_table(self._conn)
+            unsafe_db = is_unsafe_trace_path(self.db_path)
+            cfg_enabled, cfg_max, cfg_ok = read_tracing_config_under_lock(config_path)
+            self._conn.execute("ROLLBACK")
+            tx_open = False
+            seq_after, authz_after = get_recall_trace_state(self._conn)
+        except Exception:
+            if tx_open:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+            self._recall_tracing_enabled = False
+            self._trace_rollback_seq_at_init = 0
+            self._trace_schema_ready = False
+            return
+
+        self._trace_rollback_seq_at_init = seq_before
+        self._trace_schema_ready = schema_ready
+        if requested_max_traces is not None:
+            self._recall_trace_max_per_profile = clamp_max_traces(requested_max_traces)
+        elif cfg_max is not None:
+            self._recall_trace_max_per_profile = clamp_max_traces(cfg_max)
+        else:
+            self._recall_trace_max_per_profile = DEFAULT_MAX_TRACES_PER_PROFILE
+
+        if unsafe_db or not cfg_ok or seq_after != seq_before or authz_after != authz_before:
+            self._recall_tracing_enabled = False
+            return
+
+        # Authoritative SQLite authorization decision:
+        if authz_before == "1":
+            self._recall_tracing_enabled = requested_enabled is not False
+            return
+        if authz_before == "0" or seq_before > 0:
+            # Rolled back or explicitly revoked: stale config.json / kwargs can NEVER re-enable.
+            self._recall_tracing_enabled = False
+            return
+        # Fresh DB with no explicit SQLite authz row and no prior rollback:
+        # stale config.json alone NEVER enables tracing; only explicit runtime kwarg (when config
+        # does not veto with false) is permitted for isolated tests / fresh staging runs.
+        self._recall_tracing_enabled = (requested_enabled is True and cfg_enabled is not False)
+
+    def set_recall_tracing_authorized(self, enabled: bool) -> bool:
+        """Explicitly set authoritative SQLite tracing state inside an atomic write transaction."""
+        new_seq = int(self._write_tx(
+            "set_recall_tracing_authorized",
+            lambda c: set_recall_trace_authorized_on_conn(c, bool(enabled)),
+        ))
+        with self._lock:
+            self._recall_tracing_enabled = bool(enabled)
+            self._trace_rollback_seq_at_init = new_seq
+        return bool(enabled)
+
+    def drop_recall_traces(self) -> bool:
+        """Rollback helper: drop optional recall_traces table and advance stale-provider fence."""
+        existed = bool(self._write_tx("drop_recall_traces", drop_recall_trace_schema))
+        with self._lock:
+            self._recall_tracing_enabled = False
+            self._trace_schema_ready = False
+            try:
+                self._trace_rollback_seq_at_init = get_recall_trace_rollback_seq(self._conn)
+            except Exception:
+                pass
+        return existed
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -3127,6 +3258,8 @@ class AstakosStore:
         eff_ctx = ctx or self._ctx(session_id=session_id)
         now_iso = _utc_now(now)
 
+        retired_rel_ids: List[str] = []
+
         def _tx(conn: sqlite3.Connection) -> bool:
             row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
             if not row or row["status"] == "forgotten":
@@ -3135,11 +3268,17 @@ class AstakosStore:
             ok, _ = can_read_fact(eff_ctx, fact)
             if not ok or not _source_channel_allowed(eff_ctx, fact["applicable_channel"]):
                 return False
+            rel_rows = conn.execute(
+                "SELECT id FROM entity_relationships WHERE source_fact_id = ?",
+                (fact_id,),
+            ).fetchall()
+            retired_rel_ids.extend(str(r["id"]) for r in rel_rows if r["id"])
             conn.execute(
                 "UPDATE facts SET status = 'forgotten', valid_until = COALESCE(valid_until, ?), updated_at = ? WHERE id = ?",
                 (now_iso, now_iso, fact_id),
             )
             self._retire_relationships_for_sources(conn, [fact_id], new_status="forgotten", now_iso=now_iso)
+            scrub_recall_traces_on_conn(conn, eff_ctx.profile_id, [fact_id], retired_rel_ids)
             if isinstance(self.vector_backend, SqliteVecBackend):
                 self.vector_backend.sync_delete(conn, [fact_id])
             self._log(conn, "FORGET", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=fact_id, slot_key=row["slot_key"], reason=reason, source=source, ts=now_iso)
@@ -3226,6 +3365,9 @@ class AstakosStore:
         cutoff = (ref_dt - timedelta(days=int(older_than_days))).isoformat()
         profile_wide = bool(allow_profile_wide and eff_ctx.is_profile_admin)
 
+        purged_ids: List[str] = []
+        purged_rel_ids: List[str] = []
+
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
             if profile_wide:
                 rows = conn.execute(
@@ -3241,9 +3383,16 @@ class AstakosStore:
             ids = [r["id"] for r in rows]
             if ids:
                 ph = ",".join("?" for _ in ids)
+                rel_rows = conn.execute(
+                    f"SELECT id FROM entity_relationships WHERE source_fact_id IN ({ph})",
+                    tuple(ids),
+                ).fetchall()
+                purged_ids.extend(ids)
+                purged_rel_ids.extend(str(r["id"]) for r in rel_rows if r["id"])
                 conn.execute(f"DELETE FROM entity_relationships WHERE source_fact_id IN ({ph})", tuple(ids))
                 conn.execute(f"DELETE FROM fact_entity_aliases WHERE fact_id IN ({ph})", tuple(ids))
                 conn.execute(f"DELETE FROM facts WHERE id IN ({ph})", tuple(ids))
+                scrub_recall_traces_on_conn(conn, eff_ctx.profile_id, ids, purged_rel_ids)
                 if isinstance(self.vector_backend, SqliteVecBackend):
                     self.vector_backend.sync_delete(conn, ids)
                 self._log(conn, "PURGE_FORGOTTEN", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, reason=f"count={len(ids)}", source="maintenance")
@@ -3275,8 +3424,16 @@ class AstakosStore:
 
         return int(self._write_tx("reindex", _tx))
 
-    def mark_recalled(self, fact_ids: Sequence[str], *, ctx: Optional[AccessContext] = None,
-                      now: Optional[datetime] = None, relationship_hops: int = 0) -> None:
+    def mark_recalled(
+        self,
+        fact_ids: Sequence[str],
+        *,
+        ctx: Optional[AccessContext] = None,
+        now: Optional[datetime] = None,
+        relationship_hops: int = 0,
+        trace_collector: Optional[RecallTraceCollector] = None,
+        trace_total_latency_ms: Optional[float] = None,
+    ) -> None:
         if not fact_ids:
             return
         eff_ctx = ctx or self._ctx()
@@ -3294,13 +3451,50 @@ class AstakosStore:
                         (now_iso, fid),
                     )
 
-        def write(conn):
+        # Prepare, validate path/actor, truncate post-selection, and serialize JSON strictly OUTSIDE the write tx.
+        prepared_trace: Optional[PreparedRecallTrace] = None
+        if (
+            self._recall_tracing_enabled
+            and trace_collector is not None
+            and not is_unsafe_trace_path(self.db_path)
+            and not _is_plausible_native_actor_id(trace_collector.owner_user_id)
+        ):
+            try:
+                prepared_trace = trace_collector.prepare_for_persistence(
+                    total_latency_ms=float(trace_total_latency_ms or 0.0)
+                )
+            except Exception:
+                prepared_trace = None
+
+        trace_outcome = {"fenced": False, "schema_ready": self._trace_schema_ready}
+
+        def write(conn: sqlite3.Connection) -> None:
             _tx(conn)
             if relationship_hops in (1, 2):
                 self._record_relationship_counts(
                     conn, eff_ctx.profile_id, now_iso, {f"recalled_{relationship_hops}_hop": 1},
                 )
+            if self._recall_tracing_enabled and prepared_trace is not None:
+                res = insert_prepared_trace_on_conn(
+                    conn,
+                    prepared_trace,
+                    max_traces_per_profile=self._recall_trace_max_per_profile,
+                    expected_rollback_seq=self._trace_rollback_seq_at_init,
+                    schema_ready=self._trace_schema_ready,
+                    fault_hook=self._trace_fault_hook,
+                )
+                trace_outcome["fenced"] = res.fenced
+                trace_outcome["schema_ready"] = res.schema_ready
+
         self._write_tx("mark_recalled", write)
+        if prepared_trace is not None:
+            with self._lock:
+                if trace_outcome["fenced"]:
+                    # Stale provider observed rollback fence: permanently stop tracing on this instance.
+                    self._recall_tracing_enabled = False
+                    self._trace_schema_ready = False
+                elif trace_outcome["schema_ready"]:
+                    self._trace_schema_ready = True
 
     def list_active(
         self,
@@ -3419,11 +3613,15 @@ class AstakosStore:
         session_id: str = "",
         top_k: int = 16,
         now: Optional[datetime] = None,
+        trace_collector: Optional[RecallTraceCollector] = None,
     ) -> Tuple[List[Dict[str, Any]], str]:
+        _t_prep = time.perf_counter() if trace_collector is not None else 0.0
         eff_ctx = ctx or self._ctx(session_id=session_id)
         now = now or datetime.now(timezone.utc)
         active = self.list_active(ctx=eff_ctx, now=now, include_code=False)
         if not active:
+            if trace_collector is not None:
+                trace_collector.set_stage_timing("query_prep_ms", (time.perf_counter() - _t_prep) * 1000.0)
             return [], query
 
         vocab, _, _ = self._ensure_vocab_and_entities(eff_ctx, active)
@@ -3431,6 +3629,13 @@ class AstakosStore:
         q_vecs = [self.embedder.embed_query(query)]
         if norm_query != query:
             q_vecs.append(self.embedder.embed_query(norm_query))
+            if trace_collector is not None:
+                trace_collector.add_strategy("greeklish_norm")
+
+        _t_score = 0.0
+        if trace_collector is not None:
+            _t_score = time.perf_counter()
+            trace_collector.set_stage_timing("query_prep_ms", (_t_score - _t_prep) * 1000.0)
 
         cache_token = self._current_cache_token(eff_ctx, [str(r["id"]) for r in active if r.get("id")])
         with self._lock:
@@ -3442,6 +3647,8 @@ class AstakosStore:
                 cache_token=cache_token,
                 conn=self._conn,
             )
+        if trace_collector is not None:
+            trace_collector.add_strategy("dense")
 
         # FTS5 candidate ranks (sanitized OR tokens + Greek stems)
         fts_tokens = set(folded_tokens(query)) | set(folded_tokens(norm_query))
@@ -3451,6 +3658,7 @@ class AstakosStore:
                 fts_tokens.add(st)
 
         fts_ranks: Dict[str, int] = {}
+        fts_ran = False
         if fts_tokens:
             fts_expr = " OR ".join(f'"{t}"*' if len(t) >= 4 and not t.isascii() else f'"{t}"' for t in sorted(fts_tokens) if len(t) >= 2)
             if fts_expr:
@@ -3470,12 +3678,19 @@ class AstakosStore:
                             """,
                             (fts_expr, _utc_now(now), *params),
                         ).fetchall()
+                        fts_ran = True
                         for pos, fr in enumerate(fts_rows):
                             fts_ranks[fr["id"]] = pos
                     except sqlite3.OperationalError:
                         pass
 
         strong_ids = extract_strong_ids(query)
+        if trace_collector is not None:
+            if fts_ran:
+                trace_collector.add_strategy("fts5")
+                trace_collector.add_strategy("hybrid")
+            if strong_ids:
+                trace_collector.add_strategy("exact_id")
         normalized_phrase = f" {' '.join(folded_tokens(norm_query))} " if norm_query != query and not strong_ids else ""
         raw_phrase = f" {' '.join(folded_tokens(query))} " if normalized_phrase else ""
         dense_pairs = [(idx, float(dense_scores.get(f["id"], 0.0))) for idx, f in enumerate(active)]
@@ -3508,7 +3723,11 @@ class AstakosStore:
             scored.append(fact)
 
         scored.sort(key=lambda f: (-f["score"], -f["dense_score"], f["id"]))
-        return scored[:top_k], norm_query
+        top_results = scored[:top_k]
+        if trace_collector is not None:
+            trace_collector.set_stage_timing("dense_fts_ms", (time.perf_counter() - _t_score) * 1000.0)
+            trace_collector.record_candidates(top_results, stage="dense_fts", is_bridge=False, hop=0)
+        return top_results, norm_query
 
     def expand_structured_relationships(
         self,
@@ -3520,10 +3739,12 @@ class AstakosStore:
         now: Optional[datetime] = None,
         max_anchors: int = 3,
         max_bridges: int = 4,
+        trace_collector: Optional[RecallTraceCollector] = None,
     ) -> List[Dict[str, Any]]:
         """Deterministic 1-hop structured relationship expansion (active, positive, authorized relationships ONLY)."""
         if not candidates:
             return candidates
+        _t_exp = time.perf_counter() if trace_collector is not None else 0.0
         eff_ctx = ctx or self._ctx(session_id=session_id)
         now = now or datetime.now(timezone.utc)
         now_iso = _utc_now(now)
@@ -3531,6 +3752,8 @@ class AstakosStore:
         active_by_id = {f["id"]: f for f in active}
         candidates = [candidate for candidate in candidates if candidate.get("id") in active_by_id]
         if not candidates:
+            if trace_collector is not None:
+                trace_collector.set_stage_timing("structured_expand_ms", (time.perf_counter() - _t_exp) * 1000.0)
             return []
         active_by_ent: Dict[str, List[Dict[str, Any]]] = {}
         for f in active:
@@ -3544,6 +3767,8 @@ class AstakosStore:
         ]
         bridges: List[Dict[str, Any]] = []
         seen_bridges: Set[Tuple[str, str]] = set()
+        if trace_collector is not None and anchors:
+            trace_collector.add_strategy("structured_1hop")
 
         with self._lock:
             for anchor in anchors:
@@ -3589,8 +3814,26 @@ class AstakosStore:
                         b_copy["_bridge_rel_confidence"] = float(rel["confidence"])
                         bridges.append(b_copy)
                         seen_bridges.add(bkey)
+                        if trace_collector is not None:
+                            trace_collector.record_traversed_edge(
+                                rel_id=str(rel.get("id") or ""),
+                                source_fact_id=str(rel.get("source_fact_id") or ""),
+                                anchor_fact_id=str(anchor.get("id") or ""),
+                                target_fact_id=str(target_fact.get("id") or ""),
+                                direction="outgoing",
+                                hop_depth=1,
+                                stage="structured_1hop",
+                                selected=False,
+                            )
                         if len(bridges) >= max_bridges:
+                            if trace_collector is not None:
+                                trace_collector.record_candidates(bridges, stage="structured_1hop", is_bridge=True, hop=1)
+                                trace_collector.set_stage_timing("structured_expand_ms", (time.perf_counter() - _t_exp) * 1000.0)
                             return list(candidates) + bridges
+        if trace_collector is not None:
+            if bridges:
+                trace_collector.record_candidates(bridges, stage="structured_1hop", is_bridge=True, hop=1)
+            trace_collector.set_stage_timing("structured_expand_ms", (time.perf_counter() - _t_exp) * 1000.0)
         return list(candidates) + bridges
 
     def expand_bounded_relationships(
@@ -3603,6 +3846,7 @@ class AstakosStore:
         hops: int = 2,
         now: Optional[datetime] = None,
         normalized_query: str = "",
+        trace_collector: Optional[RecallTraceCollector] = None,
     ) -> Optional[List[Dict[str, Any]]]:
         """Bounded directed one- or two-edge paths with current scoped evidence.
 
@@ -3613,9 +3857,15 @@ class AstakosStore:
             raise ValueError("unsupported relationship depth")
         if not candidates or len(anchor_ids) != 1:
             return []
+        _t_bnd = time.perf_counter() if trace_collector is not None else 0.0
+        _stage = f"bounded_{hops}hop"
+        if trace_collector is not None:
+            trace_collector.add_strategy(_stage)
         now = now or datetime.now(timezone.utc)
         now_iso = _utc_now(now)
         paths: List[Dict[str, Any]] = []
+        pending_edges: List[Dict[str, Any]] = []
+        pending_path_edges: List[Tuple[int, List[Tuple[str, int, str, str]]]] = []
         # Read facts and relationships from one SQLite snapshot, including when
         # another store instance is writing. No embedding work under this lock.
         with self._lock:
@@ -3693,6 +3943,23 @@ class AstakosStore:
                                     continue
                                 if len(paths) >= 32:
                                     raise OverflowError("relationship path budget")
+                                if trace_collector is not None:
+                                    edge_keys: List[Tuple[str, int, str, str]] = []
+                                    anc_id = str(anchor.get("id") or "")
+                                    tgt_id = str(terminal.get("id") or "")
+                                    for hop_i, edge in enumerate(chain, start=1):
+                                        rid = str(edge.get("id") or "")
+                                        pending_edges.append({
+                                            "rel_id": rid,
+                                            "source_fact_id": str(edge.get("source_fact_id") or ""),
+                                            "anchor_fact_id": anc_id,
+                                            "target_fact_id": tgt_id,
+                                            "direction": "outgoing",
+                                            "hop_depth": hop_i,
+                                            "stage": _stage,
+                                        })
+                                        edge_keys.append((rid, hop_i, anc_id, tgt_id))
+                                    pending_path_edges.append((len(paths), edge_keys))
                                 paths.append({
                                     "anchor": anchor,
                                     "evidence": evidence,
@@ -3703,10 +3970,17 @@ class AstakosStore:
                                     ),
                                 })
             except OverflowError:
+                if trace_collector is not None:
+                    trace_collector.record_rejection("", "bounded_overflow", stage=_stage)
+                    prev_ms = float(trace_collector.stage_timings_ms.get("bounded_expand_ms") or 0.0)
+                    trace_collector.set_stage_timing("bounded_expand_ms", prev_ms + (time.perf_counter() - _t_bnd) * 1000.0)
                 return None
             finally:
                 self._conn.execute("ROLLBACK")
         if not paths:
+            if trace_collector is not None:
+                prev_ms = float(trace_collector.stage_timings_ms.get("bounded_expand_ms") or 0.0)
+                trace_collector.set_stage_timing("bounded_expand_ms", prev_ms + (time.perf_counter() - _t_bnd) * 1000.0)
             return []
         # Reuse the existing retrieval score when available (including its
         # normalized-query score); otherwise compute a single local query vector.
@@ -3731,6 +4005,29 @@ class AstakosStore:
                         default=0.0,
                     )
             fact["dense_score"] = scores[fid]
+        if trace_collector is not None:
+            for pe in pending_edges:
+                trace_collector.record_traversed_edge(
+                    rel_id=pe["rel_id"],
+                    source_fact_id=pe["source_fact_id"],
+                    anchor_fact_id=pe["anchor_fact_id"],
+                    target_fact_id=pe["target_fact_id"],
+                    direction=pe["direction"],
+                    hop_depth=pe["hop_depth"],
+                    stage=pe["stage"],
+                    selected=False,
+                )
+            for p_idx, p_edge_keys in pending_path_edges:
+                trace_collector.record_bounded_path_edges(_stage, p_idx, p_edge_keys)
+            bounded_cands: List[Dict[str, Any]] = []
+            for path in paths:
+                for ev_f in path["evidence"]:
+                    bounded_cands.append(ev_f)
+                bounded_cands.append(path["target"])
+            if bounded_cands:
+                trace_collector.record_candidates(bounded_cands, stage=_stage, is_bridge=True, hop=hops)
+            prev_ms = float(trace_collector.stage_timings_ms.get("bounded_expand_ms") or 0.0)
+            trace_collector.set_stage_timing("bounded_expand_ms", prev_ms + (time.perf_counter() - _t_bnd) * 1000.0)
         return paths
 
     def recall_code_graph(
