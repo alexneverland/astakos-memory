@@ -4,6 +4,10 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-rc.3] - 2026-12-19
+
+- Delete malformed trace rows containing invalid edge normalization values or non-finite JSON instead of blocking authorized forget/purge. Keep real SQLite write failures transactional.
+
 ## [0.2.0-rc.2] - 2026-12-19
 
 - Add optional local recall tracing, disabled by default, using an auxiliary v2 table inside the existing schema-v3 Memory database. No primary schema migration, new dependency or extra LLM call.

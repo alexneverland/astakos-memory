@@ -1059,11 +1059,13 @@ class RecallTracingTests(unittest.TestCase):
         mem_db = home / "astakos_memory" / "astakos_memory.db"
         conn = sqlite3.connect(str(mem_db))
         try:
-            # Inject 3 malformed trace rows referencing f["id"]
+            # Inject malformed trace rows referencing f["id"], including invalid edge and score values.
             malformed = [
                 ("rt_bad_json", "{not-json " + f["id"], "[]", "[]", "[]"),
                 ("rt_bad_type", json.dumps(["not-a-dict-" + f["id"]]), "[]", "[]", "[]"),
                 ("rt_bad_sel", "[]", "[]", "[]", json.dumps([{"not": "str"}, f["id"]])),
+                ("rt_bad_hop", "[]", "[]", json.dumps([{"rel_id": "unrelated-rel", "hop_depth": "invalid"}]), json.dumps([f["id"]])),
+                ("rt_bad_nan", json.dumps([{"fact_id": "other", "score": float("nan")}]), "[]", "[]", json.dumps([f["id"]])),
             ]
             for tid, cj, rj, ej, sj in malformed:
                 conn.execute(
@@ -1088,7 +1090,7 @@ class RecallTracingTests(unittest.TestCase):
         conn = sqlite3.connect(str(mem_db))
         try:
             bad_left = conn.execute(
-                "SELECT trace_id FROM recall_traces WHERE trace_id IN ('rt_bad_json', 'rt_bad_type', 'rt_bad_sel')"
+                "SELECT trace_id FROM recall_traces WHERE trace_id LIKE 'rt_bad_%'"
             ).fetchall()
             dump = json.dumps(conn.execute("SELECT * FROM recall_traces").fetchall())
         finally:
