@@ -11,6 +11,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import threading
 import time
@@ -39,6 +40,15 @@ from .followup import (
     is_tracked_followup_fact, project_followup_for_shortlist,
 )
 from .store import AstakosStore, _expiry_is_current, _utc_now, is_reserved_lesson_write, lifecycle_schedule_allowed
+from .recall_trace import (
+    DEFAULT_MAX_TRACES_PER_PROFILE,
+    RecallTraceCollector,
+    _is_plausible_native_actor_id,
+    atomic_write_json_file,
+    clamp_max_traces,
+    get_recall_trace_authorized_state,
+    is_unsafe_trace_path,
+)
 from .text_norm import contains_secret, memory_validity, redact_secrets, should_skip_prefetch
 
 logger = logging.getLogger(__name__)
@@ -248,6 +258,8 @@ class AstakosMemoryProvider(MemoryProvider):
         self._default_visibility: str = "global"
         self._shared_owner_channels = False
         self._show_recall_notification = False
+        self._recall_tracing_enabled = False
+        self._recall_trace_max_per_profile = DEFAULT_MAX_TRACES_PER_PROFILE
         self._last_recall_status: Optional[RecallStatus] = None
         self._turn_slot_var: contextvars.ContextVar[Optional[_TurnSlot]] = contextvars.ContextVar(
             f"astakos_turn_slot_{id(self)}",
@@ -314,6 +326,16 @@ class AstakosMemoryProvider(MemoryProvider):
 
         self._show_recall_notification = kwargs.get("show_recall_notification", file_cfg.get("show_recall_notification", False)) is True
         self._shared_owner_channels = file_cfg.get("shared_owner_channels", False) is True
+        # Defer recall_tracing_enabled & max_per_profile authorization to AstakosStore.__init__()
+        # under its synchronized SQLite read-transaction / rollback-generation boundary.
+        req_trace_enabled: Optional[bool] = (
+            (kwargs["recall_tracing_enabled"] is True) if "recall_tracing_enabled" in kwargs else None
+        )
+        req_trace_max: Optional[int] = kwargs.get("recall_trace_max_per_profile")
+        self._recall_tracing_enabled = False
+        self._recall_trace_max_per_profile = clamp_max_traces(
+            DEFAULT_MAX_TRACES_PER_PROFILE if req_trace_max is None else req_trace_max
+        )
 
         links_file = home_path / "astakos_memory" / "owner-links.json"
         try:
@@ -353,7 +375,18 @@ class AstakosMemoryProvider(MemoryProvider):
             self._owns_embedder = False
 
         self._embedder = embedder
-        self._store = AstakosStore(db_path, embedder, profile_id=prof_id, use_sqlite_vec=use_vec)
+        self._store = AstakosStore(
+            db_path,
+            embedder,
+            profile_id=prof_id,
+            use_sqlite_vec=use_vec,
+            recall_tracing_enabled=req_trace_enabled,
+            recall_trace_max_per_profile=req_trace_max,
+            recall_tracing_config_path=cfg_file,
+            recall_trace_db_path=kwargs.get("recall_trace_db_path"),
+        )
+        self._recall_tracing_enabled = self._store.recall_tracing_enabled
+        self._recall_trace_max_per_profile = self._store._recall_trace_max_per_profile
         curator_cfg = CuratorConfig(
             provider=str(kwargs.get("curator_provider") or file_cfg.get("curator_provider") or "openai-codex"),
             model=str(kwargs.get("curator_model") or file_cfg.get("curator_model") or "gpt-6.2-sol"),
@@ -479,17 +512,22 @@ class AstakosMemoryProvider(MemoryProvider):
             {"key": "use_sqlite_vec", "description": "Optional sqlite-vec index", "default": False, "type": "boolean"},
             {"key": "show_recall_notification", "description": "Show routine recall count notifications", "default": False, "type": "boolean"},
             {"key": "shared_owner_channels", "description": "Share newly curated private memories across verified linked owner channels; preserve session and explicit tool scopes", "default": False, "type": "boolean"},
+            {"key": "recall_trace_max_per_profile", "description": "Maximum bounded recall traces retained per profile (1-500)", "default": 500, "type": "integer"},
         ]
 
     def save_config(self, values: Dict[str, Any], hermes_home: str) -> None:
         target = Path(hermes_home) / "astakos_memory" / "config.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         allowed = {f["key"] for f in self.get_config_schema()}
+        # recall_tracing_enabled is SQLite-authoritative and NEVER writable via ordinary Hermes settings saves.
         clean = {k: values[k] for k in values if k in allowed and not contains_secret(str(values[k]))}
-        target.write_text(json.dumps(clean, indent=2, ensure_ascii=False), encoding="utf-8")
+        if "recall_trace_max_per_profile" in clean:
+            clean["recall_trace_max_per_profile"] = clamp_max_traces(clean["recall_trace_max_per_profile"])
+        atomic_write_json_file(target, clean)
 
     def read_config_fields(self, hermes_home: str) -> Dict[str, Any]:
-        target = Path(hermes_home) / "astakos_memory" / "config.json"
+        home = Path(hermes_home)
+        target = home / "astakos_memory" / "config.json"
         vals: Dict[str, Any] = {}
         if target.exists():
             try:
@@ -499,6 +537,25 @@ class AstakosMemoryProvider(MemoryProvider):
         if not isinstance(vals, dict):
             vals = {}
         vals.pop("owner_links", None)
+        # Expose authoritative SQLite tracing state read-only (never trust stale config.json).
+        authz_enabled = False
+        db_path = home / "astakos_memory" / "astakos_memory.db"
+        if db_path.exists() and not is_unsafe_trace_path(db_path):
+            ro_conn: Optional[sqlite3.Connection] = None
+            try:
+                ro_conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=0.5)
+                ro_conn.execute("PRAGMA query_only=ON")
+                ro_conn.execute("PRAGMA busy_timeout=500")
+                authz_enabled = get_recall_trace_authorized_state(ro_conn) == "1"
+            except Exception:
+                authz_enabled = False
+            finally:
+                if ro_conn is not None:
+                    try:
+                        ro_conn.close()
+                    except Exception:
+                        pass
+        vals["recall_tracing_enabled"] = authz_enabled
         placeholders = {f["key"]: str(f["default"]) for f in self.get_config_schema()}
         return {"values": vals, "placeholders": placeholders}
 
@@ -603,6 +660,44 @@ class AstakosMemoryProvider(MemoryProvider):
             with self._lock:
                 self._clear_session_prev_assistant(base.profile_id, sid)
 
+    def _is_verified_trace_owner(self, tctx: AccessContext, slot: Optional[_TurnSlot]) -> bool:
+        """Positive verified-owner allowlist; unknown or unverified transports never produce traces."""
+        uid = str(tctx.user_id or "").strip()
+        if not tctx.is_primary_context or _is_plausible_native_actor_id(uid) or (slot is not None and slot.is_bot):
+            return False
+        linked_channels = frozenset({"desktop", "local", "telegram", "whatsapp"})
+        local_channels = frozenset({"", "local", "desktop", "cli"})
+        orig_ch = str(tctx.origin_channel or "").strip().lower()
+        ver_ch = str(tctx.verified_channel or "").strip().lower()
+        gsk = str(tctx.gateway_session_key or "").strip().lower()
+
+        if self._linked_owners:
+            if uid not in self._linked_owners:
+                return False
+            if ver_ch not in linked_channels or orig_ch not in linked_channels:
+                return False
+            allowed_owners = set(self._owner_links.get(ver_ch, {}).values())
+            if ver_ch == "desktop":
+                allowed_owners.update(self._owner_links.get("local", {}).values())
+            return uid in allowed_owners
+
+        if tctx.is_multiplexed:
+            return False
+        if orig_ch not in local_channels or ver_ch not in local_channels:
+            return False
+        if gsk:
+            parts = gsk.split(":", 4)
+            if (
+                len(parts) != 5
+                or parts[0] != "agent"
+                or not parts[1]
+                or parts[2] not in {"local", "desktop", "cli"}
+                or parts[3] != "dm"
+                or not parts[4]
+            ):
+                return False
+        return True
+
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         slot = self._turn_slot_var.get()
         with self._lock:
@@ -629,12 +724,27 @@ class AstakosMemoryProvider(MemoryProvider):
         if is_trivial_prompt(query) or should_skip_prefetch(query):
             return ""
 
-        candidates, norm_query = self._store.search_active(query, ctx=tctx, top_k=16)
+        _store_trace_on = self._store is not None and self._store.recall_tracing_enabled
+        self._recall_tracing_enabled = _store_trace_on
+        _trace_ok = _store_trace_on and self._is_verified_trace_owner(tctx, slot)
+        _trace_t0 = time.perf_counter() if _trace_ok else 0.0
+        collector: Optional[RecallTraceCollector] = (
+            RecallTraceCollector(
+                profile_id=tctx.profile_id,
+                owner_user_id=tctx.user_id,
+                authorized_channel=tctx.verified_channel or "",
+                entry_point="prefetch",
+            )
+            if _trace_ok
+            else None
+        )
+
+        candidates, norm_query = self._store.search_active(query, ctx=tctx, top_k=16, trace_collector=collector)
         if not candidates:
             return ""
 
         direct_candidates = candidates
-        candidates = self._store.expand_structured_relationships(query, candidates, ctx=tctx)
+        candidates = self._store.expand_structured_relationships(query, candidates, ctx=tctx, trace_collector=collector)
         ents, alias_map = self._store.active_entities_and_aliases(ctx=tctx)
         selected, _ = select_prefetch_facts(
             query,
@@ -645,6 +755,7 @@ class AstakosMemoryProvider(MemoryProvider):
             extra_entities=ents,
             alias_map=alias_map,
             limit=5,
+            trace_collector=collector,
         )
         related_evidence = False
         relationship_hops = 1 if any(f.get("_bridge_via") for f in selected) else 0
@@ -657,6 +768,7 @@ class AstakosMemoryProvider(MemoryProvider):
                 paths = self._store.expand_bounded_relationships(
                     query, direct_candidates, ctx=tctx, anchor_ids=anchor_ids, hops=hops,
                     normalized_query=norm_query,
+                    trace_collector=collector,
                 )
                 if paths is None:
                     break
@@ -664,6 +776,8 @@ class AstakosMemoryProvider(MemoryProvider):
                     query, paths, ctx=tctx, normalized_query=norm_query,
                     extra_entities=ents, alias_map=alias_map, limit=5,
                     abstain_on_ambiguity=True,
+                    trace_collector=collector,
+                    trace_stage=f"bounded_{hops}hop",
                 )
                 if evidence is None:
                     break
@@ -676,7 +790,7 @@ class AstakosMemoryProvider(MemoryProvider):
         if not selected:
             return ""
 
-        self._store.mark_recalled([f["id"] for f in selected], ctx=tctx, relationship_hops=relationship_hops)
+        _t_fmt = time.perf_counter() if collector is not None else 0.0
         status = RecallStatus("Astakos Memory", len(selected), glyph="🦞")
         logger.info("Astakos Memory recalled %d memories", len(selected))
         if slot is not None:
@@ -716,7 +830,23 @@ class AstakosMemoryProvider(MemoryProvider):
                         {"id": f["id"], "revision": f.get("revision", 1), "followup_v1": followup},
                         ensure_ascii=False, separators=(",", ":"),
                     ))
-        return "\n".join(lines)
+        output = "\n".join(lines)
+        if collector is not None:
+            collector.set_stage_timing("format_ms", (time.perf_counter() - _t_fmt) * 1000.0)
+            collector.set_selected(
+                [f["id"] for f in selected],
+                has_session_facts=any((f.get("visibility") or "") == "session" for f in selected),
+            )
+            collector.set_context_inclusion("prefetch_injected" if output else None)
+        self._store.mark_recalled(
+            [f["id"] for f in selected],
+            ctx=tctx,
+            relationship_hops=relationship_hops,
+            trace_collector=collector,
+            trace_total_latency_ms=(time.perf_counter() - _trace_t0) * 1000.0 if collector is not None else None,
+        )
+        self._recall_tracing_enabled = self._store.recall_tracing_enabled
+        return output
 
     def sync_turn(
         self,
@@ -1235,9 +1365,38 @@ class AstakosMemoryProvider(MemoryProvider):
                 return json.dumps(result, ensure_ascii=False)
             query = str(args.get("query") or "").strip()
             limit = max(1, min(15, int(args.get("limit", 5))))
-            cands, _ = self._store.search_active(query, ctx=tctx, top_k=max(limit * 2, 10))
+            _store_trace_on = self._store is not None and self._store.recall_tracing_enabled
+            self._recall_tracing_enabled = _store_trace_on
+            _tool_trace_ok = _store_trace_on and self._is_verified_trace_owner(tctx, slot)
+            _tool_t0 = time.perf_counter() if _tool_trace_ok else 0.0
+            collector: Optional[RecallTraceCollector] = (
+                RecallTraceCollector(
+                    profile_id=tctx.profile_id,
+                    owner_user_id=tctx.user_id,
+                    authorized_channel=tctx.verified_channel or "",
+                    entry_point="astakos_recall",
+                )
+                if _tool_trace_ok
+                else None
+            )
+            cands, _ = self._store.search_active(query, ctx=tctx, top_k=max(limit * 2, 10), trace_collector=collector)
             picked = cands[:limit]
-            self._store.mark_recalled([r["id"] for r in picked], ctx=tctx)
+            if picked:
+                if collector is not None:
+                    for dropped in cands[limit:]:
+                        collector.record_rejection(str(dropped.get("id") or ""), "limit_cutoff", stage="tool_limit")
+                    collector.set_selected(
+                        [r["id"] for r in picked],
+                        has_session_facts=any((r.get("visibility") or "") == "session" for r in picked),
+                    )
+                    collector.set_context_inclusion("tool_returned")
+                self._store.mark_recalled(
+                    [r["id"] for r in picked],
+                    ctx=tctx,
+                    trace_collector=collector,
+                    trace_total_latency_ms=(time.perf_counter() - _tool_t0) * 1000.0 if collector is not None else None,
+                )
+                self._recall_tracing_enabled = self._store.recall_tracing_enabled
             clean_rows = [
                 {
                     "id": r["id"],

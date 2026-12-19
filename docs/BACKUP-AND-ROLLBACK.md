@@ -26,6 +26,24 @@ Keep `$HERMES_HOME/astakos_memory/config.json`, optional `$HERMES_HOME/astakos_m
 2. Restore `astakos_memory.db` (and remove stale `-wal` / `-shm` sidecars belonging to the replaced DB).
 3. Restart the Hermes gateway and inspect `astakos_stats`.
 
+## Rolling Back / Downgrading Recall Tracing (Mandatory Before Downgrade)
+
+Before downgrading to a pre-Phase-4 release (`v0.2.0-rc.1` or earlier) or disabling recall tracing permanently, run the mandatory rollback command so no forgotten references can survive in abandoned trace storage:
+
+```bash
+python scripts/install_plugin.py --rollback-recall-tracing --hermes-home "$HERMES_HOME"
+```
+
+Use `--dry-run` first to preview actions. This command requires **verified provider/gateway quiescence** (stop Hermes and all Astakos Memory processes first):
+1. Refuses symlinks / Windows reparse points on the data dir, `config.json`, DB, companion WAL/SHM/journal files, and legacy v1 files.
+2. Acquires an immediate exclusive SQLite lock (`PRAGMA busy_timeout=0`, `PRAGMA locking_mode=EXCLUSIVE`, `BEGIN EXCLUSIVE`). If any provider or process still holds an open connection (even an idle WAL connection), rollback **fails closed** (exit code `2`) without modifying `config.json`, removing files, or dropping tables.
+3. While holding the exclusive lock, executes `DROP TABLE IF EXISTS recall_traces; DELETE FROM schema_meta WHERE key = 'recall_trace_schema_version';`, sets authoritative `schema_meta('recall_trace_authorized', '0')`, advances the monotonic stale-provider fence `schema_meta('recall_trace_rollback_seq')`, and removes any abandoned legacy v1 `recall_traces.db{,-wal,-shm,-journal}` files before `COMMIT`. Rollback **never** reads or modifies `config.json` (SQLite is the sole authority).
+4. Commits, runs `PRAGMA wal_checkpoint(TRUNCATE)` (failing if `busy != 0`), and verifies post-conditions (`recall_traces` absent, `recall_trace_authorized == '0'`, no legacy v1 files remain) before releasing the lock and exiting `0`.
+5. **SQLite-authoritative startup authorization**: `schema_meta('recall_trace_authorized')` in `astakos_memory.db` is the sole authoritative source of tracing authorization. None of `--enable-recall-tracing`, `--disable-recall-tracing`, or `--rollback-recall-tracing` mirror or modify `config.json`, and `save_config()` strips `recall_tracing_enabled` so concurrent or stale unrelated Hermes settings saves can never affect tracing authorization. `read_config_fields()` reads the authoritative SQLite state read-only (`?mode=ro`). Re-enabling tracing after rollback/revocation requires an explicit operator action (`python scripts/install_plugin.py --enable-recall-tracing --hermes-home "$HERMES_HOME"`); explicit revocation uses `--disable-recall-tracing`. Stale `config.json` files or startup kwargs can never override SQLite revocation.
+6. Any stale `AstakosStore` instance that was already open and later sees a changed `recall_trace_rollback_seq` or `recall_trace_authorized == '0'` inside `mark_recalled()` aborts trace insertion without recreating `recall_traces` and permanently disables tracing on that instance.
+
+Upgrading via `scripts/install_plugin.py` (or opening `AstakosStore`) also mandatorily removes any legacy v1 `recall_traces.db*` sidecars.
+
 ## Rolling Back to Hermes Default / Mnemosyne Provider
 
 1. Restore `$HERMES_HOME/config.yaml` (or change `memory.provider:` back to your prior provider).

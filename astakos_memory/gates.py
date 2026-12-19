@@ -409,8 +409,11 @@ def select_prefetch_facts(
     alias_map: Optional[Dict[str, Set[str]]] = None,
     min_dense: float = 0.36,
     limit: int = 5,
+    trace_collector: Any = None,
 ) -> Tuple[List[Dict[str, Any]], List[Tuple[str, str]]]:
     """Authorize, filter channel/precision/confidence + structured 1-hop bridges, and dedup top-5."""
+    import time as _time
+    _t_gate = _time.perf_counter() if trace_collector is not None else 0.0
     cand_list = list(candidates)
     direct_cands = [c for c in cand_list if not c.get("_bridge_via")]
     bridge_cands = [c for c in cand_list if c.get("_bridge_via")]
@@ -419,6 +422,9 @@ def select_prefetch_facts(
     kept: List[Dict[str, Any]] = []
     kept_ids: Set[str] = set()
     rejected: List[Tuple[str, str]] = []
+    direct_rejected: List[Tuple[str, str]] = []
+    bridge_rejected: List[Tuple[str, str]] = []
+    accepted_bridge_paths: List[Tuple[str, str, bool, bool]] = []
     q_norm = normalized_query or normalize_greeklish_query(query)
     q_folded = " ".join(folded_tokens(q_norm))
     q_stems = greek_stems(q_norm)
@@ -428,21 +434,27 @@ def select_prefetch_facts(
         if ctx is not None:
             ok_auth, auth_reason = can_read_fact(ctx, fact)
             if not ok_auth:
-                rejected.append((fact["id"], f"authz:{auth_reason}"))
+                reason_s = f"authz:{auth_reason}"
+                rejected.append((fact["id"], reason_s))
+                direct_rejected.append((fact["id"], reason_s))
                 continue
 
         ok_ch, reason_ch = check_channel_compat(
             query, fact, verified_session_channel=verified_session_channel
         )
         if not ok_ch:
-            rejected.append((fact["id"], f"channel:{reason_ch}"))
+            reason_s = f"channel:{reason_ch}"
+            rejected.append((fact["id"], reason_s))
+            direct_rejected.append((fact["id"], reason_s))
             continue
 
         ok_prec, reason_prec = check_precision(
             query, fact, normalized_query=q_norm, extra_entities=extra_entities, alias_map=alias_map
         )
         if not ok_prec:
-            rejected.append((fact["id"], f"precision:{reason_prec}"))
+            reason_s = f"precision:{reason_prec}"
+            rejected.append((fact["id"], reason_s))
+            direct_rejected.append((fact["id"], reason_s))
             continue
 
         dense = float(fact.get("dense_score") or 0.0)
@@ -452,7 +464,9 @@ def select_prefetch_facts(
         overlap = len({t for t in q_stems if len(t) >= 3 and t not in _OVERLAP_STOPWORDS} & c_stems)
 
         if exact == 0 and dense < min_dense and not (fts_rk is not None and overlap >= 2):
-            rejected.append((fact["id"], f"below_confidence_floor(dense={dense:.3f})"))
+            reason_s = f"below_confidence_floor(dense={dense:.3f})"
+            rejected.append((fact["id"], reason_s))
+            direct_rejected.append((fact["id"], reason_s))
             continue
 
         kept.append(fact)
@@ -472,19 +486,24 @@ def select_prefetch_facts(
             anchor = by_id.get(bf["_bridge_via"])
             if anchor is None:
                 rejected.append((bf["id"], "bridge:missing_anchor"))
+                bridge_rejected.append((bf["id"], "bridge:missing_anchor"))
                 continue
             if ctx is not None:
                 ok_aa, r_aa = can_read_fact(ctx, anchor)
                 ok_ba, r_ba = can_read_fact(ctx, bf)
                 if not ok_aa or not ok_ba:
-                    rejected.append((bf["id"], f"bridge_authz:{r_aa or r_ba}"))
+                    reason_s = f"bridge_authz:{r_aa or r_ba}"
+                    rejected.append((bf["id"], reason_s))
+                    bridge_rejected.append((bf["id"], reason_s))
                     continue
 
             ok_a_ch, reason_a_ch = check_channel_compat(
                 query, anchor, verified_session_channel=verified_session_channel
             )
             if not ok_a_ch:
-                rejected.append((bf["id"], f"bridge_anchor_channel:{reason_a_ch}"))
+                reason_s = f"bridge_anchor_channel:{reason_a_ch}"
+                rejected.append((bf["id"], reason_s))
+                bridge_rejected.append((bf["id"], reason_s))
                 continue
 
             a_exact = int(anchor.get("exact_id_hits") or 0)
@@ -494,20 +513,25 @@ def select_prefetch_facts(
             sids = extract_strong_ids(query)
             if sids and not all(sid in a_low or sid in (bf.get("content") or "").lower() for sid in sids):
                 rejected.append((bf["id"], "bridge_anchor_missing_exact_id"))
+                bridge_rejected.append((bf["id"], "bridge_anchor_missing_exact_id"))
                 continue
             if q_ents:
                 if not any(_entities_match(qe, anchor, alias_map=alias_map) for qe in q_ents):
                     rejected.append((bf["id"], "bridge_anchor_entity_mismatch"))
+                    bridge_rejected.append((bf["id"], "bridge_anchor_entity_mismatch"))
                     continue
             elif a_exact == 0 and a_dense < min_dense and a_fts is None:
                 rejected.append((bf["id"], "bridge_anchor_low_confidence"))
+                bridge_rejected.append((bf["id"], "bridge_anchor_low_confidence"))
                 continue
 
             ok_b_ch, reason_b_ch = check_channel_compat(
                 query, bf, verified_session_channel=verified_session_channel
             )
             if not ok_b_ch:
-                rejected.append((bf["id"], f"bridge_channel:{reason_b_ch}"))
+                reason_s = f"bridge_channel:{reason_b_ch}"
+                rejected.append((bf["id"], reason_s))
+                bridge_rejected.append((bf["id"], reason_s))
                 continue
 
             ok_b_prec, reason_b_prec = check_precision(
@@ -520,7 +544,9 @@ def select_prefetch_facts(
                 anchor_content_low=a_low,
             )
             if not ok_b_prec:
-                rejected.append((bf["id"], f"bridge_precision:{reason_b_prec}"))
+                reason_s = f"bridge_precision:{reason_b_prec}"
+                rejected.append((bf["id"], reason_s))
+                bridge_rejected.append((bf["id"], reason_s))
                 continue
 
             b_dense = float(bf.get("dense_score") or 0.0)
@@ -528,14 +554,18 @@ def select_prefetch_facts(
             b_overlap = len({t for t in q_stems if len(t) >= 3 and t not in _OVERLAP_STOPWORDS} & b_stems)
             if not (has_attr_or_dom or b_dense >= min_dense or (bf.get("fts_rank") is not None and b_overlap >= 2)):
                 rejected.append((bf["id"], "bridge_no_attribute_or_confidence"))
+                bridge_rejected.append((bf["id"], "bridge_no_attribute_or_confidence"))
                 continue
 
-            if anchor["id"] not in kept_ids:
+            added_anchor = anchor["id"] not in kept_ids
+            added_target = bf["id"] not in kept_ids
+            if added_anchor:
                 kept.append(anchor)
                 kept_ids.add(anchor["id"])
-            if bf["id"] not in kept_ids:
+            if added_target:
                 kept.append(bf)
                 kept_ids.add(bf["id"])
+            accepted_bridge_paths.append((str(anchor["id"]), str(bf["id"]), added_anchor, added_target))
 
     # Semantic deduplication across kept facts
     deduped: List[Dict[str, Any]] = []
@@ -551,11 +581,53 @@ def select_prefetch_facts(
             if inter / union >= 0.72:
                 is_dup = True
                 break
-        if not is_dup:
-            deduped.append(fact)
-            dedup_toks.append(toks)
+        if is_dup:
+            if trace_collector is not None:
+                trace_collector.record_rejection(fact["id"], "dedup_jaccard", stage="gate_select")
+            continue
         if len(deduped) >= limit:
+            if trace_collector is not None:
+                trace_collector.record_rejection(fact["id"], "limit_cutoff", stage="gate_select")
+            continue
+        deduped.append(fact)
+        dedup_toks.append(toks)
+        if len(deduped) >= limit and trace_collector is None:
             break
+
+    if trace_collector is not None:
+        deduped_ids = {str(f["id"]) for f in deduped}
+        deduped_bridge_pairs = {
+            (str(f.get("_bridge_via")), str(f["id"]))
+            for f in deduped
+            if f.get("_bridge_via")
+        }
+        final_selected_paths: List[Tuple[str, str]] = []
+        rescued_fact_ids: Set[str] = set()
+        for anc_id, tgt_id, added_anchor, added_target in accepted_bridge_paths:
+            target_survived_via_bridge = added_target and (anc_id, tgt_id) in deduped_bridge_pairs
+            anchor_survived_via_bridge = added_anchor and anc_id in deduped_ids and tgt_id in deduped_ids
+            if target_survived_via_bridge or anchor_survived_via_bridge:
+                final_selected_paths.append((anc_id, tgt_id))
+                if anchor_survived_via_bridge:
+                    rescued_fact_ids.add(anc_id)
+                if target_survived_via_bridge:
+                    rescued_fact_ids.add(tgt_id)
+        for fid, reason in direct_rejected:
+            if str(fid) in rescued_fact_ids:
+                trace_collector.record_rejection(
+                    fid, reason, stage="direct_rescued_by_bridge", rescued=True
+                )
+            else:
+                trace_collector.record_rejection(
+                    fid, reason, stage="gate_select", rescued=False
+                )
+        for fid, reason in bridge_rejected:
+            trace_collector.record_rejection(
+                fid, reason, stage="gate_select", rescued=False
+            )
+        if final_selected_paths:
+            trace_collector.mark_selected_bridge_paths(final_selected_paths)
+        trace_collector.set_stage_timing("gate_select_ms", (_time.perf_counter() - _t_gate) * 1000.0)
 
     return deduped, rejected
 
@@ -608,6 +680,8 @@ def select_bounded_facts(
     min_dense: float = 0.36,
     limit: int = 5,
     abstain_on_ambiguity: bool = False,
+    trace_collector: Any = None,
+    trace_stage: str = "bounded",
 ) -> Optional[List[Dict[str, Any]]]:
     """Select one complete, unambiguous evidence chain or abstain.
 
@@ -625,9 +699,12 @@ def select_bounded_facts(
     has_attr_or_dom = _query_requests_attribute_or_domain(q_folded) or _query_requests_attribute_or_domain(
         " ".join(folded_tokens(query))
     )
-    accepted: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+    accepted: Dict[str, Tuple[Tuple[float, Tuple[str, ...], Tuple[str, ...]], List[Dict[str, Any]], List[Tuple[str, int, str, str]]]] = {}
     roots: Set[str] = set()
-    for path in paths:
+    path_list = list(paths)
+    if trace_collector is not None and not path_list:
+        trace_collector.record_rejection("", "bounded_no_paths", stage=trace_stage)
+    for path_idx, path in enumerate(path_list):
         anchor, target = path["anchor"], path["target"]
         if not any(_entities_match(qe, {"entity": anchor.get("entity")}, alias_map=alias_map) for qe in q_ents):
             continue
@@ -652,19 +729,33 @@ def select_bounded_facts(
             alias_map=alias_map, bridge_entity=path["entity"],
             anchor_content_low=" ".join(f["content"] for f in chain[:-1]),
         )[0]:
+            if trace_collector is not None:
+                trace_collector.record_rejection(target["id"], "precision", stage=trace_stage)
             continue
         dense = float(target.get("dense_score") or 0)
         if not has_attr_or_dom and dense < min_dense:
+            if trace_collector is not None:
+                trace_collector.record_rejection(target["id"], "bounded_low_confidence", stage=trace_stage)
             continue
         roots.add(anchor.get("entity_id") or fold_greek(anchor.get("entity") or ""))
         score = dense + 0.4 * float(path["confidence"])
+        edge_keys = (
+            list(getattr(trace_collector, "bounded_path_edge_keys", {}).get((str(trace_stage or "")[:32], path_idx)) or ())
+            if trace_collector is not None
+            else []
+        )
+        ordered_rel_ids = tuple(k[0] for k in edge_keys)
+        rank_key = (-score, tuple(f["id"] for f in chain), ordered_rel_ids)
         old = accepted.get(target["id"])
-        if old is None or (-score, tuple(f["id"] for f in chain)) < (
-            -old[0], tuple(f["id"] for f in old[1])
-        ):
-            accepted[target["id"]] = (score, chain)
+        if old is None or rank_key < old[0]:
+            accepted[target["id"]] = (rank_key, chain, edge_keys)
     if len(accepted) > 1 or len(roots) > 1:
+        if trace_collector is not None:
+            trace_collector.record_rejection("", "bounded_ambiguous", stage=trace_stage)
         return None if abstain_on_ambiguity else []
     if not accepted:
         return []
-    return next(iter(accepted.values()))[1]
+    _, chosen_chain, chosen_edge_keys = next(iter(accepted.values()))
+    if trace_collector is not None and chosen_edge_keys:
+        trace_collector.mark_selected_edge_keys(chosen_edge_keys, stage=trace_stage)
+    return chosen_chain

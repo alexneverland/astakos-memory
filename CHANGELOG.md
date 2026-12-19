@@ -4,6 +4,16 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-rc.2] - 2026-12-19
+
+- Add optional local recall tracing, disabled by default, using an auxiliary v2 table inside the existing schema-v3 Memory database. No primary schema migration, new dependency or extra LLM call.
+- Record bounded, non-empty recall telemetry with opaque fact and relationship references, explicit selection and exact bounded graph path attribution. Prioritize selected paths before persisted caps (32 candidates, 16 edges, 16 KiB per trace, up to 500 traces per profile). Zero-result and code-graph recalls are not tracked.
+- Restrict traces to verified owners and supported scopes; revalidate live references and atomically scrub or delete traces with forget/purge, including malformed rows.
+- Prepare telemetry outside the existing recall bookkeeping transaction; persist via a savepoint. Tracing is best effort; SQLite remains single-writer.
+- SQLite authorization is authoritative. Explicit installer CLI enable/disable operations do not read or mirror config.json. Rollback requires stopped providers, revokes authorization, removes legacy v1 trace storage and the v2 table, and fences stale providers.
+- Compatible with Astakos Memory Explorer and unchanged Astakos Follow-up Bridge rc.1.
+- Independent integrated review: 369 Memory, 25 Explorer and 237 Bridge tests passed on installed Hermes in isolated profiles. Production tracing remains opt-in; real-world extraction accuracy and recall quality are not established by synthetic tests.
+
 ## [0.2.0-rc.1] - 2026-12-18
 
 - First release candidate, including the relationship reliability improvements tested in the local beta.12 preview.
