@@ -25,6 +25,9 @@ All notable changes to Astakos Memory are documented in this file.
       - Sample fresh UTC time inside `update_fact._tx()` after acquiring the write lock when `now is None or host_local_time`, so concurrent competing episodes created with normal timestamps after LLM inference began or while waiting for the write lock are never hidden by `valid_from > now_dt`.
       - Union the turn's initial authorized `turn_pending` snapshot with fresh transactional `live_pending` observations (by fact ID, preferring fresh rows) inside `_validate_live_completion()` so earlier completion proposals in the same turn never weaken ambiguity protection for subsequent proposals.
       - Require normalized `completion_evidence` to match a contiguous owner-text excerpt at Unicode token boundaries (`_matches_verbatim_at_token_boundaries`), rejecting partial-word matches such as `West Hall` inside `Northwest Hall` while preserving Greek/Greeklish/English punctuation and diacritic folding.
+      - **Batch-level mixed-op order independence & invisible Unicode stripping**:
+        - Pre-collect authorized pending `followup_v1` episodes introduced by the same batch (`ADD`, reopening `UPDATE`, `SPLIT_UPDATE`, `MERGE`, skipping invalid/secret/unauthorized ops) via `_collect_batch_introduced_pending()` and include them in `turn_pending` unioned with fresh transactional `live_pending`, eliminating mixed-operation proposal-order sensitivity.
+        - Strip Unicode Format (`Cf`), non-spacing mark (`Mn`), and non-whitespace control (`Cc`) characters via stdlib `unicodedata.category` in `_normalize_verbatim_quote()` and `_message_identifying_tokens()` (and treat `Mc`/`Me` marks as token chars), preventing soft-hyphen/ZWSP/ZWNJ/ZWJ/CGJ/variation-selector characters from manufacturing false token boundaries or padding evidence length.
 
 
 ## [0.2.0-rc.3] - 2026-12-19
