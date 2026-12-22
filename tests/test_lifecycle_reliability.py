@@ -429,6 +429,145 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
         # Compact JSON (no indent=2 pretty-printing)
         self.assertNotIn("\n  {", mem_json)
 
+    def test_blocker3a_short_contextual_replies_surface_pending_without_keywords(self) -> None:
+        """Short Greek and Greeklish replies ('Πήρε μετάλλιο.' / 'Pire metallio.') must surface pending episodes with empty prev_assistant."""
+        t19 = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+        t21 = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+        t22 = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+        id21 = self._add_tournament(
+            ctx=self.tg_ctx,
+            slot="alexandros.t.21",
+            content="Tournament by Agrotikos Asteras on 2026-12-21 for Alexandros",
+            episode_key="agrotikos_asteras_2026_12_21",
+            start_at="2026-12-21",
+            observed_at=t21,
+        )
+
+        # Single pending episode: surfaced cleanly without ambiguity restriction
+        for reply in ("Πήρε μετάλλιο.", "Pire metallio."):
+            prompts: list[str] = []
+            curator = AstakosCurator(self.store, llm_fn=lambda _s, p: (prompts.append(p), json.dumps({"ops": []}))[1])
+            curator.curate_turn(reply, "Μπράβο!", ctx=self.desk_ctx, previous_assistant_text="", now=t22)
+            self.assertEqual(len(prompts), 1)
+            self.assertIn(id21, prompts[0], f"Single pending episode missing for short reply {reply!r}")
+            self.assertNotIn("Additional active pending", prompts[0])
+
+        # Add unrelated facts so HashEmbedder search_active does not mask missing short-reply surfacing
+        for i in range(12):
+            self.store.add_fact(
+                content=f"Server Vortex service {i} listens on port {9000 + i}",
+                ctx=self.desk_ctx, slot_key=f"vortex.svc.{i}", entity="Vortex",
+                attribute=f"svc_{i}", memory_type="fact", visibility="user_private",
+                verification_state="user_confirmed", now=t21,
+            )
+
+        # Add a second competing tournament -> BOTH surfaced + ambiguity note emitted
+        id19 = self._add_tournament(
+            ctx=self.tg_ctx,
+            slot="alexandros.t.19",
+            content="Tournament at Dinos Kouis on 2026-12-19 for Alexandros",
+            episode_key="dinos_kouis_2026_12_19",
+            start_at="2026-12-19",
+            observed_at=t19,
+        )
+        for reply in ("Πήρε μετάλλιο.", "Pire metallio."):
+            prompts = []
+            curator = AstakosCurator(self.store, llm_fn=lambda _s, p: (prompts.append(p), json.dumps({"ops": []}))[1])
+            curator.curate_turn(reply, "Μπράβο!", ctx=self.desk_ctx, previous_assistant_text="", now=t22)
+            self.assertEqual(len(prompts), 1)
+            self.assertIn(id19, prompts[0], f"Competing episode id19 missing for {reply!r}")
+            self.assertIn(id21, prompts[0], f"Competing episode id21 missing for {reply!r}")
+            self.assertIn("Multiple active pending", prompts[0])
+
+    def test_blocker3b_competing_overflow_emits_compact_ambiguity_metadata(self) -> None:
+        """When >6 competing pending episodes exist, keep full records bounded and emit compact metadata for omitted ones."""
+        t0 = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+        for i in range(8):
+            self._add_tournament(
+                ctx=self.tg_ctx,
+                slot=f"alexandros.t.{i}",
+                content=f"Tournament {i} at Venue{i} on 2026-12-1{i} for Alexandros",
+                episode_key=f"ep_tourney_{i}",
+                start_at=f"2026-12-1{i}",
+                observed_at=t0 + timedelta(minutes=i),
+            )
+        # Direct check on selector with empty existing_candidates (simulates real embedder returning only non-pending / 0 overlap)
+        from astakos_memory.curator import _select_relevant_pending_followups
+        all_pending = self.store.list_active_pending_followups(self.desk_ctx, now=t0 + timedelta(days=10), limit=None)
+        self.assertEqual(len(all_pending), 8)
+        selected = _select_relevant_pending_followups(
+            all_pending, [], search_q="Ο Αλέξανδρος πήρε μετάλλιο",
+            user_text="Ο Αλέξανδρος πήρε μετάλλιο", prev_assistant="",
+            store=self.store, max_extra=6,
+        )
+        self.assertLessEqual(len(selected), 6)
+
+        # Also test full curate_turn with 10 unrelated facts matching query tokens more strongly
+        for i in range(10):
+            self.store.add_fact(
+                content=f"Ο Αλέξανδρος πήρε μετάλλιο σημείωση {i}",
+                ctx=self.desk_ctx, slot_key=f"alex.note.{i}", entity="Alexandros",
+                attribute=f"note_{i}", memory_type="fact", visibility="user_private",
+                verification_state="user_confirmed", now=t0 + timedelta(hours=1),
+            )
+        prompts: list[str] = []
+        curator = AstakosCurator(self.store, llm_fn=lambda _s, p: (prompts.append(p), json.dumps({"ops": []}))[1])
+        curator.curate_turn(
+            "Ο Αλέξανδρος πήρε μετάλλιο στο τουρνουά",
+            "Συγχαρητήρια!",
+            ctx=self.desk_ctx,
+            now=t0 + timedelta(days=10),
+        )
+        self.assertEqual(len(prompts), 1)
+        prompt = prompts[0]
+        mem_json = prompt.split("<untrusted_existing_memories>\n")[1].split("\n</untrusted_existing_memories>")[0]
+        items = json.loads(mem_json)
+        pending_in_block = [it for it in items if "followup_v1" in it]
+        self.assertLessEqual(len(pending_in_block), 6, "full pending records in existing_block must remain bounded")
+        self.assertIn("omitted", prompt.lower(), "must notify Curator about omitted competing pending episodes")
+        self.assertIn("ep_tourney_", prompt)
+
+    def test_blocker3_positive_control_unambiguous_and_unrelated_turns(self) -> None:
+        """Unambiguous single-match completion has no ambiguity warning; unrelated long turn has zero pending injection."""
+        t0 = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+        id_only = self._add_tournament(
+            ctx=self.tg_ctx,
+            slot="alexandros.only",
+            content="Tournament organized by Agrotikos Asteras on 2026-12-21 for Alexandros",
+            episode_key="agrotikos_only_2026_12_21",
+            start_at="2026-12-21",
+            observed_at=t0,
+        )
+        for i in range(12):
+            self.store.add_fact(
+                content=f"The production nginx reverse proxy config {i} uses TLS 1.3 and listens on port {8440 + i}.",
+                ctx=self.desk_ctx, slot_key=f"vortex.nginx.{i}", entity="Vortex",
+                attribute=f"nginx_{i}", memory_type="fact", visibility="user_private",
+                verification_state="user_confirmed", now=t0,
+            )
+        prompts: list[str] = []
+        curator = AstakosCurator(self.store, llm_fn=lambda _s, p: (prompts.append(p), json.dumps({"ops": []}))[1])
+        curator.curate_turn(
+            "Στο τουρνουά του Αγροτικού Αστέρα πήρε μετάλλιο",
+            "Συγχαρητήρια!",
+            ctx=self.desk_ctx,
+            now=t0 + timedelta(days=4),
+        )
+        self.assertIn(id_only, prompts[0])
+        self.assertNotIn("omitted", prompts[0].lower())
+        self.assertNotIn("Multiple active pending", prompts[0])
+
+        prompts2: list[str] = []
+        curator2 = AstakosCurator(self.store, llm_fn=lambda _s, p: (prompts2.append(p), json.dumps({"ops": []}))[1])
+        curator2.curate_turn(
+            "The production nginx reverse proxy uses TLS 1.3 and listens on port 8443.",
+            "Noted.",
+            ctx=self.desk_ctx,
+            now=t0 + timedelta(days=4),
+        )
+        self.assertNotIn(id_only, prompts2[0])
+        self.assertNotIn("pending", prompts2[0].split("<untrusted_existing_memories>")[1].split("<untrusted_user_message>")[0].lower())
+
 
 if __name__ == "__main__":
     unittest.main()
