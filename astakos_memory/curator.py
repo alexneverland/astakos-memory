@@ -13,7 +13,15 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
 from .reminder_context import ReminderReference, select_batch_member
-from .followup import is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, sanitize_structured_value_for_curator
+from .followup import (
+    FOLLOWUP_RESOLVED,
+    canonical_category,
+    canonical_status,
+    is_pending_tracked_followup,
+    is_tracked_followup_fact,
+    project_followup_for_shortlist,
+    sanitize_structured_value_for_curator,
+)
 from .document import KEY as DOCUMENT_KEY, document_slot_reserved, has_document, project_document
 from .gates import DEICTIC_CHANNEL_CUE_RE, _OVERLAP_STOPWORDS, _entities_match, extract_explicit_query_channels, fact_applicable_channel
 from .store import (
@@ -148,6 +156,93 @@ def _bilingual_stems(text: str) -> Set[str]:
             if len(pk) >= 4:
                 out.add(pk)
     return out
+
+
+def _message_identifying_tokens(text: str) -> Set[str]:
+    """Language-independent identifying stems and numeric date tokens from an owner message."""
+    raw = text or ""
+    tokens = _bilingual_stems(raw)
+    for num in re.findall(r"(?<!\w)\d{1,4}(?!\w)", raw):
+        tokens.add(num)
+        stripped = num.lstrip("0")
+        if stripped:
+            tokens.add(stripped)
+    for iso in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", raw):
+        tokens.add(iso)
+        _y, m, d = iso.split("-")
+        tokens.add(f"{d.lstrip('0') or '0'}/{m.lstrip('0') or '0'}")
+    for dm in re.findall(r"\b(\d{1,2})/(\d{1,2})(?:/\d{2,4})?\b", raw):
+        d, m = dm[0].lstrip("0") or "0", dm[1].lstrip("0") or "0"
+        tokens.add(f"{d}/{m}")
+        tokens.add(d)
+    return tokens
+
+
+def _episode_identifying_tokens(fact: Dict[str, Any]) -> Tuple[Set[str], str, Set[str], str]:
+    """Extract distinguishing stems, numeric dates, entity, and canonical category for a pending follow-up."""
+    fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
+    ent = str(fact.get("entity") or "")
+    ent_folded = fold_greek(ent).strip()
+    ent_stems = _bilingual_stems(ent)
+    cat = canonical_category(fv.get("category"))
+    body = " ".join((
+        ent,
+        str(fact.get("content") or ""),
+        str(fact.get("slot_key") or "").replace(".", " ").replace("_", " "),
+        str(fv.get("notification_title") or ""),
+        str(fv.get("episode_key") or "").replace("_", " "),
+    ))
+    tokens = _message_identifying_tokens(body)
+    for raw_date in (fv.get("start_at"), fv.get("due_at"), fv.get("check_at"), fact.get("observed_at")):
+        if isinstance(raw_date, str) and raw_date.strip():
+            d10 = raw_date.strip()[:10]
+            tokens.add(d10)
+            parts = d10.split("-")
+            if len(parts) == 3 and all(p.isdigit() for p in parts):
+                y, m, d = parts
+                tokens.add(y)
+                tokens.add(d)
+                tokens.add(d.lstrip("0") or "0")
+                tokens.add(f"{d.lstrip('0') or '0'}/{m.lstrip('0') or '0'}")
+    return tokens, ent_folded, ent_stems, cat
+
+
+def _completion_ambiguity_error(
+    target: Dict[str, Any],
+    all_pending: List[Dict[str, Any]],
+    *,
+    user_text: str,
+    prev_assistant: str = "",
+) -> Optional[str]:
+    """Reject resolving a competing pending episode unless the owner message uniquely identifies it."""
+    other_pending = [f for f in all_pending if f.get("id") != target.get("id")]
+    if not other_pending:
+        return None
+    msg_tokens = _message_identifying_tokens(user_text)
+    tgt_tokens, tgt_ent, tgt_ent_stems, tgt_cat = _episode_identifying_tokens(target)
+    competitors: List[Tuple[Set[str], str, Set[str], str]] = []
+    for other in other_pending:
+        o_tokens, o_ent, o_ent_stems, o_cat = _episode_identifying_tokens(other)
+        same_entity = bool(
+            (tgt_ent and o_ent == tgt_ent)
+            or (tgt_ent_stems and o_ent_stems and (tgt_ent_stems & o_ent_stems))
+        )
+        same_cat_overlap = bool(tgt_cat and o_cat == tgt_cat and bool(tgt_tokens & o_tokens))
+        same_cat_unanchored = bool(tgt_cat and o_cat == tgt_cat and not (msg_tokens & tgt_tokens))
+        if same_entity or same_cat_overlap or same_cat_unanchored:
+            competitors.append((o_tokens, o_ent, o_ent_stems, o_cat))
+    if not competitors:
+        return None
+    if all(bool((msg_tokens & tgt_tokens) - o_tokens) for o_tokens, _, _, _ in competitors):
+        return None
+    if looks_like_short_confirmation(user_text or "") and (prev_assistant or "").strip():
+        prev_tokens = _message_identifying_tokens(prev_assistant)
+        if all(
+            bool((prev_tokens & tgt_tokens) - o_tokens) and not bool((prev_tokens & o_tokens) - tgt_tokens)
+            for o_tokens, _, _, _ in competitors
+        ):
+            return None
+    return "ambiguous_pending_followup_completion"
 
 
 def _select_pending_followups_with_context(
@@ -1272,6 +1367,7 @@ class AstakosCurator:
             return {"status": "skipped", "outcome": "reminder_explicit_command", "ops_applied": 0, "results": []}
         omitted_pending: List[Dict[str, Any]] = []
         ambiguous_short_pending = False
+        all_pending: List[Dict[str, Any]] = []
         if referenced is not None:
             candidates = list(referenced.values())
             slot_versions = {}
@@ -1541,6 +1637,19 @@ class AstakosCurator:
                     results.append({"action": action, "status": "rejected",
                                     "reason": "tracked_followup_requires_matching_envelope"})
                     continue
+                if (referenced is None and not episode_command and all_pending
+                        and is_pending_tracked_followup(old_type, target.get("relation_type"), target.get("structured_value"))
+                        and canonical_status(patch.get("status")) in FOLLOWUP_RESOLVED):
+                    ambig_err = _completion_ambiguity_error(
+                        target,
+                        all_pending,
+                        user_text=effective_user,
+                        prev_assistant=raw_prev,
+                    )
+                    if ambig_err:
+                        had_invalid_op = True
+                        results.append({"action": action, "status": "rejected", "reason": ambig_err})
+                        continue
             if referenced is not None and action != "NOOP":
                 # A contextual reply can update only the receipt-bound
                 # lifecycle, never reschedule another item, forget, split,

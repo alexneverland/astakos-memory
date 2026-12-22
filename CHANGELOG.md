@@ -15,6 +15,7 @@ All notable changes to Astakos Memory are documented in this file.
   - **Curator ambiguity & contextual short replies**:
     - Support short contextual non-question replies (`1 <= tokens <= 5`, e.g., `"Πήρε μετάλλιο."` / `"Pire metallio."`) without hardcoded completion keywords or requiring `previous_assistant_text`: surface a single pending episode cleanly, or cap full records (`<= 4`) with an ambiguity note when multiple active pending episodes exist.
     - Emit compact non-prose ambiguity metadata (`episode_key|category|entity|date`) in the user prompt whenever competing pending episodes overflow `max_extra=6`, instructing the Curator to return `NOOP` unless uniquely identified. `_CURATOR_SYSTEM_PROMPT` stays at `5,861` chars (`< 5,900`), zero extra LLM calls, zero retrieval ranking changes.
+  - **Deterministic completion ambiguity guard**: Add `_completion_ambiguity_error()` before durable curator writes in `curate_turn()` so resolving a competing pending `followup_v1` episode requires distinguishing identifying stems or numeric date tokens in the owner message (or an explicit short confirmation replying to an unambiguous assistant turn). A model-supplied `episode_key` alone cannot close an ambiguous competing episode (`ambiguous_pending_followup_completion`). Zero hardcoded completion keywords, zero extra LLM calls.
 
 
 ## [0.2.0-rc.3] - 2026-12-19

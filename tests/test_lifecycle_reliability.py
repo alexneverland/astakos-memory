@@ -568,6 +568,128 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
         self.assertNotIn(id_only, prompts2[0])
         self.assertNotIn("pending", prompts2[0].split("<untrusted_existing_memories>")[1].split("<untrusted_user_message>")[0].lower())
 
+    def test_deterministic_completion_ambiguity_blocks_short_replies_allows_explicit_and_single(self) -> None:
+        """Even if the model emits a matching episode_key, ambiguous short replies must NOT close competing episodes."""
+        t19 = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+        t21 = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+        t22 = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+        id19 = self._add_tournament(
+            ctx=self.tg_ctx,
+            slot="alexandros.tournament.dinos_kouis",
+            content="Tournament at Dinos Kouis on 2026-12-19 for Alexandros",
+            episode_key="dinos_kouis_2026_12_19",
+            start_at="2026-12-19",
+            observed_at=t19,
+        )
+        id21 = self._add_tournament(
+            ctx=self.tg_ctx,
+            slot="alexandros.tournament.agrotikos_asteras",
+            content="Tournament organized by Agrotikos Asteras on 2026-12-21 for Alexandros",
+            episode_key="agrotikos_asteras_2026_12_21",
+            start_at="2026-12-21",
+            observed_at=t21,
+        )
+
+        def aggressive_close(_sys: str, _prompt: str) -> str:
+            return json.dumps({
+                "ops": [{
+                    "action": "UPDATE",
+                    "replaces_id": id21,
+                    "memory_type": "fact",
+                    "verification_state": "user_confirmed",
+                    "entity": "Alexandros",
+                    "attribute": "tournament",
+                    "content": "Alexandros received a medal.",
+                    "structured_value": {"followup_v1": {
+                        "category": "appointment",
+                        "status": "completed",
+                        "episode_key": "agrotikos_asteras_2026_12_21",
+                    }},
+                }]
+            })
+
+        curator = AstakosCurator(self.store, llm_fn=aggressive_close)
+        for ambig_msg in ("Πήρε μετάλλιο.", "Pire metallio.", "Ο Αλέξανδρος πήρε μετάλλιο."):
+            res = curator.curate_turn(ambig_msg, "Μπράβο!", ctx=self.desk_ctx, previous_assistant_text="", now=t22)
+            self.assertEqual(res["ops_applied"], 0, f"Ambiguous reply {ambig_msg!r} must NOT close competing episode: {res}")
+            self.assertEqual(res["results"][0]["reason"], "ambiguous_pending_followup_completion")
+            self.assertEqual(self.store._active_fact_by_id(id19, self.tg_ctx, now=t22)["structured_value"]["followup_v1"]["status"], "scheduled")
+            self.assertEqual(self.store._active_fact_by_id(id21, self.tg_ctx, now=t22)["structured_value"]["followup_v1"]["status"], "scheduled")
+
+        # Explicitly identified completions SUCCEED (Greek organizer, Greeklish organizer, date)
+        for explicit_msg in (
+            "Στο τουρνουά του Αγροτικού Αστέρα πήρε μετάλλιο.",
+            "Sto agrotiko astera pire metallio",
+            "Στο τουρνουά στις 21 πήρε μετάλλιο",
+        ):
+            # Fresh isolated store per explicit control
+            with tempfile.TemporaryDirectory() as td:
+                s2 = AstakosStore(Path(td) / "m.db", HashEmbedder(), profile_id="prof-life")
+                try:
+                    c_tg = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-tg", origin_channel="telegram", verified_channel="telegram")
+                    c_dk = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-dk", origin_channel="desktop", verified_channel="desktop")
+                    s2.add_fact(
+                        content="Tournament at Dinos Kouis on 2026-12-19 for Alexandros",
+                        ctx=c_tg, slot_key="t.19", entity="Alexandros", attribute="tournament",
+                        memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                        structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep19", "start_at": "2026-12-19"}},
+                        now=t19,
+                    )
+                    r21 = s2.add_fact(
+                        content="Tournament organized by Agrotikos Asteras on 2026-12-21 for Alexandros",
+                        ctx=c_tg, slot_key="t.21", entity="Alexandros", attribute="tournament",
+                        memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                        structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep21", "start_at": "2026-12-21"}},
+                        now=t21,
+                    )
+                    t21_id = r21["id"]
+                    cur2 = AstakosCurator(s2, llm_fn=lambda _s, _p, tid=t21_id: json.dumps({
+                        "ops": [{
+                            "action": "UPDATE", "replaces_id": tid, "memory_type": "fact",
+                            "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                            "content": "Medal at Agrotikos Asteras on 2026-12-21",
+                            "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep21"}},
+                        }]
+                    }))
+                    out = cur2.curate_turn(explicit_msg, "Συγχαρητήρια!", ctx=c_dk, previous_assistant_text="", now=t22)
+                    self.assertEqual(out["ops_applied"], 1, f"Explicit completion {explicit_msg!r} failed: {out}")
+                finally:
+                    s2.close()
+
+        # Genuinely unambiguous single tournament + unrelated repair -> short reply SUCCEEDS
+        with tempfile.TemporaryDirectory() as td:
+            s3 = AstakosStore(Path(td) / "m.db", HashEmbedder(), profile_id="prof-life")
+            try:
+                c_tg = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-tg", origin_channel="telegram", verified_channel="telegram")
+                c_dk = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-dk", origin_channel="desktop", verified_channel="desktop")
+                s3.add_fact(
+                    content="Boiler pump repair at home",
+                    ctx=c_tg, slot_key="home.repair", entity="Boiler", attribute="repair",
+                    memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                    structured_value={"followup_v1": {"category": "repair", "status": "pending", "responsibility": "owner", "episode_key": "ep_boiler"}},
+                    now=t19,
+                )
+                rt = s3.add_fact(
+                    content="Tournament organized by Agrotikos Asteras on 2026-12-21 for Alexandros",
+                    ctx=c_tg, slot_key="t.only", entity="Alexandros", attribute="tournament",
+                    memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                    structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_only", "start_at": "2026-12-21"}},
+                    now=t21,
+                )
+                t_id = rt["id"]
+                cur3 = AstakosCurator(s3, llm_fn=lambda _s, _p, tid=t_id: json.dumps({
+                    "ops": [{
+                        "action": "UPDATE", "replaces_id": tid, "memory_type": "fact",
+                        "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                        "content": "Alexandros received a medal.",
+                        "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_only"}},
+                    }]
+                }))
+                out3 = cur3.curate_turn("Πήρε μετάλλιο.", "Μπράβο!", ctx=c_dk, previous_assistant_text="", now=t22)
+                self.assertEqual(out3["ops_applied"], 1, f"Single unambiguous tournament completion failed: {out3}")
+            finally:
+                s3.close()
+
 
 if __name__ == "__main__":
     unittest.main()
