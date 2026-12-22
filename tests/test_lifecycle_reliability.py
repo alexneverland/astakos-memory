@@ -1,0 +1,362 @@
+"""Natural-language delayed/cross-channel completion and episode disambiguation regressions."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from astakos_memory.authz import AccessContext
+from astakos_memory.curator import _CURATOR_SYSTEM_PROMPT, AstakosCurator
+from astakos_memory.embedder import HashEmbedder
+from astakos_memory.followup import reconcile_followup_patch
+from astakos_memory.store import AstakosStore
+
+_ENV_BRIDGE_REPO = os.environ.get("ASTAKOS_BRIDGE_REPO", "").strip()
+if _ENV_BRIDGE_REPO and Path(_ENV_BRIDGE_REPO).is_dir() and _ENV_BRIDGE_REPO not in sys.path:
+    sys.path.insert(0, _ENV_BRIDGE_REPO)
+
+
+class TestFollowupLifecycleMemory(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name)
+        (self.home / "astakos_memory").mkdir(parents=True, exist_ok=True)
+        self.db_path = self.home / "astakos_memory" / "astakos_memory.db"
+        self.store = AstakosStore(self.db_path, HashEmbedder(), profile_id="prof-life")
+        self.addCleanup(self.store.close)
+        self.tg_ctx = AccessContext(
+            profile_id="prof-life",
+            user_id="owner-1",
+            session_id="s-tg",
+            origin_channel="telegram",
+            verified_channel="telegram",
+        )
+        self.desk_ctx = AccessContext(
+            profile_id="prof-life",
+            user_id="owner-1",
+            session_id="s-desk",
+            origin_channel="desktop",
+            verified_channel="desktop",
+        )
+        self.other_ctx = AccessContext(
+            profile_id="prof-life",
+            user_id="owner-2",
+            session_id="s-other",
+            origin_channel="desktop",
+            verified_channel="desktop",
+        )
+
+    def _add_tournament(self, *, ctx: AccessContext, slot: str, content: str, episode_key: str, start_at: str, observed_at: datetime) -> str:
+        res = self.store.add_fact(
+            content=content,
+            ctx=ctx,
+            slot_key=slot,
+            entity="Alexandros",
+            attribute="tournament",
+            memory_type="fact",
+            visibility="user_private",
+            applicable_channel=None,
+            verification_state="user_confirmed",
+            structured_value={
+                "followup_v1": {
+                    "category": "appointment",
+                    "status": "scheduled",
+                    "responsibility": "owner",
+                    "episode_key": episode_key,
+                    "start_at": start_at,
+                }
+            },
+            now=observed_at,
+        )
+        self.assertEqual(res["status"], "added", res)
+        return res["id"]
+
+    def test_prompt_has_disambiguation_rules_without_hardcoded_completion_keywords(self) -> None:
+        self.assertLess(len(_CURATOR_SYSTEM_PROMPT), 5900)
+        self.assertIn("abstain from closing any", _CURATOR_SYSTEM_PROMPT)
+        self.assertIn("Delayed/indirect/cross-channel outcomes", _CURATOR_SYSTEM_PROMPT)
+        # Ensure we did NOT add hardcoded multilingual completion keywords to curator prompt
+        for kw in ("πήρε μετάλλιο", "μεταλλιο", "κέρδισε", "κερδισε", "won medal", "received medal"):
+            self.assertNotIn(kw, _CURATOR_SYSTEM_PROMPT.lower())
+
+    def test_distinct_tournaments_both_surfaced_with_temporal_anchors(self) -> None:
+        t19 = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+        t21 = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+        t22 = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+        id19 = self._add_tournament(
+            ctx=self.tg_ctx,
+            slot="alexandros.tournament.dinos_kouis",
+            content="Tournament at Dinos Kouis on 2026-12-19 for Alexandros",
+            episode_key="dinos_kouis_2026_12_19",
+            start_at="2026-12-19",
+            observed_at=t19,
+        )
+        id21 = self._add_tournament(
+            ctx=self.tg_ctx,
+            slot="alexandros.tournament.agrotikos_asteras",
+            content="Tournament organized by Agrotikos Asteras on 2026-12-21 for Alexandros",
+            episode_key="agrotikos_asteras_2026_12_21",
+            start_at="2026-12-21",
+            observed_at=t21,
+        )
+
+        # Foreign owner cannot see either pending follow-up
+        self.assertEqual(self.store.list_active_pending_followups(self.other_ctx, now=t22), [])
+
+        captured_prompts: list[str] = []
+
+        def judge(_sys: str, user_prompt: str) -> str:
+            captured_prompts.append(user_prompt)
+            return json.dumps({"ops": []})
+
+        curator = AstakosCurator(self.store, llm_fn=judge)
+        curator.curate_turn(
+            "Ο Αλέξανδρος τα πήγε πολύ καλά",
+            "Χαίρομαι που άκουσα νέα!",
+            ctx=self.desk_ctx,
+            now=t22,
+        )
+        self.assertEqual(len(captured_prompts), 1)
+        prompt = captured_prompts[0]
+        self.assertIn(id19, prompt)
+        self.assertIn(id21, prompt)
+        self.assertIn("dinos_kouis_2026_12_19", prompt)
+        self.assertIn("agrotikos_asteras_2026_12_21", prompt)
+        self.assertIn("observed_at", prompt)
+
+    def test_cross_channel_delayed_completion_and_validity_preservation(self) -> None:
+        t19 = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+        t21 = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+        t22 = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+        id19 = self._add_tournament(
+            ctx=self.tg_ctx,
+            slot="alexandros.tournament.dinos_kouis",
+            content="Tournament at Dinos Kouis on 2026-12-19 for Alexandros",
+            episode_key="dinos_kouis_2026_12_19",
+            start_at="2026-12-19",
+            observed_at=t19,
+        )
+        id21 = self._add_tournament(
+            ctx=self.tg_ctx,
+            slot="alexandros.tournament.agrotikos_asteras",
+            content="Tournament organized by Agrotikos Asteras on 2026-12-21 for Alexandros",
+            episode_key="agrotikos_asteras_2026_12_21",
+            start_at="2026-12-21",
+            observed_at=t21,
+        )
+
+        # Outcome reported from Desktop (linked same owner) for the Dec 21 Agrotikos Asteras tournament
+        def judge(_sys: str, _prompt: str) -> str:
+            return json.dumps({
+                "ops": [
+                    {
+                        "action": "UPDATE",
+                        "replaces_id": id21,
+                        "memory_type": "fact",
+                        "verification_state": "user_confirmed",
+                        "entity": "Alexandros",
+                        "attribute": "tournament",
+                        "content": "Alexandros's team received a medal at the Agrotikos Asteras tournament on 2026-12-21.",
+                        "structured_value": {
+                            "followup_v1": {
+                                "category": "appointment",
+                                "status": "completed",
+                                "episode_key": "agrotikos_asteras_2026_12_21",
+                            }
+                        },
+                    }
+                ]
+            })
+
+        curator = AstakosCurator(self.store, llm_fn=judge)
+        res = curator.curate_turn(
+            "Στο τουρνουά του Αγροτικού Αστέρα η ομάδα του Αλέξανδρου πήρε μετάλλιο.",
+            "Συγχαρητήρια!",
+            ctx=self.desk_ctx,
+            now=t22,
+        )
+        self.assertEqual(res["ops_applied"], 1, res)
+        new_id21 = res["results"][0]["id"]
+
+        # Dec 21 completed outcome remains active with valid_until=None (NOT retroactively expired!)
+        updated = self.store._active_fact_by_id(new_id21, self.tg_ctx, now=t22)
+        self.assertIsNotNone(updated)
+        self.assertIsNone(updated["valid_until"])
+        self.assertEqual(updated["structured_value"]["followup_v1"]["status"], "completed")
+        self.assertEqual(updated["structured_value"]["followup_v1"]["episode_key"], "agrotikos_asteras_2026_12_21")
+
+        # Dec 19 tournament stays active and pending untouched
+        untouched = self.store._active_fact_by_id(id19, self.tg_ctx, now=t22)
+        self.assertIsNotNone(untouched)
+        self.assertEqual(untouched["structured_value"]["followup_v1"]["status"], "scheduled")
+
+    def test_ambiguous_outcome_abstains_and_cross_episode_patch_rejected(self) -> None:
+        t21 = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+        t22 = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+        id19 = self._add_tournament(
+            ctx=self.tg_ctx,
+            slot="alexandros.tournament.dinos_kouis",
+            content="Tournament at Dinos Kouis on 2026-12-19",
+            episode_key="dinos_kouis_2026_12_19",
+            start_at="2026-12-19",
+            observed_at=t21 - timedelta(days=2),
+        )
+        id21 = self._add_tournament(
+            ctx=self.tg_ctx,
+            slot="alexandros.tournament.agrotikos_asteras",
+            content="Tournament organized by Agrotikos Asteras on 2026-12-21",
+            episode_key="agrotikos_asteras_2026_12_21",
+            start_at="2026-12-21",
+            observed_at=t21,
+        )
+
+        # Curator tries to close id19 using id21's episode_key -> MUST be rejected!
+        def bad_judge(_sys: str, _prompt: str) -> str:
+            return json.dumps({
+                "ops": [
+                    {
+                        "action": "UPDATE",
+                        "replaces_id": id19,
+                        "memory_type": "fact",
+                        "verification_state": "user_confirmed",
+                        "content": "Medal at Agrotikos Asteras",
+                        "structured_value": {
+                            "followup_v1": {
+                                "category": "appointment",
+                                "status": "completed",
+                                "episode_key": "agrotikos_asteras_2026_12_21",
+                            }
+                        },
+                    }
+                ]
+            })
+
+        curator = AstakosCurator(self.store, llm_fn=bad_judge)
+        res = curator.curate_turn(
+            "Η ομάδα του Αλέξανδρου πήρε μετάλλιο.",
+            "Μπράβο!",
+            ctx=self.desk_ctx,
+            now=t22,
+        )
+        self.assertEqual(res["ops_applied"], 0)
+        self.assertEqual(res["results"][0]["status"], "rejected")
+        self.assertEqual(res["results"][0]["reason"], "tracked_followup_requires_matching_envelope")
+        self.assertEqual(self.store._active_fact_by_id(id19, self.tg_ctx, now=t22)["structured_value"]["followup_v1"]["status"], "scheduled")
+        self.assertEqual(self.store._active_fact_by_id(id21, self.tg_ctx, now=t22)["structured_value"]["followup_v1"]["status"], "scheduled")
+
+        # Direct reconcile_followup_patch also refuses cross-episode closure
+        old_sv = {"followup_v1": {"category": "appointment", "status": "scheduled", "episode_key": "dinos_kouis_2026_12_19"}}
+        patch_sv = {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "agrotikos_asteras_2026_12_21"}}
+        reconciled = reconcile_followup_patch(old_sv, patch_sv, patch_sv)
+        self.assertEqual(reconciled["followup_v1"]["status"], "scheduled")
+        self.assertEqual(reconciled["followup_v1"]["episode_key"], "dinos_kouis_2026_12_19")
+
+    def test_channel_restricted_pending_followup_not_leaked_cross_channel(self) -> None:
+        t21 = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+        t22 = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+        res = self.store.add_fact(
+            content="Telegram-only follow-up note",
+            ctx=self.tg_ctx,
+            slot_key="tg.only.item",
+            memory_type="fact",
+            visibility="user_private",
+            applicable_channel="telegram",
+            verification_state="user_confirmed",
+            structured_value={"followup_v1": {"category": "reply", "status": "waiting", "episode_key": "tg_only_1"}},
+            now=t21,
+        )
+        self.assertEqual(res["status"], "added")
+        self.assertEqual(len(self.store.list_active_pending_followups(self.tg_ctx, now=t22)), 1)
+        self.assertEqual(self.store.list_active_pending_followups(self.desk_ctx, now=t22), [])
+
+    @unittest.skipUnless(_ENV_BRIDGE_REPO and Path(_ENV_BRIDGE_REPO).is_dir(), "ASTAKOS_BRIDGE_REPO required")
+    def test_end_to_end_memory_completion_closes_only_matching_bridge_followup(self) -> None:
+        from astakos_followup_bridge import AstakosReadOnlyClient, BridgeAccessContext, BridgeStore, canonical_profile_id
+        from astakos_followup_bridge.candidates import CandidateProcessor, LEVELS
+        from astakos_followup_bridge.companion import Companion
+
+        profile_id = canonical_profile_id(self.home)
+        (self.home / "astakos_memory" / "owner-links.json").write_text(
+            json.dumps({"telegram": {"555000111": "owner-1"}, "desktop": {"desk-1": "owner-1"}}),
+            encoding="utf-8",
+        )
+        mem_store = AstakosStore(self.home / "astakos_memory" / "pair.db", HashEmbedder(), profile_id=profile_id)
+        self.addCleanup(mem_store.close)
+        tg_ctx = AccessContext(profile_id=profile_id, user_id="owner-1", session_id="s1", origin_channel="telegram", verified_channel="telegram")
+        desk_ctx = AccessContext(profile_id=profile_id, user_id="owner-1", session_id="s2", origin_channel="desktop", verified_channel="desktop")
+        t19 = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+        t21 = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+        t22 = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+
+        b_client = AstakosReadOnlyClient(self.home / "astakos_memory" / "pair.db")
+        self.addCleanup(b_client.close)
+        b_store = BridgeStore(self.home / "bridge_pair.db", astakos_client=b_client)
+        self.addCleanup(b_store.close)
+        b_ctx = BridgeAccessContext(profile_id=profile_id, owner_user_id="owner-1", origin_channel="telegram", verified_channel="telegram")
+        settings = {
+            "owner_id": "owner-1", "channel": "telegram", "recipient": "555000111", "cron_enabled": True,
+            "automatic_detection": True, "automatic_creation": True, "automatic_enrollment": True,
+            "automatic_include_unscoped": True, "automatic_recheck_hours": {"appointment": 24},
+        }
+        cfg = Companion.load(self.home, lambda k, d=None: settings.get(k, d))
+        b_interactive_ctx = cfg.interactive_context(
+            "telegram", "dm", "555000111", "agent:main:telegram:dm:555000111", "555000111"
+        )
+
+        proc = CandidateProcessor(cfg, b_interactive_ctx, b_store, b_client, clock=lambda: t19)
+        proc.set_policy(LEVELS["enroll"])
+
+        mem_store.add_fact(
+            content="Tournament at Dinos Kouis on 2026-12-19",
+            ctx=tg_ctx, slot_key="t.19", entity="Alexandros", attribute="tournament",
+            memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_19", "start_at": "2026-12-19"}},
+            now=t19,
+        )
+        proc.clock = lambda: t19 + timedelta(minutes=5)
+        proc.tick()
+        r21 = mem_store.add_fact(
+            content="Tournament by Agrotikos Asteras on 2026-12-21",
+            ctx=tg_ctx, slot_key="t.21", entity="Alexandros", attribute="tournament",
+            memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_21", "start_at": "2026-12-21"}},
+            now=t21,
+        )
+        id21 = r21["id"]
+        proc.clock = lambda: t21 + timedelta(minutes=5)
+        proc.tick()
+        initial_fus = b_store.list_followups(ctx=b_ctx)
+        self.assertEqual(len(initial_fus), 2)
+
+        def judge(_sys: str, _prompt: str) -> str:
+            return json.dumps({
+                "ops": [{
+                    "action": "UPDATE",
+                    "replaces_id": id21,
+                    "memory_type": "fact",
+                    "verification_state": "user_confirmed",
+                    "content": "Alexandros's team got a medal at Agrotikos Asteras on 2026-12-21",
+                    "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_21"}},
+                }]
+            })
+
+        curator = AstakosCurator(mem_store, llm_fn=judge)
+        cur_res = curator.curate_turn("Στο Αγροτικό Αστέρα πήραν μετάλλιο.", "Συγχαρητήρια!", ctx=desk_ctx, now=t22)
+        self.assertEqual(cur_res["ops_applied"], 1)
+
+        proc.clock = lambda: t22 + timedelta(minutes=2)
+        proc.tick()
+        after_fus = {f["bound_slot_key"]: f for f in b_store.list_followups(ctx=b_ctx)}
+        self.assertEqual(after_fus["t.21"]["status"], "completed")
+        self.assertEqual(after_fus["t.21"]["close_reason"], "confirmed_completion")
+        self.assertEqual(after_fus["t.19"]["status"], "active")
+
+
+if __name__ == "__main__":
+    unittest.main()

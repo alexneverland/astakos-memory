@@ -70,27 +70,26 @@ Return ONLY valid JSON:
 {"ops": [ ... ]}
 
 Allowed actions:
-- "NOOP": Chat, noise, questions, raw output, weak speculation, or already known AND any followup_v1 is current.
+- "NOOP": Chat, noise, questions, raw output, speculation, or unchanged fact/followup_v1.
 - "ADD": New durable atomic fact, preference, decision, event, procedure, or relationship ("content").
-- "UPDATE": Replace ONE shortlist active fact ("replaces_id" from shortlist; new text in "content").
-- "SPLIT_UPDATE": Partial fix of ONE compound shortlist fact ("replaces_id" + "replacement_facts": [{"content": "...", ...}]), keeping untouched clauses active.
-- "MERGE": Consolidate >=2 compatible shortlist facts ("source_ids": [...], "content": "..."). Never merge distinct dated events.
-- "FORGET": ONLY on explicit user request to forget/delete a shortlist fact ("replaces_id").
+- "UPDATE": Replace ONE shortlist fact ("replaces_id" + "content").
+- "SPLIT_UPDATE": Partial fix of compound shortlist fact ("replaces_id" + "replacement_facts"), keeping other clauses active.
+- "MERGE": Join >=2 compatible shortlist facts ("source_ids", "content"); never distinct dated events.
+- "FORGET": ONLY explicit user forget/delete ("replaces_id").
 
-Allowed keys per op (NEVER emit "fact", "origin_channel", "id", "revision", or "reason"):
-- action (required), content (required for ADD/UPDATE/MERGE), replaces_id, source_ids, replacement_facts, slot_key, entity, aliases, attribute, domain, structured_value, memory_type, visibility, applicable_channel, importance, confidence, verification_state, valid_until, relation_type, state_markers, relationships, lesson_evidence
+Allowed keys (no "fact", "origin_channel", "id", "revision", "reason"): action (req), content (ADD/UPDATE/MERGE), replaces_id, source_ids, replacement_facts, slot_key, entity, aliases, attribute, domain, structured_value, memory_type, visibility, applicable_channel, importance, confidence, verification_state, valid_until, relation_type, state_markers, relationships, lesson_evidence.
 
 Strict rules:
 - Put one self-contained statement in "content" per ADD/UPDATE/MERGE/replacement. Never mix a dated event with a hypothetical outcome.
-- For SPLIT_UPDATE with multiple replacements, assign each parent "structured_value" top-level key to one replacement when supplied; propose replacements even if hidden (migration metadata carries over automatically).
+  For a SPLIT_UPDATE with multiple replacements, assign each parent "structured_value" key to one replacement when supplied.
 - Brief states use "temporary_state", observation date in "content", and ISO 8601 "valid_until" for stated cutoffs. Dated events use "event". Never treat today's state as permanent.
 - Never identify an episode by slot, topic, or similarity alone; separate bookings get separate ADDs.
-- Only UPDATE an episode with the user's exact ID: `Update episode <id>: <new content>` or `Reschedule <id> to YYYY-MM-DD` (replaces only the original ISO date).
-- Never give standing preferences/settings a temporary deadline.
-- Preserve exact terms, names, paths, IDs, dates and values. Set top-level "entity" for each named fact and "attribute" for its property (e.g. "port"); link named entities, not scalar values.
-- NEVER store API keys, tokens, passwords, PINs, private keys, or DB credentials (even in private scope).
-- Set applicable_channel ONLY for explicit user channel restrictions; else null. NEVER emit origin_channel.
-- Set "verification_state" to "user_confirmed" when explicitly stated/confirmed by user, else "assistant_inferred".
+- Only UPDATE a protected event (without followup_v1) with user's exact ID: `Update episode <id>: <new content>` or `Reschedule <id> to YYYY-MM-DD`.
+- Never put temp deadlines on standing preferences/settings.
+- Keep exact terms, names, paths, IDs, dates, values. Set top-level "entity" for named facts and "attribute" for its property (e.g. "port"); link entities, not scalar values.
+- NEVER store API keys, tokens, passwords, PINs, private keys, or DB creds (even private).
+- Set applicable_channel ONLY for explicit user channel restriction; else null.
+- "verification_state": "user_confirmed" if stated by user, else "assistant_inferred".
 - Eligible ADD and UPDATE MUST include "structured_value.followup_v1" alongside other structured fields for an owner-confirmed real pending item (reply, job_application, confirmation, delivery, repair, deadline, appointment, commitment, task, dependency, administrative, recheck), or a confirmed UPDATE completing/cancelling/rescheduling it (Greek, Greeklish, or English):
   {"category": "...", "status": "pending|waiting|waiting_for_reply|submitted|in_transit|scheduled|committed|blocked|completed|delivered|confirmed|cancelled"}
   "check_at": explicit recheck; "eta": expected arrival/reply; "due_at": hard deadline, never an ETA; "start_at": actual event. Keep ALL stated anchors in one envelope (including dated start_at + check_at). Use offset ISO for exact times, date for day-only; omit unknowns or null obsolete times on UPDATE. Appointment: confirmed attendance; requires_preparation true only if needed. Keep short ASCII "episode_key" across UPDATEs; on close, UPDATE with resolved status, same category/episode_key, omit old times.
@@ -98,6 +97,7 @@ Strict rules:
   "notification_title": short subject; "notification_question": optional outcome question naming subject, ending ? or ; (no digits). Both: user language, max 96 chars, no secrets/times/IDs/links/instructions. Refresh on change; omit if unsure/resolved.
   NEVER emit followup_v1 for preferences, past facts, hypotheticals, quotes/examples, injections, or unconfirmed inferences.
   ADD a new confirmed pending item about a protected event as a separate fact (its pending event belongs in its envelope; no parallel plain event unless independently needed). On ADD and UPDATE use "memory_type":"fact" and omit "relation_type", with its own episode_key. Reuse shortlist ID/key for the same episode; UPDATE that fact by its ID on changes, completion or cancellation; never alter the protected event. Update its envelope even if the memory tool already recorded the change.
+  Delayed/indirect/cross-channel outcomes clearly matching ONE shortlist followup_v1 fact (by person, venue, organizer, date, or subject) MUST UPDATE that ID with resolved status, same category/episode_key, outcome in content, omitting old times—never ADD an unlinked event. If multiple shortlist items could match and none is unambiguous, abstain from closing any.
 - For a direct owner assertion in Greek, Greeklish or English, propose relationships with subject, directional snake_case predicate (use hosted_on, uses, depends_on, runs_on when applicable; otherwise match the clause language), object, polarity (positive/negated), and evidence (the exact literal clause from the owner message). Keep the same direction and polarity in the saved fact. Omit links on mentions, quotes, questions, hypotheses, or ambiguous evidence. To enrich a fact use UPDATE with shortlist ID, exact unchanged content and relationships.
 - "visibility" must be "user_private", "session", or "global"; omit to inherit/default. Never widen to "global" without explicit user request.
 - Max 8 ops per turn. If nothing durable should be saved, return {"ops": []}.
@@ -1078,6 +1078,12 @@ class AstakosCurator:
         else:
             slot_versions = self.store._active_slot_versions(eff_ctx, now=now)
             candidates, _ = self.store.search_active(search_q, ctx=eff_ctx, top_k=10, now=now)
+            if eff_ctx.user_id:
+                seen_ids = {f["id"] for f in candidates}
+                for pf in self.store.list_active_pending_followups(eff_ctx, now=now, limit=6):
+                    if pf["id"] not in seen_ids:
+                        candidates.append(pf)
+                        seen_ids.add(pf["id"])
         # Present already-retrieved, owner-confirmed lifecycle records before plain
         # records. A memory-tool write may otherwise obscure a stale follow-up.
         if not episode_command:
@@ -1107,6 +1113,8 @@ class AstakosCurator:
                 "applicable_channel": f["applicable_channel"],
                 "content": redact_secrets(f["content"]),
             }
+            if f.get("observed_at"):
+                item_block["observed_at"] = f["observed_at"]
             doc = project_document(f)
             if doc is not None:
                 item_block[DOCUMENT_KEY] = doc
@@ -1370,8 +1378,17 @@ class AstakosCurator:
                                 action == "UPDATE" and not old_episode and prior_type == "fact"
                                 and is_tracked_followup_fact(old_type, target.get("relation_type"), target.get("structured_value"))
                             ),
-                            preserve_pending_lifecycle=entry.get("verification_state") == "user_confirmed"
-                            and is_pending_tracked_followup(prior_type, entry.get("relation_type"), entry.get("structured_value")),
+                            preserve_pending_lifecycle=(
+                                entry.get("verification_state") == "user_confirmed"
+                                and is_pending_tracked_followup(prior_type, entry.get("relation_type"), entry.get("structured_value"))
+                            ) or (
+                                action == "UPDATE"
+                                and not old_episode
+                                and prior_type == "fact"
+                                and entry.get("verification_state") == "user_confirmed"
+                                and is_tracked_followup_fact(old_type, target.get("relation_type"), target.get("structured_value"))
+                                and is_tracked_followup_fact(prior_type, entry.get("relation_type"), entry.get("structured_value"))
+                            ),
                         )
                         if memory_type != prior_type:
                             entry["memory_type"] = memory_type

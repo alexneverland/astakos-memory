@@ -1912,6 +1912,48 @@ class AstakosStore:
             return None
         return self._row_to_dict(row)
 
+    def list_active_pending_followups(
+        self, ctx: AccessContext, *, now: Optional[datetime] = None, limit: int = 6
+    ) -> List[Dict[str, Any]]:
+        """Return recent authorized active owner-confirmed pending ``followup_v1`` facts."""
+        if not ctx.user_id or limit <= 0:
+            return []
+        clause, params = sql_retrieval_filter(ctx, alias="")
+        now_iso = _utc_now(now)
+        try:
+            now_dt = _expiry_instant(now_iso)
+        except (ValueError, TypeError, OverflowError):
+            return []
+        fetch_limit = max(int(limit) * 4, 24)
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                f"SELECT * FROM facts WHERE status = 'active' AND owner_user_id = ? "
+                f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
+                f"AND (relation_type IS NULL OR relation_type = '') "
+                f"AND structured_value_json LIKE '%\"followup_v1\"%' "
+                f"AND expiry_is_current(valid_until, ?) AND {clause} "
+                f"ORDER BY updated_at DESC LIMIT ?",
+                (ctx.user_id, now_iso, *params, fetch_limit),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            try:
+                if _expiry_instant(row["valid_from"]) > now_dt:
+                    continue
+            except (ValueError, TypeError, OverflowError):
+                continue
+            fact = self._row_to_dict(row)
+            if not can_read_fact(ctx, fact)[0]:
+                continue
+            if is_pending_tracked_followup(
+                fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")
+            ):
+                out.append(fact)
+                if len(out) >= limit:
+                    break
+        return out
+
     def enrich_relationships(
         self, fact_id: str, expected_revision: int, relationships: Any, *,
         ctx: AccessContext, evidence: Any, now: Optional[datetime] = None,
