@@ -691,7 +691,21 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
                 s3.close()
 
     def test_east_west_hall_multi_episode_ambiguity_and_corrections(self) -> None:
-        """Mentions of both East Hall and West Hall reject guessed completions, while explicit exclusions pass."""
+        """Dual-episode mentions abstain without verbatim completion_evidence; explicit evidence & multi-outcomes pass."""
+        import astakos_memory.curator as curator_mod
+
+        # Confirm the old clause/negation/disjunction regex parser was completely removed.
+        for removed in (
+            "_explicitly_excludes_competitor",
+            "_COMPLETION_NEG_TOKENS",
+            "_CONTRASTIVE_SPLIT_RE",
+            "_INLINE_NEG_SPLIT_RE",
+            "_LEADING_DISJUNCTION_RE",
+        ):
+            self.assertFalse(hasattr(curator_mod, removed), f"Legacy heuristic {removed} should be removed")
+        self.assertIn("completion_evidence", _CURATOR_SYSTEM_PROMPT)
+        self.assertLess(len(_CURATOR_SYSTEM_PROMPT), 5900)
+
         t19 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
         t21 = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
         t22 = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
@@ -716,17 +730,28 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
             )
             return st, c_tg, c_dk, r_east["id"], r_west["id"]
 
-        def _curate_update(st: AstakosStore, ctx: AccessContext, target_id: str, ep_key: str, msg: str, prev_asst: str = "") -> Dict[str, Any]:
-            cur = AstakosCurator(st, llm_fn=lambda _s, _p: json.dumps({
-                "ops": [{
-                    "action": "UPDATE", "replaces_id": target_id, "memory_type": "fact",
-                    "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
-                    "content": f"Alexandros received a medal ({ep_key}).",
-                    "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": ep_key}},
-                }]
-            }))
-            return cur.curate_turn(msg, "ΟΚ.", ctx=ctx, previous_assistant_text=prev_asst, now=t22)
+        def _curate_update(
+            st: AstakosStore,
+            ctx: AccessContext,
+            target_id: str,
+            ep_key: str,
+            msg: str,
+            prev_asst: str = "",
+            evidence: str | None = None,
+            vstate: str = "user_confirmed",
+        ) -> Dict[str, Any]:
+            op: Dict[str, Any] = {
+                "action": "UPDATE", "replaces_id": target_id, "memory_type": "fact",
+                "verification_state": vstate, "entity": "Alexandros", "attribute": "tournament",
+                "content": f"Alexandros received a medal ({ep_key}).",
+                "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": ep_key}},
+            }
+            if evidence is not None:
+                op["completion_evidence"] = evidence
+            cur = AstakosCurator(st, llm_fn=lambda _s, _p: json.dumps({"ops": [op]}))
+            return cur.curate_turn(msg, "Επιβεβαιώθηκε η απάντηση σου για το τουρνουά.", ctx=ctx, previous_assistant_text=prev_asst, now=t22)
 
+        # Ungrounded mentions of both episodes conservatively abstain for BOTH targets.
         ambiguous_cases = [
             "Δεν θυμάμαι αν πήρε μετάλλιο στο East Hall ή στο West Hall",
             "Den thymamai an pire metallio sto East Hall i sto West Hall",
@@ -746,44 +771,374 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
                         ep = "ep_east" if pick == "east" else "ep_west"
                         out = _curate_update(st, c_dk, tid, ep, msg)
                         self.assertEqual(out["ops_applied"], 0, f"Ambiguous msg {msg!r} wrongly closed {pick}: {out}")
-                        self.assertEqual(
-                            out["results"][0]["reason"], "ambiguous_pending_followup_completion",
-                            f"Unexpected rejection reason for {msg!r} ({pick}): {out}",
-                        )
+                        self.assertEqual(out["results"][0]["reason"], "ambiguous_pending_followup_completion")
                     finally:
                         st.close()
 
-        # Valid explicit confirmations & contrastive corrections targeting West Hall.
-        west_valid_cases = [
+        # Fabricated/non-verbatim completion_evidence rejected even with only 1 episode.
+        with tempfile.TemporaryDirectory() as td:
+            st = AstakosStore(Path(td) / "m.db", HashEmbedder(), profile_id="prof-life")
+            try:
+                c_dk = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-dk", origin_channel="desktop", verified_channel="desktop")
+                r1 = st.add_fact(
+                    content="Tournament at West Hall on 2026-12-21",
+                    ctx=c_dk, slot_key="t.only", entity="Alexandros", attribute="tournament",
+                    memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                    structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_west", "start_at": "2026-12-21"}},
+                    now=t21,
+                )
+                out_bad = _curate_update(st, c_dk, r1["id"], "ep_west", "Πήρε μετάλλιο.", evidence="West Hall fabricated")
+                self.assertEqual(out_bad["ops_applied"], 0)
+                self.assertEqual(out_bad["results"][0]["reason"], "invalid_completion_evidence")
+            finally:
+                st.close()
+
+        # Uncertain verification_state NEVER closes a user_confirmed pending episode.
+        with tempfile.TemporaryDirectory() as td:
+            st, _c_tg, c_dk, _east_id, west_id = _make_store(td)
+            try:
+                out_unc = _curate_update(st, c_dk, west_id, "ep_west", "Στο West Hall πήρε μετάλλιο.", vstate="assistant_inferred")
+                self.assertEqual(out_unc["ops_applied"], 0)
+                self.assertEqual(out_unc["results"][0]["reason"], "tracked_followup_requires_matching_envelope")
+            finally:
+                st.close()
+
+        # Single-episode explicit confirmation and unambiguous assistant-prompted short confirmation work without evidence.
+        for msg, prev_asst in (
             ("Στο West Hall πήρε μετάλλιο.", ""),
             ("Sto West Hall pire metallio.", ""),
-            ("Όχι στο East Hall, στο West Hall πήρε μετάλλιο.", ""),
-            ("Oxi sto East Hall, sto West Hall.", ""),
-            ("Όχι στο East Hall αλλά στο West Hall.", ""),
-            ("Not East Hall, West Hall.", ""),
-            ("Στο West Hall, όχι στο East Hall.", ""),
-            ("Στο West Hall όχι στο East Hall.", ""),
-            ("Δεν ήταν στο East Hall. Ήταν στο West Hall.", ""),
-            ("Όχι, στο West Hall", "Εννοείς το τουρνουά στο East Hall;"),
-        ]
-        for msg, prev_asst in west_valid_cases:
-            # Must SUCCEED for West Hall
+            ("Ναι", "Εννοείς το τουρνουά στο West Hall;"),
+            ("Yes", "Did he win at West Hall?"),
+        ):
             with tempfile.TemporaryDirectory() as td:
-                st, _c_tg, c_dk, _east_id, west_id = _make_store(td)
+                st, _c_tg, c_dk, east_id, west_id = _make_store(td)
                 try:
-                    out = _curate_update(st, c_dk, west_id, "ep_west", msg, prev_asst=prev_asst)
-                    self.assertEqual(out["ops_applied"], 1, f"Valid West Hall msg {msg!r} rejected: {out}")
+                    out_ok = _curate_update(st, c_dk, west_id, "ep_west", msg, prev_asst=prev_asst)
+                    self.assertEqual(out_ok["ops_applied"], 1, f"Valid West Hall msg {msg!r} rejected: {out_ok}")
                 finally:
                     st.close()
-            # Must be REJECTED if the model wrongly tries to close East Hall instead!
             with tempfile.TemporaryDirectory() as td:
                 st, _c_tg, c_dk, east_id, _west_id = _make_store(td)
                 try:
-                    out = _curate_update(st, c_dk, east_id, "ep_east", msg, prev_asst=prev_asst)
-                    self.assertEqual(out["ops_applied"], 0, f"Msg {msg!r} wrongly closed East Hall: {out}")
+                    out_wrong = _curate_update(st, c_dk, east_id, "ep_east", msg, prev_asst=prev_asst)
+                    self.assertEqual(out_wrong["ops_applied"], 0, f"Msg {msg!r} wrongly closed East Hall: {out_wrong}")
+                    self.assertEqual(out_wrong["results"][0]["reason"], "ambiguous_pending_followup_completion")
+                finally:
+                    st.close()
+
+        # Short confirmation replying to an AMBIGUOUS assistant prompt stays rejected.
+        with tempfile.TemporaryDirectory() as td:
+            st, _c_tg, c_dk, _east_id, west_id = _make_store(td)
+            try:
+                out_amb_prev = _curate_update(st, c_dk, west_id, "ep_west", "Ναι", prev_asst="Εννοείς το East Hall ή το West Hall;")
+                self.assertEqual(out_amb_prev["ops_applied"], 0)
+                self.assertEqual(out_amb_prev["results"][0]["reason"], "ambiguous_pending_followup_completion")
+            finally:
+                st.close()
+
+        # Explicit contrastive corrections succeed via structured verbatim completion_evidence (NO regex parser needed!).
+        correction_cases = [
+            ("Όχι στο East Hall, στο West Hall πήρε μετάλλιο.", "στο West Hall πήρε μετάλλιο"),
+            ("Oxi sto East Hall, sto West Hall.", "sto West Hall"),
+            ("Not East Hall, West Hall.", "West Hall"),
+            ("Δεν ήταν στο East Hall. Ήταν στο West Hall.", "Ήταν στο West Hall"),
+        ]
+        for msg, excerpt in correction_cases:
+            # With exact verbatim excerpt: West Hall closes, East Hall rejected.
+            with tempfile.TemporaryDirectory() as td:
+                st, _c_tg, c_dk, _east_id, west_id = _make_store(td)
+                try:
+                    out = _curate_update(st, c_dk, west_id, "ep_west", msg, evidence=excerpt)
+                    self.assertEqual(out["ops_applied"], 1, f"Explicit correction {msg!r} with excerpt {excerpt!r} failed: {out}")
+                finally:
+                    st.close()
+            with tempfile.TemporaryDirectory() as td:
+                st, _c_tg, c_dk, east_id, _west_id = _make_store(td)
+                try:
+                    out = _curate_update(st, c_dk, east_id, "ep_east", msg, evidence=excerpt)
+                    self.assertEqual(out["ops_applied"], 0, f"Excerpt {excerpt!r} wrongly closed East Hall: {out}")
                     self.assertEqual(out["results"][0]["reason"], "ambiguous_pending_followup_completion")
                 finally:
                     st.close()
+            # Without completion_evidence on a dual-episode message: conservatively abstains.
+            with tempfile.TemporaryDirectory() as td:
+                st, _c_tg, c_dk, _east_id, west_id = _make_store(td)
+                try:
+                    out = _curate_update(st, c_dk, west_id, "ep_west", msg)
+                    self.assertEqual(out["ops_applied"], 0)
+                    self.assertEqual(out["results"][0]["reason"], "ambiguous_pending_followup_completion")
+                finally:
+                    st.close()
+
+        # Multiple explicit outcomes in one turn both commit cleanly using distinct verbatim excerpts.
+        multi_cases = [
+            (
+                "Στο East Hall πήρε μετάλλιο και στο West Hall τερμάτισε δεύτερος.",
+                "Στο East Hall πήρε μετάλλιο",
+                "στο West Hall τερμάτισε δεύτερος",
+            ),
+            (
+                "At East Hall he won a medal and at West Hall he finished second.",
+                "At East Hall he won a medal",
+                "at West Hall he finished second",
+            ),
+        ]
+        for msg, ex_east, ex_west in multi_cases:
+            with tempfile.TemporaryDirectory() as td:
+                st, c_tg, c_dk, east_id, west_id = _make_store(td)
+                try:
+                    cur = AstakosCurator(st, llm_fn=lambda _s, _p, eid=east_id, wid=west_id, ee=ex_east, ew=ex_west: json.dumps({
+                        "ops": [
+                            {
+                                "action": "UPDATE", "replaces_id": eid, "memory_type": "fact",
+                                "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                                "content": "Medal at East Hall.", "completion_evidence": ee,
+                                "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_east"}},
+                            },
+                            {
+                                "action": "UPDATE", "replaces_id": wid, "memory_type": "fact",
+                                "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                                "content": "Second place at West Hall.", "completion_evidence": ew,
+                                "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_west"}},
+                            },
+                        ]
+                    }))
+                    out = cur.curate_turn(msg, "Μπράβο!", ctx=c_dk, now=t22)
+                    self.assertEqual(out["ops_applied"], 2, f"Multi-outcome turn {msg!r} failed: {out}")
+                    self.assertEqual(st.list_active_pending_followups(c_tg, now=t22), [])
+                finally:
+                    st.close()
+
+    def test_concurrent_competing_episode_revalidated_inside_write_transaction(self) -> None:
+        """Competing episodes committed or modified during LLM inference are caught atomically inside update_fact."""
+        t19 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+        t21 = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
+        t22 = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+
+        # 1) Independent store adds competing ep_west DURING LLM inference -> vague completion rejected!
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "concurrent.db"
+            st1 = AstakosStore(db_file, HashEmbedder(), profile_id="prof-life")
+            c_tg = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-tg", origin_channel="telegram", verified_channel="telegram")
+            c_dk = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-dk", origin_channel="desktop", verified_channel="desktop")
+            try:
+                r_east = st1.add_fact(
+                    content="Tournament at East Hall on 2026-12-19 for Alexandros",
+                    ctx=c_tg, slot_key="t.east", entity="Alexandros", attribute="tournament",
+                    memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                    structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_east", "start_at": "2026-12-19"}},
+                    now=t19,
+                )
+                east_id = r_east["id"]
+
+                def racing_add_llm(_sys: str, _prompt: str) -> str:
+                    # Independent SQLite connection commits a competing episode (proves NO write lock held during inference).
+                    st2 = AstakosStore(db_file, HashEmbedder(), profile_id="prof-life")
+                    try:
+                        added = st2.add_fact(
+                            content="Tournament at West Hall on 2026-12-21 for Alexandros",
+                            ctx=c_tg, slot_key="t.west", entity="Alexandros", attribute="tournament",
+                            memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                            structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_west", "start_at": "2026-12-21"}},
+                            now=t21,
+                        )
+                        assert added["status"] == "added", added
+                    finally:
+                        st2.close()
+                    return json.dumps({
+                        "ops": [{
+                            "action": "UPDATE", "replaces_id": east_id, "memory_type": "fact",
+                            "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                            "content": "Alexandros received a medal.",
+                            "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_east"}},
+                        }]
+                    })
+
+                cur = AstakosCurator(st1, llm_fn=racing_add_llm)
+                out = cur.curate_turn("Πήρε μετάλλιο.", "Μπράβο!", ctx=c_dk, now=t22)
+                self.assertEqual(out["ops_applied"], 0, out)
+                self.assertEqual(out["results"][0]["reason"], "ambiguous_pending_followup_completion")
+                self.assertEqual(len(st1.list_active_pending_followups(c_tg, now=t22)), 2)
+            finally:
+                st1.close()
+
+        # 2) Independent store reopens a completed sibling DURING LLM inference -> rejected!
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "reopen.db"
+            st1 = AstakosStore(db_file, HashEmbedder(), profile_id="prof-life")
+            c_tg = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-tg", origin_channel="telegram", verified_channel="telegram")
+            c_dk = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-dk", origin_channel="desktop", verified_channel="desktop")
+            try:
+                r_east = st1.add_fact(
+                    content="Tournament at East Hall on 2026-12-19 for Alexandros",
+                    ctx=c_tg, slot_key="t.east", entity="Alexandros", attribute="tournament",
+                    memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                    structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_east", "start_at": "2026-12-19"}},
+                    now=t19,
+                )
+                r_west_done = st1.add_fact(
+                    content="Tournament at West Hall on 2026-12-21 for Alexandros",
+                    ctx=c_tg, slot_key="t.west", entity="Alexandros", attribute="tournament",
+                    memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                    structured_value={"followup_v1": {"category": "appointment", "status": "completed", "responsibility": "owner", "episode_key": "ep_west", "start_at": "2026-12-21"}},
+                    now=t21,
+                )
+                east_id, west_id = r_east["id"], r_west_done["id"]
+
+                def racing_reopen_llm(_sys: str, _prompt: str) -> str:
+                    st2 = AstakosStore(db_file, HashEmbedder(), profile_id="prof-life")
+                    try:
+                        upd = st2.update_fact(
+                            "Tournament at West Hall rescheduled for Alexandros",
+                            replaces_id=west_id, expected_revision=1, ctx=c_tg,
+                            memory_type="fact", verification_state="user_confirmed",
+                            structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_west", "start_at": "2026-12-23"}},
+                            now=t22,
+                        )
+                        assert upd["status"] == "updated", upd
+                    finally:
+                        st2.close()
+                    return json.dumps({
+                        "ops": [{
+                            "action": "UPDATE", "replaces_id": east_id, "memory_type": "fact",
+                            "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                            "content": "Medal.",
+                            "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_east"}},
+                        }]
+                    })
+
+                cur = AstakosCurator(st1, llm_fn=racing_reopen_llm)
+                out = cur.curate_turn("Πήρε μετάλλιο.", "Μπράβο!", ctx=c_dk, now=t22)
+                self.assertEqual(out["ops_applied"], 0, out)
+                self.assertEqual(out["results"][0]["reason"], "ambiguous_pending_followup_completion")
+            finally:
+                st1.close()
+
+        # 3) Explicit unambiguous East Hall completion STILL succeeds when independent store adds DISTINCT West Hall;
+        #    fails closed when it adds another East Hall episode; stale revision returns stale_revision;
+        #    unauthorized target returns unauthorized_or_unknown_target_id; unrelated ADD still succeeds.
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "explicit_race.db"
+            st1 = AstakosStore(db_file, HashEmbedder(), profile_id="prof-life")
+            c_tg = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-tg", origin_channel="telegram", verified_channel="telegram")
+            c_dk = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-dk", origin_channel="desktop", verified_channel="desktop")
+            c_foreign = AccessContext(profile_id="prof-life", user_id="owner-2", session_id="s-f", origin_channel="desktop", verified_channel="desktop")
+            try:
+                r_east = st1.add_fact(
+                    content="Tournament at East Hall on 2026-12-19 for Alexandros",
+                    ctx=c_tg, slot_key="t.east", entity="Alexandros", attribute="tournament",
+                    memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                    structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_east", "start_at": "2026-12-19"}},
+                    now=t19,
+                )
+                r_foreign = st1.add_fact(
+                    content="Foreign owner tournament at East Hall",
+                    ctx=c_foreign, slot_key="t.foreign", entity="Other", attribute="tournament",
+                    memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                    structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_for", "start_at": "2026-12-19"}},
+                    now=t19,
+                )
+                east_id = r_east["id"]
+
+                # Unauthorized target + unrelated ADD -> foreign target rejected, unrelated ADD committed!
+                def unauth_plus_add_llm(_sys: str, _prompt: str) -> str:
+                    return json.dumps({
+                        "ops": [
+                            {
+                                "action": "UPDATE", "replaces_id": r_foreign["id"], "memory_type": "fact",
+                                "verification_state": "user_confirmed", "content": "Hacked",
+                                "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_for"}},
+                            },
+                            {
+                                "action": "ADD", "memory_type": "preference", "entity": "Owner", "attribute": "coffee",
+                                "verification_state": "user_confirmed", "content": "Prefers espresso in the morning",
+                            },
+                        ]
+                    })
+
+                out_u = AstakosCurator(st1, llm_fn=unauth_plus_add_llm).curate_turn("Prefers espresso.", "Noted.", ctx=c_dk, now=t22)
+                self.assertEqual(out_u["results"][0]["reason"], "unauthorized_or_unknown_target_id")
+                self.assertEqual(out_u["ops_applied"], 1)
+
+                # Explicit East Hall survives concurrent DISTINCT West Hall addition
+                def distinct_west_llm(_sys: str, _prompt: str) -> str:
+                    st2 = AstakosStore(db_file, HashEmbedder(), profile_id="prof-life")
+                    try:
+                        st2.add_fact(
+                            content="Tournament at West Hall on 2026-12-21 for Alexandros",
+                            ctx=c_tg, slot_key="t.west", entity="Alexandros", attribute="tournament",
+                            memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                            structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_west", "start_at": "2026-12-21"}},
+                            now=t21,
+                        )
+                    finally:
+                        st2.close()
+                    return json.dumps({
+                        "ops": [{
+                            "action": "UPDATE", "replaces_id": east_id, "memory_type": "fact",
+                            "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                            "content": "Medal at East Hall.",
+                            "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_east"}},
+                        }]
+                    })
+
+                out_ok = AstakosCurator(st1, llm_fn=distinct_west_llm).curate_turn("Στο East Hall πήρε μετάλλιο.", "Μπράβο!", ctx=c_dk, now=t22)
+                self.assertEqual(out_ok["ops_applied"], 1, out_ok)
+                # Remaining pending: only ep_west
+                rem = st1.list_active_pending_followups(c_tg, now=t22)
+                self.assertEqual([f["structured_value"]["followup_v1"]["episode_key"] for f in rem], ["ep_west"])
+                west_id = rem[0]["id"]
+
+                # Stale revision during inference returns stale_revision
+                def stale_llm(_sys: str, _prompt: str) -> str:
+                    st2 = AstakosStore(db_file, HashEmbedder(), profile_id="prof-life")
+                    try:
+                        st2.update_fact(
+                            "Tournament at West Hall updated note",
+                            replaces_id=west_id, expected_revision=1, ctx=c_tg,
+                            memory_type="fact", verification_state="user_confirmed",
+                            structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_west", "start_at": "2026-12-21"}},
+                            now=t22,
+                        )
+                    finally:
+                        st2.close()
+                    return json.dumps({
+                        "ops": [{
+                            "action": "UPDATE", "replaces_id": west_id, "memory_type": "fact",
+                            "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                            "content": "Medal at West Hall.",
+                            "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_west"}},
+                        }]
+                    })
+
+                out_st = AstakosCurator(st1, llm_fn=stale_llm).curate_turn("Στο West Hall πήρε μετάλλιο.", "Μπράβο!", ctx=c_dk, now=t22)
+                self.assertEqual(out_st["ops_applied"], 0)
+                self.assertEqual(out_st["results"][0]["reason"], "target_not_active:superseded")
+
+                # Direct in-place revision bump (same active ID) returns stale_revision inside update_fact CAS.
+                rem2 = st1.list_active_pending_followups(c_tg, now=t22)
+                cur_west_id = rem2[0]["id"]
+                def rev_bump_llm(_sys: str, _prompt: str) -> str:
+                    import sqlite3 as _sq
+                    c = _sq.connect(str(db_file))
+                    try:
+                        c.execute("UPDATE facts SET revision = revision + 1 WHERE id = ?", (cur_west_id,))
+                        c.commit()
+                    finally:
+                        c.close()
+                    return json.dumps({
+                        "ops": [{
+                            "action": "UPDATE", "replaces_id": cur_west_id, "memory_type": "fact",
+                            "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                            "content": "Medal at West Hall.",
+                            "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_west"}},
+                        }]
+                    })
+                out_rev = AstakosCurator(st1, llm_fn=rev_bump_llm).curate_turn("Στο West Hall πήρε μετάλλιο.", "Μπράβο!", ctx=c_dk, now=t22)
+                self.assertEqual(out_rev["ops_applied"], 0)
+                self.assertEqual(out_rev["results"][0]["reason"], "stale_revision")
+            finally:
+                st1.close()
 
 
 if __name__ == "__main__":
