@@ -1140,6 +1140,284 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
             finally:
                 st1.close()
 
+    def test_transactional_freshness_normal_timestamps_after_inference_and_lock_wait(self) -> None:
+        """Competitors created with normal timestamps after LLM inference start or during lock wait are seen."""
+        import threading
+        import time as _time
+        import sqlite3 as _sq
+
+        # (a) curate_turn with now=None (normal production timestamps)
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "fresh_infer.db"
+            st1 = AstakosStore(db_file, HashEmbedder(), profile_id="prof-life")
+            c_tg = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-tg", origin_channel="telegram", verified_channel="telegram")
+            c_dk = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-dk", origin_channel="desktop", verified_channel="desktop")
+            try:
+                r_east = st1.add_fact(
+                    content="Tournament at East Hall for Alexandros",
+                    ctx=c_tg, slot_key="t.east", entity="Alexandros", attribute="tournament",
+                    memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                    structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_east"}},
+                )
+                east_id = r_east["id"]
+
+                def racing_normal_ts_llm(_sys: str, _prompt: str) -> str:
+                    _time.sleep(0.03)
+                    st2 = AstakosStore(db_file, HashEmbedder(), profile_id="prof-life")
+                    try:
+                        added = st2.add_fact(
+                            content="Tournament at West Hall for Alexandros",
+                            ctx=c_tg, slot_key="t.west", entity="Alexandros", attribute="tournament",
+                            memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                            structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_west"}},
+                        )
+                        assert added["status"] == "added", added
+                    finally:
+                        st2.close()
+                    return json.dumps({
+                        "ops": [{
+                            "action": "UPDATE", "replaces_id": east_id, "memory_type": "fact",
+                            "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                            "content": "Alexandros received a medal.",
+                            "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_east"}},
+                        }]
+                    })
+
+                out = AstakosCurator(st1, llm_fn=racing_normal_ts_llm).curate_turn(
+                    "Πήρε μετάλλιο.", "Μπράβο!", ctx=c_dk,
+                )
+                self.assertEqual(out["ops_applied"], 0, out)
+                self.assertEqual(out["results"][0]["reason"], "ambiguous_pending_followup_completion")
+                self.assertEqual(len(st1.list_active_pending_followups(c_tg)), 2)
+            finally:
+                st1.close()
+
+        # (b) Direct update_fact with now=None waiting behind a BEGIN IMMEDIATE writer inserting a competitor
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "fresh_lock.db"
+            st1 = AstakosStore(db_file, HashEmbedder(), profile_id="prof-life")
+            c_tg = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-tg", origin_channel="telegram", verified_channel="telegram")
+            try:
+                r_east = st1.add_fact(
+                    content="Tournament at East Hall for Alexandros",
+                    ctx=c_tg, slot_key="t.east", entity="Alexandros", attribute="tournament",
+                    memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                    structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_east"}},
+                )
+                east_id = r_east["id"]
+
+                # Pre-stage a competitor row via a second connection holding BEGIN IMMEDIATE until after update_fact starts.
+                lock_held = threading.Event()
+                holder_err: List[BaseException] = []
+
+                def _holder() -> None:
+                    conn = _sq.connect(str(db_file), timeout=5.0, isolation_level=None)
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        lock_held.set()
+                        _time.sleep(0.08)
+                        ts_iso = datetime.now(timezone.utc).isoformat()
+                        conn.execute(
+                            """INSERT INTO facts (
+                                   id, profile_id, owner_user_id, visibility, scope, session_id,
+                                   applicable_channel, origin_channel, memory_type, slot_key,
+                                   entity, attribute, structured_value_json, content, content_folded,
+                                   status, revision, verification_state, valid_from, valid_until,
+                                   observed_at, created_at, updated_at
+                               ) VALUES (?, ?, ?, 'user_private', 'global', 's-tg', NULL, 'telegram', 'fact', 't.west',
+                                         'Alexandros', 'tournament', ?, 'Tournament at West Hall for Alexandros',
+                                         'tournament at west hall for alexandros', 'active', 1, 'user_confirmed',
+                                         ?, NULL, ?, ?, ?)""",
+                            (
+                                "f_west_lock_race",
+                                "prof-life",
+                                "owner-1",
+                                json.dumps({"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_west"}}),
+                                ts_iso,
+                                ts_iso,
+                                ts_iso,
+                                ts_iso,
+                            ),
+                        )
+                        conn.execute("COMMIT")
+                    except BaseException as exc:  # pragma: no cover - surfaced in assertion
+                        holder_err.append(exc)
+                        try:
+                            if conn.in_transaction:
+                                conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                    finally:
+                        conn.close()
+
+                t = threading.Thread(target=_holder, daemon=True)
+                t.start()
+                self.assertTrue(lock_held.wait(timeout=2.0))
+                res = st1.update_fact(
+                    "Alexandros received a medal.",
+                    replaces_id=east_id,
+                    expected_revision=1,
+                    ctx=c_tg,
+                    memory_type="fact",
+                    verification_state="user_confirmed",
+                    structured_value={"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_east"}},
+                    pending_completion_validator=lambda live_tgt, live_pending: (
+                        "ambiguous_pending_followup_completion"
+                        if any(f.get("id") != live_tgt.get("id") for f in live_pending)
+                        else None
+                    ),
+                )
+                t.join(timeout=5.0)
+                self.assertEqual(holder_err, [])
+                self.assertEqual(res["status"], "rejected", res)
+                self.assertEqual(res["reason"], "ambiguous_pending_followup_completion")
+            finally:
+                st1.close()
+
+    def test_proposal_order_independence_for_multi_op_completions(self) -> None:
+        """Earlier completion ops in one turn never weaken ambiguity protection for subsequent ops."""
+        t19 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+        t21 = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
+        t22 = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+
+        def _setup(td: str) -> Tuple[AstakosStore, AccessContext, AccessContext, str, str]:
+            st = AstakosStore(Path(td) / "order.db", HashEmbedder(), profile_id="prof-life")
+            c_tg = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-tg", origin_channel="telegram", verified_channel="telegram")
+            c_dk = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-dk", origin_channel="desktop", verified_channel="desktop")
+            r_east = st.add_fact(
+                content="Tournament at East Hall on 2026-12-19 for Alexandros",
+                ctx=c_tg, slot_key="t.east", entity="Alexandros", attribute="tournament",
+                memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_east", "start_at": "2026-12-19"}},
+                now=t19,
+            )
+            r_west = st.add_fact(
+                content="Tournament at West Hall on 2026-12-21 for Alexandros",
+                ctx=c_tg, slot_key="t.west", entity="Alexandros", attribute="tournament",
+                memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_west", "start_at": "2026-12-21"}},
+                now=t21,
+            )
+            return st, c_tg, c_dk, r_east["id"], r_west["id"]
+
+        # Only East Hall is supported; West Hall is unsupported in BOTH proposal orders.
+        outcomes_by_order: Dict[str, Dict[str, str]] = {}
+        for order_name in ("east_then_west", "west_then_east"):
+            with tempfile.TemporaryDirectory() as td:
+                st, c_tg, c_dk, east_id, west_id = _setup(td)
+                try:
+                    op_east = {
+                        "action": "UPDATE", "replaces_id": east_id, "memory_type": "fact",
+                        "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                        "content": "Medal at East Hall.",
+                        "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_east"}},
+                    }
+                    op_west = {
+                        "action": "UPDATE", "replaces_id": west_id, "memory_type": "fact",
+                        "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                        "content": "Medal at West Hall.",
+                        "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_west"}},
+                    }
+                    ops = [op_east, op_west] if order_name == "east_then_west" else [op_west, op_east]
+                    out = AstakosCurator(st, llm_fn=lambda _s, _p, o=ops: json.dumps({"ops": o})).curate_turn(
+                        "Στο East Hall πήρε μετάλλιο.", "Μπράβο!", ctx=c_dk, now=t22,
+                    )
+                    self.assertEqual(out["ops_applied"], 1, f"{order_name} failed: {out}")
+                    by_ep = {}
+                    for op, res in zip(ops, out["results"]):
+                        ep = op["structured_value"]["followup_v1"]["episode_key"]
+                        by_ep[ep] = f"{res['status']}:{res.get('reason', '')}"
+                    outcomes_by_order[order_name] = by_ep
+                    rem = st.list_active_pending_followups(c_tg, now=t22)
+                    self.assertEqual([f["structured_value"]["followup_v1"]["episode_key"] for f in rem], ["ep_west"])
+                finally:
+                    st.close()
+
+        self.assertEqual(
+            outcomes_by_order["east_then_west"],
+            outcomes_by_order["west_then_east"],
+            f"Order-dependent outcomes: {outcomes_by_order}",
+        )
+        self.assertEqual(outcomes_by_order["east_then_west"]["ep_west"], "rejected:ambiguous_pending_followup_completion")
+
+        # Explicitly grounded multi-episode completions succeed in BOTH orders.
+        for order_name in ("east_then_west", "west_then_east"):
+            with tempfile.TemporaryDirectory() as td:
+                st, c_tg, c_dk, east_id, west_id = _setup(td)
+                try:
+                    op_east = {
+                        "action": "UPDATE", "replaces_id": east_id, "memory_type": "fact",
+                        "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                        "content": "Medal at East Hall.", "completion_evidence": "Στο East Hall πήρε μετάλλιο",
+                        "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_east"}},
+                    }
+                    op_west = {
+                        "action": "UPDATE", "replaces_id": west_id, "memory_type": "fact",
+                        "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                        "content": "Second place at West Hall.", "completion_evidence": "στο West Hall τερμάτισε δεύτερος",
+                        "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_west"}},
+                    }
+                    ops = [op_east, op_west] if order_name == "east_then_west" else [op_west, op_east]
+                    out = AstakosCurator(st, llm_fn=lambda _s, _p, o=ops: json.dumps({"ops": o})).curate_turn(
+                        "Στο East Hall πήρε μετάλλιο και στο West Hall τερμάτισε δεύτερος.",
+                        "Μπράβο!", ctx=c_dk, now=t22,
+                    )
+                    self.assertEqual(out["ops_applied"], 2, f"{order_name} explicit multi failed: {out}")
+                    self.assertEqual(st.list_active_pending_followups(c_tg, now=t22), [])
+                finally:
+                    st.close()
+
+    def test_completion_evidence_exact_unicode_token_boundaries(self) -> None:
+        """completion_evidence must match a contiguous owner excerpt at Unicode token boundaries."""
+        t21 = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
+        t22 = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+
+        def _run(user_msg: str, evidence: str, content: str = "Tournament at West Hall on 2026-12-21") -> Dict[str, Any]:
+            with tempfile.TemporaryDirectory() as td:
+                st = AstakosStore(Path(td) / "tok.db", HashEmbedder(), profile_id="prof-life")
+                try:
+                    c_dk = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-dk", origin_channel="desktop", verified_channel="desktop")
+                    r = st.add_fact(
+                        content=content,
+                        ctx=c_dk, slot_key="t.tok", entity="Alexandros", attribute="tournament",
+                        memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                        structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_tok", "start_at": "2026-12-21"}},
+                        now=t21,
+                    )
+                    op = {
+                        "action": "UPDATE", "replaces_id": r["id"], "memory_type": "fact",
+                        "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                        "content": "Outcome recorded.", "completion_evidence": evidence,
+                        "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_tok"}},
+                    }
+                    return AstakosCurator(st, llm_fn=lambda _s, _p: json.dumps({"ops": [op]})).curate_turn(
+                        user_msg, "Καταγράφηκε.", ctx=c_dk, now=t22,
+                    )
+                finally:
+                    st.close()
+
+        # Partial-word / non-boundary / non-alnum matches MUST be rejected.
+        for user_msg, evidence in (
+            ("He competed at Northwest Hall today.", "West Hall"),
+            ("It happened at West Hallway yesterday.", "West Hall"),
+            ("Event tag foo_west_hall completed.", "west_hall"),
+            ("Αναφορά για παραστέρα στο τουρνουά.", "Αστέρα"),
+            ("Something happened.... ok.", "...."),
+        ):
+            out = _run(user_msg, evidence)
+            self.assertEqual(out["ops_applied"], 0, f"Partial match {evidence!r} inside {user_msg!r} wrongly accepted: {out}")
+            self.assertEqual(out["results"][0]["reason"], "invalid_completion_evidence")
+
+        # Valid boundary matches (including second occurrence after partial match, diacritics, punctuation).
+        for user_msg, evidence in (
+            ("At Northwest Hall, actually West Hall.", "West Hall"),
+            ("Όχι στο East Hall, στο West Hall!", "West Hall"),
+            ("Στο τουρνουά του Αγροτικού Αστέρα (21/12).", "αγροτικου αστερα"),
+            ("Στο West Hall πήρε μετάλλιο.", "στο West Hall πήρε μετάλλιο"),
+        ):
+            out = _run(user_msg, evidence)
+            self.assertEqual(out["ops_applied"], 1, f"Valid boundary match {evidence!r} in {user_msg!r} rejected: {out}")
+
 
 if __name__ == "__main__":
     unittest.main()

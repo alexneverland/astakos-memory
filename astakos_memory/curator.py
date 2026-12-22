@@ -212,6 +212,32 @@ def _normalize_verbatim_quote(text: str) -> str:
     return " ".join(fold_greek(text or "").split())
 
 
+def _is_token_char(ch: str) -> bool:
+    """True for Unicode alphanumeric or underscore characters forming a token."""
+    return ch.isalnum() or ch == "_"
+
+
+def _matches_verbatim_at_token_boundaries(norm_quote: str, norm_text: str) -> bool:
+    """True iff norm_quote occurs as a contiguous excerpt of norm_text at Unicode token boundaries."""
+    if not norm_quote or not norm_text or not any(c.isalnum() for c in norm_quote):
+        return False
+    starts_tok = _is_token_char(norm_quote[0])
+    ends_tok = _is_token_char(norm_quote[-1])
+    q_len = len(norm_quote)
+    t_len = len(norm_text)
+    start = 0
+    while True:
+        idx = norm_text.find(norm_quote, start)
+        if idx == -1:
+            return False
+        left_ok = (not starts_tok) or idx == 0 or not _is_token_char(norm_text[idx - 1])
+        end_idx = idx + q_len
+        right_ok = (not ends_tok) or end_idx == t_len or not _is_token_char(norm_text[end_idx])
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
+
+
 def _completion_ambiguity_error(
     target: Dict[str, Any],
     all_pending: List[Dict[str, Any]],
@@ -231,7 +257,11 @@ def _completion_ambiguity_error(
         raw_quote = " ".join(str(completion_evidence).split())
         norm_quote = _normalize_verbatim_quote(raw_quote)
         norm_user = _normalize_verbatim_quote(user_text)
-        if not (4 <= len(raw_quote) <= 240) or not norm_quote or norm_quote not in norm_user:
+        if (
+            not (4 <= len(raw_quote) <= 240)
+            or not norm_quote
+            or not _matches_verbatim_at_token_boundaries(norm_quote, norm_user)
+        ):
             return "invalid_completion_evidence"
 
     other_pending = [f for f in all_pending if f.get("id") != target.get("id")]
@@ -1579,6 +1609,7 @@ class AstakosCurator:
         wrote_count = 0
         dup_count = 0
         lesson_seen = False
+        turn_pending = list(all_pending)
 
         for raw_op in ops[: self.config.max_ops_per_turn]:
             raw_rid = raw_op.get("replaces_id") if isinstance(raw_op, dict) else None
@@ -1668,17 +1699,22 @@ class AstakosCurator:
                         and is_pending_tracked_followup(old_type, target.get("relation_type"), target.get("structured_value"))
                         and canonical_status(patch.get("status")) in FOLLOWUP_RESOLVED):
                     # Revalidate live competing pending episodes inside update_fact's SQLite
-                    # write transaction (never trusting the pre-LLM shortlist).
+                    # write transaction, unioned with the turn's initial pending snapshot so
+                    # earlier completion ops in this turn cannot strip ambiguity protection.
                     def _validate_live_completion(
                         live_target: Dict[str, Any],
                         live_pending: List[Dict[str, Any]],
                         _msg: str = effective_user,
                         _prev: str = raw_prev,
                         _ev: Optional[str] = completion_evidence,
+                        _turn_pending: List[Dict[str, Any]] = turn_pending,
                     ) -> Optional[str]:
+                        combined_by_id: Dict[str, Dict[str, Any]] = {f["id"]: f for f in _turn_pending}
+                        for pf in live_pending:
+                            combined_by_id[pf["id"]] = pf
                         return _completion_ambiguity_error(
                             live_target,
-                            live_pending,
+                            list(combined_by_id.values()),
                             user_text=_msg,
                             prev_assistant=_prev,
                             completion_evidence=_ev,

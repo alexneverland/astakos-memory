@@ -2333,12 +2333,17 @@ class AstakosStore:
                 and isinstance(eff_struct.get("followup_v1"), dict)
                 and canonical_status(eff_struct["followup_v1"].get("status")) in FOLLOWUP_RESOLVED
             ):
-                try:
-                    live_now_dt = _expiry_instant(now_iso)
-                except (ValueError, TypeError, OverflowError):
-                    return {"status": "rejected", "reason": "invalid_now"}
+                if now is None or host_local_time:
+                    tx_now_dt = datetime.now(timezone.utc)
+                    tx_now_iso = tx_now_dt.isoformat()
+                else:
+                    try:
+                        tx_now_dt = _expiry_instant(now_iso)
+                    except (ValueError, TypeError, OverflowError):
+                        return {"status": "rejected", "reason": "invalid_now"}
+                    tx_now_iso = now_iso
                 live_pending = self._list_active_pending_followups_tx(
-                    conn, eff_ctx, now_iso=now_iso, now_dt=live_now_dt, limit=None
+                    conn, eff_ctx, now_iso=tx_now_iso, now_dt=tx_now_dt, limit=None
                 )
                 comp_err = pending_completion_validator(primary, live_pending)
                 if comp_err:
