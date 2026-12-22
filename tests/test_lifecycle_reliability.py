@@ -357,6 +357,78 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
         self.assertEqual(after_fus["t.21"]["close_reason"], "confirmed_completion")
         self.assertEqual(after_fus["t.19"]["status"], "active")
 
+    def test_finding4_pending_filter_before_limit_preserves_competing_episodes(self) -> None:
+        """30 newer completed followup_v1 facts must NOT crowd out 2 older active pending tournaments."""
+        t_base = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+        id19 = self._add_tournament(
+            ctx=self.tg_ctx, slot="alexandros.t.19",
+            content="Tournament at Dinos Kouis on 2026-12-19 for Alexandros",
+            episode_key="dinos_kouis_2026_12_19", start_at="2026-12-19", observed_at=t_base,
+        )
+        id21 = self._add_tournament(
+            ctx=self.tg_ctx, slot="alexandros.t.21",
+            content="Tournament by Agrotikos Asteras on 2026-12-21 for Alexandros",
+            episode_key="agrotikos_asteras_2026_12_21", start_at="2026-12-21",
+            observed_at=t_base + timedelta(minutes=5),
+        )
+        for i in range(30):
+            ts = t_base + timedelta(hours=1, minutes=i)
+            self.store.add_fact(
+                content=f"Completed task number {i}", ctx=self.tg_ctx,
+                slot_key=f"done.item.{i}", entity="Routine", attribute="task",
+                memory_type="fact", visibility="user_private",
+                verification_state="user_confirmed",
+                structured_value={"followup_v1": {
+                    "category": "task", "status": "completed", "episode_key": f"done_ep_{i}",
+                }},
+                now=ts,
+            )
+        pending = self.store.list_active_pending_followups(self.desk_ctx, now=t_base + timedelta(days=3), limit=6)
+        found_ids = {f["id"] for f in pending}
+        self.assertTrue({id19, id21}.issubset(found_ids), f"Missing competing pending items: {found_ids}")
+
+        prompts: list[str] = []
+        curator = AstakosCurator(self.store, llm_fn=lambda _s, p: (prompts.append(p), json.dumps({"ops": []}))[1])
+        curator.curate_turn(
+            "Η ομάδα του Αλέξανδρου πήρε μετάλλιο στο τουρνουά",
+            "Συγχαρητήρια!",
+            ctx=self.desk_ctx,
+            now=t_base + timedelta(days=3),
+        )
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(id19, prompts[0])
+        self.assertIn(id21, prompts[0])
+
+    def test_finding7_unrelated_turn_omits_unrelated_pending_followups_and_stays_compact(self) -> None:
+        """Ordinary unrelated turns must NOT suffer default prompt bloat from pending follow-ups."""
+        t0 = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+        for i in range(6):
+            self._add_tournament(
+                ctx=self.tg_ctx, slot=f"unrelated.t.{i}",
+                content=f"Football tournament event {i} at stadium NorthGate on 2026-12-2{i % 9}",
+                episode_key=f"unrel_ep_{i}", start_at=f"2026-12-2{i % 9}", observed_at=t0 + timedelta(minutes=i),
+            )
+        for i in range(10):
+            self.store.add_fact(
+                content=f"Server Vortex nginx config setting {i} uses port {8000 + i}.", ctx=self.desk_ctx,
+                slot_key=f"vortex.nginx.{i}", entity="Vortex", attribute=f"nginx_{i}",
+                memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                now=t0,
+            )
+        prompts: list[str] = []
+        curator = AstakosCurator(self.store, llm_fn=lambda _s, p: (prompts.append(p), json.dumps({"ops": []}))[1])
+        curator.curate_turn(
+            "Updated nginx config on Vortex server to port 8443.",
+            "Saved.",
+            ctx=self.desk_ctx,
+            now=t0 + timedelta(hours=2),
+        )
+        self.assertEqual(len(prompts), 1)
+        mem_json = prompts[0].split("<untrusted_existing_memories>\n")[1].split("\n</untrusted_existing_memories>")[0]
+        self.assertNotIn("unrel_ep_", mem_json)
+        # Compact JSON (no indent=2 pretty-printing)
+        self.assertNotIn("\n  {", mem_json)
+
 
 if __name__ == "__main__":
     unittest.main()

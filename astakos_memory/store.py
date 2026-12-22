@@ -32,7 +32,7 @@ from .authz import (
     sql_retrieval_filter,
 )
 from .embedder import Embedder
-from .followup import normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
+from .followup import FOLLOWUP_RESOLVED, normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
     build_phonetic_vocab_from_texts,
     contains_secret,
@@ -1913,10 +1913,15 @@ class AstakosStore:
         return self._row_to_dict(row)
 
     def list_active_pending_followups(
-        self, ctx: AccessContext, *, now: Optional[datetime] = None, limit: int = 6
+        self, ctx: AccessContext, *, now: Optional[datetime] = None, limit: Optional[int] = None
     ) -> List[Dict[str, Any]]:
-        """Return recent authorized active owner-confirmed pending ``followup_v1`` facts."""
-        if not ctx.user_id or limit <= 0:
+        """Return authorized active owner-confirmed pending ``followup_v1`` facts.
+
+        Filters out resolved statuses in SQL (via JSON1) and validates pending
+        status/authorization in Python BEFORE applying any caller ``limit`` so
+        older active pending episodes are never crowded out by completed ones.
+        """
+        if not ctx.user_id or (limit is not None and limit <= 0):
             return []
         clause, params = sql_retrieval_filter(ctx, alias="")
         now_iso = _utc_now(now)
@@ -1924,7 +1929,8 @@ class AstakosStore:
             now_dt = _expiry_instant(now_iso)
         except (ValueError, TypeError, OverflowError):
             return []
-        fetch_limit = max(int(limit) * 4, 24)
+        resolved_tokens = sorted(FOLLOWUP_RESOLVED)
+        resolved_placeholders = ",".join("?" for _ in resolved_tokens)
         with self._lock:
             self._ensure_open()
             rows = self._conn.execute(
@@ -1932,9 +1938,15 @@ class AstakosStore:
                 f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
                 f"AND (relation_type IS NULL OR relation_type = '') "
                 f"AND structured_value_json LIKE '%\"followup_v1\"%' "
+                f"AND json_valid(structured_value_json) = 1 "
+                f"AND LOWER(COALESCE("
+                f"  json_extract(structured_value_json, '$.followup_v1.status'), "
+                f"  json_extract(structured_value_json, '$.followup_v1.state'), "
+                f"  ''"
+                f")) NOT IN ({resolved_placeholders}) "
                 f"AND expiry_is_current(valid_until, ?) AND {clause} "
-                f"ORDER BY updated_at DESC LIMIT ?",
-                (ctx.user_id, now_iso, *params, fetch_limit),
+                f"ORDER BY updated_at DESC",
+                (ctx.user_id, *resolved_tokens, now_iso, *params),
             ).fetchall()
         out: List[Dict[str, Any]] = []
         for row in rows:
@@ -1950,7 +1962,7 @@ class AstakosStore:
                 fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")
             ):
                 out.append(fact)
-                if len(out) >= limit:
+                if limit is not None and len(out) >= limit:
                     break
         return out
 

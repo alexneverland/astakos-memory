@@ -8,6 +8,10 @@ All notable changes to Astakos Memory are documented in this file.
   - Add `AstakosStore.list_active_pending_followups()` (exact `sql_retrieval_filter` + `can_read_fact` authz boundary, capped at 6) and merge recent authorized pending `followup_v1` facts into the write-side curator shortlist with `observed_at` temporal anchors, without touching `search_active`, `prefetch`, `recall`, or ranking.
   - Tighten `_CURATOR_SYSTEM_PROMPT` (`5,861` chars, under `5,900` limit) to distinguish tracked `followup_v1` facts from protected events, direct unambiguous delayed/indirect/cross-channel outcomes to `UPDATE` the exact shortlist fact ID (never `ADD` an unlinked event), and abstain when multiple distinct episodes match.
   - Preserve validity (`valid_until=None` unless explicitly supplied) on confirmed `UPDATE`s closing tracked `followup_v1` facts so completed dated outcomes are not retroactively expired before Bridge reconciliation.
+  - **Codex review hardening**:
+    - Filter resolved `followup_v1` statuses in SQL (JSON1) and verify pending status/authorization BEFORE applying any caller `limit` in `list_active_pending_followups()`, preventing completed history from crowding out competing active pending episodes.
+    - Replace unconditional pending injection with relevance-aware, language-independent Greek/Greeklish/English selection (`_select_relevant_pending_followups`) that adds zero unrelated pending items on ordinary turns while preserving all competing episodes sharing an entity/category+topic stem for ambiguous completions.
+    - Compact `existing_block` JSON (omit empty/null optional fields, date-only `observed_at` for lifecycle/event facts, `separators=(",", ":")`), reducing unrelated turn context below the `1e242c5` baseline.
 
 
 ## [0.2.0-rc.3] - 2026-12-19
