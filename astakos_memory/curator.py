@@ -30,6 +30,8 @@ from .store import (
     VERIFICATION_STATES,
     _EPISODIC_RELATION_TYPES,
     _MULTI_VALUE_TYPES,
+    _NEGATION_TOKENS,
+    _has_hypothetical_or_quote_cue,
     _is_episode,
     _structured_equal,
     looks_like_memory_correction,
@@ -207,6 +209,103 @@ def _episode_identifying_tokens(fact: Dict[str, Any]) -> Tuple[Set[str], str, Se
     return tokens, ent_folded, ent_stems, cat
 
 
+_COMPLETION_NEG_TOKENS = _NEGATION_TOKENS | frozenset({"ochi"})
+_CLAUSE_PUNCT_SPLIT_RE = re.compile(r"([.,!?;:\u037e\u2014\u2013\n]+|\s+-\s+)")
+_CONTRASTIVE_SPLIT_RE = re.compile(
+    r"\s+(?:but|however|\u03b1\u03bb\u03bb\u03ac|\u03b1\u03bb\u03bb\u03b1|\u03cc\u03bc\u03c9\u03c2|\u03bf\u03bc\u03c9\u03c2|alla|omws|omos)\b",
+    flags=re.IGNORECASE,
+)
+_INLINE_NEG_SPLIT_RE = re.compile(
+    r"(?<!\w)(?:not|no|\u03b4\u03b5\u03bd|\u03bc\u03b7\u03bd|\u03bf\u03c7\u03b9|\u03cc\u03c7\u03b9|den|min|oxi|ochi)(?!\w)",
+    flags=re.IGNORECASE,
+)
+_LEADING_DISJUNCTION_RE = re.compile(
+    r"^[\s\"'`\u00ab\u00bb\u201c\u201d]*(?:or|\u03ae|\u03b7|i)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _explicitly_excludes_competitor(
+    user_text: str,
+    target_only: Set[str],
+    other_only: Set[str],
+) -> bool:
+    """True only for an explicit contrastive correction negating competitor and affirming target."""
+    if _has_hypothetical_or_quote_cue(user_text):
+        return False
+    parts = _CLAUSE_PUNCT_SPLIT_RE.split(user_text or "")
+    raw_segments: List[Tuple[str, bool]] = []
+    idx = 0
+    while idx < len(parts):
+        seg = parts[idx]
+        sep = parts[idx + 1] if idx + 1 < len(parts) else ""
+        is_q = any(ch in sep for ch in ("?", ";", "\u037e"))
+        if seg.strip():
+            raw_segments.append((seg.strip(), is_q))
+        idx += 2
+
+    clauses: List[Tuple[str, bool]] = []
+    for seg, is_q in raw_segments:
+        # Preserve question marker only on the final sub-clause of a punctuated segment.
+        contrast_parts = [p.strip() for p in _CONTRASTIVE_SPLIT_RE.split(seg) if p.strip()]
+        if not contrast_parts:
+            contrast_parts = [seg]
+        for ci, cpart in enumerate(contrast_parts):
+            c_is_q = is_q and (ci == len(contrast_parts) - 1)
+            # Handle inline trailing exclusion without punctuation (e.g. "West Hall not East Hall").
+            split_done = False
+            if (
+                (_message_identifying_tokens(cpart) & target_only)
+                and (_message_identifying_tokens(cpart) & other_only)
+            ):
+                for nm in _INLINE_NEG_SPLIT_RE.finditer(cpart):
+                    left = cpart[: nm.start()].strip()
+                    right = cpart[nm.start() :].strip()
+                    if not left or not right:
+                        continue
+                    lt = _message_identifying_tokens(left)
+                    rt = _message_identifying_tokens(right)
+                    if (lt & target_only) and not (lt & other_only) and (rt & other_only) and not (rt & target_only):
+                        clauses.append((left, False))
+                        clauses.append((right, c_is_q))
+                        split_done = True
+                        break
+            if not split_done:
+                clauses.append((cpart, c_is_q))
+
+    target_clauses: List[Tuple[str, bool]] = []
+    other_clauses: List[Tuple[str, bool]] = []
+    for clause, is_q in clauses:
+        c_tokens = _message_identifying_tokens(clause)
+        has_tgt = bool(c_tokens & target_only)
+        has_oth = bool(c_tokens & other_only)
+        if has_tgt and has_oth:
+            return False
+        if has_tgt:
+            target_clauses.append((clause, is_q))
+        elif has_oth:
+            other_clauses.append((clause, is_q))
+
+    if not target_clauses or not other_clauses:
+        return False
+    # Every clause mentioning the competing episode must explicitly negate it.
+    for clause, _is_q in other_clauses:
+        if not (set(folded_tokens(clause)) & _COMPLETION_NEG_TOKENS):
+            return False
+    # At least one clause mentioning the target must positively assert it (unnegated, non-question, non-disjunction).
+    for clause, is_q in target_clauses:
+        if is_q:
+            continue
+        if _LEADING_DISJUNCTION_RE.match(clause):
+            continue
+        if set(folded_tokens(clause)) & _COMPLETION_NEG_TOKENS:
+            continue
+        if _has_hypothetical_or_quote_cue(clause):
+            continue
+        return True
+    return False
+
+
 def _completion_ambiguity_error(
     target: Dict[str, Any],
     all_pending: List[Dict[str, Any]],
@@ -233,7 +332,17 @@ def _completion_ambiguity_error(
             competitors.append((o_tokens, o_ent, o_ent_stems, o_cat))
     if not competitors:
         return None
-    if all(bool((msg_tokens & tgt_tokens) - o_tokens) for o_tokens, _, _, _ in competitors):
+
+    def _disambiguates_competitor(o_tokens: Set[str]) -> bool:
+        target_only = (msg_tokens & tgt_tokens) - o_tokens
+        if not target_only:
+            return False
+        other_only = (msg_tokens & o_tokens) - tgt_tokens
+        if not other_only:
+            return True
+        return _explicitly_excludes_competitor(user_text, target_only, other_only)
+
+    if all(_disambiguates_competitor(o_tokens) for o_tokens, _, _, _ in competitors):
         return None
     if looks_like_short_confirmation(user_text or "") and (prev_assistant or "").strip():
         prev_tokens = _message_identifying_tokens(prev_assistant)

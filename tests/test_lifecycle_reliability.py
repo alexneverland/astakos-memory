@@ -690,6 +690,101 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
             finally:
                 s3.close()
 
+    def test_east_west_hall_multi_episode_ambiguity_and_corrections(self) -> None:
+        """Mentions of both East Hall and West Hall reject guessed completions, while explicit exclusions pass."""
+        t19 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+        t21 = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
+        t22 = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+
+        def _make_store(td: str) -> Tuple[AstakosStore, AccessContext, AccessContext, str, str]:
+            st = AstakosStore(Path(td) / "m.db", HashEmbedder(), profile_id="prof-life")
+            c_tg = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-tg", origin_channel="telegram", verified_channel="telegram")
+            c_dk = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-dk", origin_channel="desktop", verified_channel="desktop")
+            r_east = st.add_fact(
+                content="Tournament at East Hall on 2026-12-19 for Alexandros",
+                ctx=c_tg, slot_key="t.east", entity="Alexandros", attribute="tournament",
+                memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_east", "start_at": "2026-12-19"}},
+                now=t19,
+            )
+            r_west = st.add_fact(
+                content="Tournament at West Hall on 2026-12-21 for Alexandros",
+                ctx=c_tg, slot_key="t.west", entity="Alexandros", attribute="tournament",
+                memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "ep_west", "start_at": "2026-12-21"}},
+                now=t21,
+            )
+            return st, c_tg, c_dk, r_east["id"], r_west["id"]
+
+        def _curate_update(st: AstakosStore, ctx: AccessContext, target_id: str, ep_key: str, msg: str, prev_asst: str = "") -> Dict[str, Any]:
+            cur = AstakosCurator(st, llm_fn=lambda _s, _p: json.dumps({
+                "ops": [{
+                    "action": "UPDATE", "replaces_id": target_id, "memory_type": "fact",
+                    "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                    "content": f"Alexandros received a medal ({ep_key}).",
+                    "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": ep_key}},
+                }]
+            }))
+            return cur.curate_turn(msg, "ΟΚ.", ctx=ctx, previous_assistant_text=prev_asst, now=t22)
+
+        ambiguous_cases = [
+            "Δεν θυμάμαι αν πήρε μετάλλιο στο East Hall ή στο West Hall",
+            "Den thymamai an pire metallio sto East Hall i sto West Hall",
+            "Πήρε μετάλλιο στο East Hall ή στο West Hall",
+            "Pire metallio sto East Hall i sto West Hall",
+            "Στο East Hall, ή στο West Hall",
+            "He won a medal at East Hall or West Hall",
+            "Όχι στο East Hall, στο West Hall?",
+            "Δεν ήταν στο East Hall, μήπως ήταν στο West Hall;",
+        ]
+        for msg in ambiguous_cases:
+            for pick in ("east", "west"):
+                with tempfile.TemporaryDirectory() as td:
+                    st, _c_tg, c_dk, east_id, west_id = _make_store(td)
+                    try:
+                        tid = east_id if pick == "east" else west_id
+                        ep = "ep_east" if pick == "east" else "ep_west"
+                        out = _curate_update(st, c_dk, tid, ep, msg)
+                        self.assertEqual(out["ops_applied"], 0, f"Ambiguous msg {msg!r} wrongly closed {pick}: {out}")
+                        self.assertEqual(
+                            out["results"][0]["reason"], "ambiguous_pending_followup_completion",
+                            f"Unexpected rejection reason for {msg!r} ({pick}): {out}",
+                        )
+                    finally:
+                        st.close()
+
+        # Valid explicit confirmations & contrastive corrections targeting West Hall.
+        west_valid_cases = [
+            ("Στο West Hall πήρε μετάλλιο.", ""),
+            ("Sto West Hall pire metallio.", ""),
+            ("Όχι στο East Hall, στο West Hall πήρε μετάλλιο.", ""),
+            ("Oxi sto East Hall, sto West Hall.", ""),
+            ("Όχι στο East Hall αλλά στο West Hall.", ""),
+            ("Not East Hall, West Hall.", ""),
+            ("Στο West Hall, όχι στο East Hall.", ""),
+            ("Στο West Hall όχι στο East Hall.", ""),
+            ("Δεν ήταν στο East Hall. Ήταν στο West Hall.", ""),
+            ("Όχι, στο West Hall", "Εννοείς το τουρνουά στο East Hall;"),
+        ]
+        for msg, prev_asst in west_valid_cases:
+            # Must SUCCEED for West Hall
+            with tempfile.TemporaryDirectory() as td:
+                st, _c_tg, c_dk, _east_id, west_id = _make_store(td)
+                try:
+                    out = _curate_update(st, c_dk, west_id, "ep_west", msg, prev_asst=prev_asst)
+                    self.assertEqual(out["ops_applied"], 1, f"Valid West Hall msg {msg!r} rejected: {out}")
+                finally:
+                    st.close()
+            # Must be REJECTED if the model wrongly tries to close East Hall instead!
+            with tempfile.TemporaryDirectory() as td:
+                st, _c_tg, c_dk, east_id, _west_id = _make_store(td)
+                try:
+                    out = _curate_update(st, c_dk, east_id, "ep_east", msg, prev_asst=prev_asst)
+                    self.assertEqual(out["ops_applied"], 0, f"Msg {msg!r} wrongly closed East Hall: {out}")
+                    self.assertEqual(out["results"][0]["reason"], "ambiguous_pending_followup_completion")
+                finally:
+                    st.close()
+
 
 if __name__ == "__main__":
     unittest.main()
