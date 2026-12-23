@@ -60,7 +60,7 @@ Astakos Memory separates **write-side LLM curation** from **fast, deterministic,
 
 ## Key Features
 
-- **Curated Atomic Storage (`AstakosCurator`)**: Distills completed turns into `ADD`, `UPDATE`, partial `SPLIT_UPDATE`, `MERGE`, `FORGET`, or `NOOP` operations instead of storing raw chat logs. Requires `structured_value.followup_v1` in eligible curator ADD/UPDATE output in the same LLM call (zero extra calls, no schema migration) for Greek/Greeklish/English pending items, reschedules, and confirmed completions/cancellations compatible with `astakos-followup-bridge` M5.
+- **Curated Atomic Storage (`AstakosCurator`)**: Distills completed turns into `ADD`, `UPDATE`, partial `SPLIT_UPDATE`, `MERGE`, `FORGET`, or `NOOP` operations instead of storing raw chat logs. Requires `structured_value.followup_v1` in eligible curator ADD/UPDATE output in the same LLM call (zero extra calls, no schema migration) for Greek/Greeklish/English pending items, reschedules, and confirmed delayed/indirect/cross-channel completions/cancellations (with bounded active pending `followup_v1` shortlist surfacing, `observed_at` anchors, disambiguation/abstention rules, and validity preservation on confirmed closures) compatible with `astakos-followup-bridge` M5.
 - **Temporal History & Supersession**: Replaced single-value slots retain `status='superseded'` chains with `valid_from` / `valid_until`, queryable on demand via `astakos_history`.
 - **Structured 1-Hop Entity Relationships**: Maintains an explicit `entity_relationships` graph (positive and negated links) so queries about a project resolve facts on its host server without unsafe substring guessing.
 - **Multilingual Greek / Greeklish / English Support**:

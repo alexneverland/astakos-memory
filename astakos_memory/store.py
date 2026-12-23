@@ -32,7 +32,7 @@ from .authz import (
     sql_retrieval_filter,
 )
 from .embedder import Embedder
-from .followup import normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
+from .followup import FOLLOWUP_COMPLETED, FOLLOWUP_RESOLVED, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
     build_phonetic_vocab_from_texts,
     contains_secret,
@@ -1912,6 +1912,76 @@ class AstakosStore:
             return None
         return self._row_to_dict(row)
 
+    def _list_active_pending_followups_tx(
+        self,
+        conn: sqlite3.Connection,
+        ctx: AccessContext,
+        *,
+        now_iso: str,
+        now_dt: datetime,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Query authorized active owner-confirmed pending ``followup_v1`` facts on ``conn``."""
+        if not ctx.user_id or (limit is not None and limit <= 0):
+            return []
+        clause, params = sql_retrieval_filter(ctx, alias="")
+        resolved_tokens = sorted(FOLLOWUP_RESOLVED)
+        resolved_placeholders = ",".join("?" for _ in resolved_tokens)
+        rows = conn.execute(
+            f"SELECT * FROM facts WHERE status = 'active' AND owner_user_id = ? "
+            f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
+            f"AND (relation_type IS NULL OR relation_type = '') "
+            f"AND structured_value_json LIKE '%\"followup_v1\"%' "
+            f"AND json_valid(structured_value_json) = 1 "
+            f"AND LOWER(COALESCE("
+            f"  json_extract(structured_value_json, '$.followup_v1.status'), "
+            f"  json_extract(structured_value_json, '$.followup_v1.state'), "
+            f"  ''"
+            f")) NOT IN ({resolved_placeholders}) "
+            f"AND expiry_is_current(valid_until, ?) AND {clause} "
+            f"ORDER BY updated_at DESC",
+            (ctx.user_id, *resolved_tokens, now_iso, *params),
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            try:
+                if _expiry_instant(row["valid_from"]) > now_dt:
+                    continue
+            except (ValueError, TypeError, OverflowError):
+                continue
+            fact = self._row_to_dict(row)
+            if not can_read_fact(ctx, fact)[0]:
+                continue
+            if is_pending_tracked_followup(
+                fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")
+            ):
+                out.append(fact)
+                if limit is not None and len(out) >= limit:
+                    break
+        return out
+
+    def list_active_pending_followups(
+        self, ctx: AccessContext, *, now: Optional[datetime] = None, limit: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """Return authorized active owner-confirmed pending ``followup_v1`` facts.
+
+        Filters out resolved statuses in SQL (via JSON1) and validates pending
+        status/authorization in Python BEFORE applying any caller ``limit`` so
+        older active pending episodes are never crowded out by completed ones.
+        """
+        if not ctx.user_id or (limit is not None and limit <= 0):
+            return []
+        now_iso = _utc_now(now)
+        try:
+            now_dt = _expiry_instant(now_iso)
+        except (ValueError, TypeError, OverflowError):
+            return []
+        with self._lock:
+            self._ensure_open()
+            return self._list_active_pending_followups_tx(
+                self._conn, ctx, now_iso=now_iso, now_dt=now_dt, limit=limit
+            )
+
     def enrich_relationships(
         self, fact_id: str, expected_revision: int, relationships: Any, *,
         ctx: AccessContext, evidence: Any, now: Optional[datetime] = None,
@@ -2020,6 +2090,9 @@ class AstakosStore:
         state_markers: Optional[Sequence[str]] = None,
         relationships: Optional[Sequence[Dict[str, Any]]] = None,
         relationship_evidence: Optional[str] = None,
+        pending_completion_validator: Optional[
+            Callable[[Dict[str, Any], List[Dict[str, Any]]], Any]
+        ] = None,
         source: str = "curator",
         now: Optional[datetime] = None,
         host_local_time: bool = False,
@@ -2252,6 +2325,31 @@ class AstakosStore:
                 return {"status": "rejected", "reason": "reserved_migration_provenance"}
             if isinstance(old_struct, dict) and "migration_batch_id" in old_struct:
                 eff_struct["migration_batch_id"] = old_struct["migration_batch_id"]
+            if (
+                pending_completion_validator is not None
+                and is_pending_tracked_followup(
+                    primary.get("memory_type"), primary.get("relation_type"), old_struct
+                )
+                and isinstance(eff_struct.get("followup_v1"), dict)
+                and canonical_status(eff_struct["followup_v1"].get("status")) in FOLLOWUP_RESOLVED
+            ):
+                if now is None or host_local_time:
+                    tx_now_dt = datetime.now(timezone.utc)
+                    tx_now_iso = tx_now_dt.isoformat()
+                else:
+                    try:
+                        tx_now_dt = _expiry_instant(now_iso)
+                    except (ValueError, TypeError, OverflowError):
+                        return {"status": "rejected", "reason": "invalid_now"}
+                    tx_now_iso = now_iso
+                live_pending = self._list_active_pending_followups_tx(
+                    conn, eff_ctx, now_iso=tx_now_iso, now_dt=tx_now_dt, limit=None
+                )
+                comp_err = pending_completion_validator(primary, live_pending)
+                if isinstance(comp_err, dict):
+                    return {"status": "rejected", **comp_err}
+                if comp_err:
+                    return {"status": "rejected", "reason": comp_err}
             old_type = primary["memory_type"]
             old_relation = primary["relation_type"]
             old_episode = _is_episode(old_type, old_relation)
@@ -2269,7 +2367,14 @@ class AstakosStore:
                         preserve_fact_type=not old_episode and vstate == "user_confirmed"
                         and is_tracked_followup_fact(eff_mtype, eff_relation, eff_struct),
                         preserve_pending_lifecycle=not old_episode and vstate == "user_confirmed"
-                        and is_pending_tracked_followup(eff_mtype, eff_relation, eff_struct),
+                        and (
+                            is_pending_tracked_followup(eff_mtype, eff_relation, eff_struct)
+                            or (
+                                is_tracked_followup_fact(old_type, old_relation, old_struct)
+                                and is_tracked_followup_fact(eff_mtype, eff_relation, eff_struct)
+                                and canonical_status((eff_struct.get("followup_v1") or {}).get("status")) in FOLLOWUP_COMPLETED
+                            )
+                        ),
                     )
                 episode = old_episode or _is_episode(eff_mtype, eff_relation)
                 if episode:

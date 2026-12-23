@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .text_norm import contains_secret, payload_contains_secret
+from .text_norm import contains_secret, fold_greek, payload_contains_secret, redact_secrets
 
 FOLLOWUP_CATEGORIES = frozenset({
     "reply",
@@ -343,6 +343,91 @@ def is_pending_tracked_followup(memory_type: Any, relation_type: Any, structured
     if not is_tracked_followup_fact(memory_type, relation_type, structured_value):
         return False
     return project_followup_for_shortlist(structured_value)["status"] in FOLLOWUP_PENDING
+
+
+def followup_sort_key(fact: Mapping[str, Any]) -> Tuple[str, str, str]:
+    """Deterministic structural ordering for competing pending follow-ups."""
+    fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
+    anchor = next(
+        (
+            str(fv.get(key) or "").strip()
+            for key in ("start_at", "due_at", "check_at", "eta")
+            if isinstance(fv.get(key), str) and str(fv.get(key)).strip()
+        ),
+        "",
+    )
+    created = str(fact.get("created_at") or fact.get("observed_at") or "")
+    return (anchor or "9999-99-99", created, str(fact.get("id") or ""))
+
+
+def competing_pending_followups(
+    target: Mapping[str, Any],
+    all_pending: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Return active pending follow-ups sharing owner and entity or canonical category.
+
+    Purely structural (zero natural-language heuristics); ordered deterministically by
+    ``followup_sort_key`` and always includes ``target`` when it is a pending tracked follow-up.
+    """
+    owner = str(target.get("owner_user_id") or "")
+    target_id = str(target.get("id") or "")
+    target_ent = fold_greek(str(target.get("entity") or "")).strip()
+    target_fv = project_followup_for_shortlist(target.get("structured_value")) or {}
+    target_cat = canonical_category(target_fv.get("category"))
+
+    by_id: Dict[str, Dict[str, Any]] = {}
+    if target_id and is_pending_tracked_followup(
+        target.get("memory_type"), target.get("relation_type"), target.get("structured_value")
+    ):
+        by_id[target_id] = dict(target)
+
+    for candidate in all_pending:
+        cid = str(candidate.get("id") or "")
+        if not cid or cid in by_id:
+            continue
+        if str(candidate.get("owner_user_id") or "") != owner:
+            continue
+        if not is_pending_tracked_followup(
+            candidate.get("memory_type"), candidate.get("relation_type"), candidate.get("structured_value")
+        ):
+            continue
+        cand_ent = fold_greek(str(candidate.get("entity") or "")).strip()
+        cand_fv = project_followup_for_shortlist(candidate.get("structured_value")) or {}
+        cand_cat = canonical_category(cand_fv.get("category"))
+        if (target_ent and cand_ent == target_ent) or (target_cat and cand_cat == target_cat):
+            by_id[cid] = dict(candidate)
+
+    return sorted(by_id.values(), key=followup_sort_key)
+
+
+def format_clarification_alternatives(
+    facts: Sequence[Mapping[str, Any]],
+    *,
+    max_items: int = 8,
+) -> List[Dict[str, Any]]:
+    """Compact redacted summaries of competing pending follow-ups (no ordinal bindings)."""
+    out: List[Dict[str, Any]] = []
+    for fact in facts[:max_items]:
+        fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
+        anchor = next(
+            (
+                str(fv.get(key) or "").strip()
+                for key in ("start_at", "due_at", "check_at", "eta")
+                if isinstance(fv.get(key), str) and str(fv.get(key)).strip()
+            ),
+            "",
+        )
+        title = clean_notification_title(fv.get("notification_title")) or clean_notification_title(fact.get("entity")) or ""
+        out.append({
+            "id": str(fact.get("id") or ""),
+            "revision": int(fact.get("revision") or 1),
+            "category": str(fv.get("category") or ""),
+            "episode_key": str(fv.get("episode_key") or ""),
+            "title": title,
+            "date": anchor[:10] if anchor else "",
+            "content": redact_secrets(str(fact.get("content") or ""))[:160],
+        })
+    return out
 
 
 def _strip_schedule_keys(mapping: Dict[str, Any]) -> None:

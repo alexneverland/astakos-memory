@@ -15,7 +15,7 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .authz import (
     AccessContext,
@@ -36,8 +36,13 @@ from .document import KEY as DOCUMENT_KEY, document_slot, document_slot_reserved
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
 from .gates import select_prefetch_facts, select_bounded_anchors, select_bounded_facts
 from .followup import (
-    clean_notification_title, clean_notification_question, is_pending_tracked_followup,
-    is_tracked_followup_fact, project_followup_for_shortlist,
+    clean_notification_question,
+    clean_notification_title,
+    competing_pending_followups,
+    format_clarification_alternatives,
+    is_pending_tracked_followup,
+    is_tracked_followup_fact,
+    project_followup_for_shortlist,
 )
 from .store import AstakosStore, _expiry_is_current, _utc_now, is_reserved_lesson_write, lifecycle_schedule_allowed
 from .recall_trace import (
@@ -109,6 +114,9 @@ class _TurnSlot:
     schedule_attempted: bool = False
     schedule_request: str = ""
     schedule_receipt: Optional[Dict[str, Any]] = None
+    followup_tool_handled: bool = False
+    followup_receipt: Optional[Dict[str, Any]] = None
+    followup_receipt_ambiguous: bool = False
 
 
 def _schema(name: str, description: str, properties: Dict[str, Any], required: tuple = ()) -> Dict[str, Any]:
@@ -585,6 +593,8 @@ class AstakosMemoryProvider(MemoryProvider):
             "change set before claiming it was updated; never use other memory write tools to bypass that confirmation. "
             "One native confirmation covers all requested items. If the tool cannot verify the context or the user "
             "declines, nothing was changed. Do not create a replacement reminder just to bypass that outcome. "
+            "Do not claim a pending follow-up was completed unless a write succeeded; when multiple competing pending "
+            "follow-ups exist, leave them pending and ask naturally rather than guessing. "
             "Use `astakos_recall` for active facts, `astakos_remember` for explicit memory requests, "
             "`astakos_merge` to combine fragments safely, `astakos_forget` to retire wrong memories, "
             "and `astakos_history` for expired, superseded or archived memories."
@@ -889,6 +899,7 @@ class AstakosMemoryProvider(MemoryProvider):
                 home = self._hermes_home
             try:
                 reminder = None
+                raw_messages = messages
                 slot = self._turn_slot_var.get()
                 steered = current_steered_turn(messages, raw_user, raw_asst, tctx, actor)
                 if steered is not None:
@@ -896,13 +907,38 @@ class AstakosMemoryProvider(MemoryProvider):
                         return
                     messages = list(steered.reference_messages)
                 committed_schedule = None
+                committed_followup = None
                 scheduling_handled = bool(slot is not None and slot.ctx.session_id == tctx.session_id
                                           and slot.schedule_attempted)
+                followup_handled = bool(slot is not None and slot.ctx.session_id == tctx.session_id
+                                        and slot.followup_tool_handled)
                 if scheduling_handled and slot.schedule_receipt is not None:
                     committed_schedule = (slot.schedule_receipt["id"], slot.schedule_receipt["revision"])
+                if followup_handled and slot.followup_receipt is not None and not slot.followup_receipt_ambiguous:
+                    # Ensure any steer arrived AFTER the last astakos_remember tool output when
+                    # tool messages are present in the original (pre-projection) transcript.
+                    allow_late_steer = True
+                    if raw_messages:
+                        tail = list(raw_messages[-128:])
+                        anchor = next((i for i in range(len(tail) - 1, -1, -1)
+                                       if isinstance(tail[i], Mapping) and tail[i].get("role") == "user"
+                                       and tail[i].get("display_kind") != "steer"), None)
+                        later = tail[anchor + 1:] if anchor is not None else tail
+                        last_rem = max((i for i, r in enumerate(later)
+                                        if isinstance(r, Mapping) and r.get("role") == "tool"
+                                        and (r.get("name") == "astakos_remember"
+                                             or r.get("tool_name") == "astakos_remember")),
+                                       default=-1)
+                        if last_rem >= 0:
+                            allow_late_steer = any(
+                                isinstance(r, Mapping) and r.get("display_kind") == "steer"
+                                for r in later[last_rem + 1:]
+                            )
+                    if allow_late_steer:
+                        committed_followup = (slot.followup_receipt["id"], slot.followup_receipt["revision"])
                 # Even if the confirmed write changed the original revision, this
                 # remains a grouped turn, not an ordinary extraction opportunity.
-                if scheduling_handled:
+                if scheduling_handled or (followup_handled and committed_followup is not None and steered is not None):
                     pass
                 elif slot is not None and slot.batch_turn is not None and slot.ctx.session_id == tctx.session_id:
                     if slot.batch_turn.requires_confirmation:
@@ -927,7 +963,9 @@ class AstakosMemoryProvider(MemoryProvider):
                     **({"reminder_reference": reminder} if reminder is not None else {}),
                     **({"steering_updates": steered.updates} if steered is not None else {}),
                     **({"committed_schedule": committed_schedule} if committed_schedule is not None else {}),
+                    **({"committed_followup": committed_followup} if committed_followup is not None else {}),
                     **({"scheduling_handled": True} if scheduling_handled else {}),
+                    **({"followup_handled": True} if followup_handled else {}),
                     **({"request_time": slot.started_at} if slot is not None
                        and slot.ctx.session_id == tctx.session_id and slot.started_at is not None else {}),
                 )
@@ -953,10 +991,13 @@ class AstakosMemoryProvider(MemoryProvider):
             if self._closed or self._ctx is None:
                 return
             old_sid = self._ctx.session_id
-            if (reset or rewound) and old_sid:
-                self._clear_session_prev_assistant(self._ctx.profile_id, old_sid)
+            new_sid = str(new_session_id or old_sid).strip()
+            if reset or rewound:
+                for clear_sid in {old_sid, new_sid}:
+                    if clear_sid:
+                        self._clear_session_prev_assistant(self._ctx.profile_id, clear_sid)
             reset_uid = self._init_user_id if (not self._ctx.is_multiplexed and self._init_user_id) else ""
-            self._ctx = self._ctx.with_turn(session_id=str(new_session_id or old_sid).strip(), user_id=reset_uid)
+            self._ctx = self._ctx.with_turn(session_id=new_sid, user_id=reset_uid)
             self._session_flags = {
                 "parent_session_id": str(parent_session_id or ""),
                 "reset": bool(reset),
@@ -1299,11 +1340,25 @@ class AstakosMemoryProvider(MemoryProvider):
 
             req_vis = normalize_visibility(args.get("visibility"), args.get("scope") or self._default_visibility)
             mtype = str(args.get("memory_type") or "fact").strip().lower()
+            target_fact_hint = (
+                self._store._active_fact_by_id(str(replaces_id), tctx)
+                if explicit_update and isinstance(replaces_id, str)
+                else None
+            )
+            is_tracked_update = bool(
+                explicit_update
+                and target_fact_hint is not None
+                and is_tracked_followup_fact(
+                    target_fact_hint.get("memory_type"),
+                    target_fact_hint.get("relation_type"),
+                    target_fact_hint.get("structured_value"),
+                )
+            )
             try:
                 mtype, until = memory_validity(
                     content, mtype, args.get("valid_until"),
-                    preserve_fact_type=is_tracked_followup_fact(mtype, "", args.get("structured_value")),
-                    preserve_pending_lifecycle=is_pending_tracked_followup(mtype, "", args.get("structured_value")),
+                    preserve_fact_type=is_tracked_update or is_tracked_followup_fact(mtype, "", args.get("structured_value")),
+                    preserve_pending_lifecycle=is_tracked_update or is_pending_tracked_followup(mtype, "", args.get("structured_value")),
                 )
             except (ValueError, TypeError, OverflowError):
                 return json.dumps({"status": "rejected", "reason": "invalid_valid_until"})
@@ -1333,9 +1388,40 @@ class AstakosMemoryProvider(MemoryProvider):
                     if "importance" not in args:
                         common["importance"] = None
                     common["valid_until"] = args.get("valid_until")
-                    res = self._store.update_fact(content, replaces_id=replaces_id,
+                    def _validate_live_tool_completion(
+                        live_target: Dict[str, Any],
+                        live_pending: List[Dict[str, Any]],
+                    ) -> Optional[Dict[str, Any]]:
+                        live_competing = competing_pending_followups(live_target, live_pending)
+                        if len(live_competing) >= 2:
+                            return {
+                                "reason": "clarification_required",
+                                "alternatives": format_clarification_alternatives(live_competing, max_items=8),
+                            }
+                        return None
+
+                    res = self._store.update_fact(
+                        content,
+                        replaces_id=replaces_id,
                         expected_revision=args.get("expected_revision"),
-                        replace_structured_value=args.get("replace_structured_value", False), **common)
+                        replace_structured_value=args.get("replace_structured_value", False),
+                        pending_completion_validator=_validate_live_tool_completion,
+                        **common,
+                    )
+                    if res.get("status") == "updated" and is_tracked_update and slot is not None:
+                        slot.followup_tool_handled = True
+                        rid = res.get("id")
+                        rrev = res.get("revision")
+                        if rid and rrev is not None:
+                            superseded = res.get("superseded_ids") or ()
+                            if (not slot.followup_receipt_ambiguous
+                                    and (slot.followup_receipt is None
+                                         or slot.followup_receipt["id"] == rid
+                                         or slot.followup_receipt["id"] in superseded)):
+                                slot.followup_receipt = {"id": rid, "revision": rrev}
+                            else:
+                                slot.followup_receipt = None
+                                slot.followup_receipt_ambiguous = True
                 elif slot_key and self._store.history(ctx=tctx, slot_key=slot_key, limit=1):
                     req_ch = args.get("applicable_channel")
                     ch_clean = str(req_ch).strip().lower() if isinstance(req_ch, str) and req_ch.strip() else None

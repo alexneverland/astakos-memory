@@ -654,8 +654,11 @@ class CrossChannelEndToEndIntegrationTests(unittest.TestCase):
         self.assertEqual(active_zephyr[0]["structured_value"], {"port": 7201, "backup": "Borg"})
 
         # 5. Event creation + curator refuses similarity-only update without explicit ID, accepts explicit ID
+        now_utc = datetime.now(timezone.utc)
+        ev_d1 = (now_utc + timedelta(days=4)).date().isoformat()
+        ev_d2 = (now_utc + timedelta(days=6)).date().isoformat()
         ev_add = json.loads(desktop.handle_tool_call("astakos_remember", {
-            "content": "Ραντεβού καρδιολόγου στις 2026-12-20 11:00.",
+            "content": f"Ραντεβού καρδιολόγου στις {ev_d1} 11:00.",
             "slot_key": "medical.appointment",
             "entity": "Καρδιολόγος",
             "memory_type": "event",
@@ -674,7 +677,7 @@ class CrossChannelEndToEndIntegrationTests(unittest.TestCase):
                     "slot_key": "medical.appointment",
                     "entity": "Καρδιολόγος",
                     "memory_type": "event",
-                    "content": "Ραντεβού καρδιολόγου στις 2026-12-22 11:00.",
+                    "content": f"Ραντεβού καρδιολόγου στις {ev_d2} 11:00.",
                 }]
             }),
         )
@@ -684,19 +687,18 @@ class CrossChannelEndToEndIntegrationTests(unittest.TestCase):
 
         # Explicit replaces_id episode update from linked Telegram succeeds
         ev_upd = json.loads(telegram.handle_tool_call("astakos_remember", {
-            "content": "Ραντεβού καρδιολόγου στις 2026-12-22 11:00.",
+            "content": f"Ραντεβού καρδιολόγου στις {ev_d2} 11:00.",
             "replaces_id": ev_id,
             "entity": "Καρδιολόγος",
             "memory_type": "event",
-            "valid_until": "2026-12-22T22:00:00+00:00",
+            "valid_until": f"{ev_d2}T22:00:00+00:00",
         }))
         self.assertEqual(ev_upd["status"], "updated")
         pref_ev = desktop.prefetch("Πότε είναι το ραντεβού καρδιολόγου;")
-        self.assertIn("2026-12-22 11:00", pref_ev)
-        self.assertNotIn("2026-12-20 11:00", pref_ev)
+        self.assertIn(f"{ev_d2} 11:00", pref_ev)
+        self.assertNotIn(f"{ev_d1} 11:00", pref_ev)
 
         # 6. Temporary state update with explicit lineage
-        now_utc = datetime.now(timezone.utc)
         ts_add = json.loads(desktop.handle_tool_call("astakos_remember", {
             "content": "Ο διακόπτης συντήρησης Atlas είναι ενεργός προσωρινά.",
             "entity": "Atlas",
