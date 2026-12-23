@@ -15,7 +15,7 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .authz import (
     AccessContext,
@@ -115,6 +115,8 @@ class _TurnSlot:
     schedule_request: str = ""
     schedule_receipt: Optional[Dict[str, Any]] = None
     followup_tool_handled: bool = False
+    followup_receipt: Optional[Dict[str, Any]] = None
+    followup_receipt_ambiguous: bool = False
 
 
 def _schema(name: str, description: str, properties: Dict[str, Any], required: tuple = ()) -> Dict[str, Any]:
@@ -897,6 +899,7 @@ class AstakosMemoryProvider(MemoryProvider):
                 home = self._hermes_home
             try:
                 reminder = None
+                raw_messages = messages
                 slot = self._turn_slot_var.get()
                 steered = current_steered_turn(messages, raw_user, raw_asst, tctx, actor)
                 if steered is not None:
@@ -904,15 +907,38 @@ class AstakosMemoryProvider(MemoryProvider):
                         return
                     messages = list(steered.reference_messages)
                 committed_schedule = None
+                committed_followup = None
                 scheduling_handled = bool(slot is not None and slot.ctx.session_id == tctx.session_id
                                           and slot.schedule_attempted)
                 followup_handled = bool(slot is not None and slot.ctx.session_id == tctx.session_id
                                         and slot.followup_tool_handled)
                 if scheduling_handled and slot.schedule_receipt is not None:
                     committed_schedule = (slot.schedule_receipt["id"], slot.schedule_receipt["revision"])
+                if followup_handled and slot.followup_receipt is not None and not slot.followup_receipt_ambiguous:
+                    # Ensure any steer arrived AFTER the last astakos_remember tool output when
+                    # tool messages are present in the original (pre-projection) transcript.
+                    allow_late_steer = True
+                    if raw_messages:
+                        tail = list(raw_messages[-128:])
+                        anchor = next((i for i in range(len(tail) - 1, -1, -1)
+                                       if isinstance(tail[i], Mapping) and tail[i].get("role") == "user"
+                                       and tail[i].get("display_kind") != "steer"), None)
+                        later = tail[anchor + 1:] if anchor is not None else tail
+                        last_rem = max((i for i, r in enumerate(later)
+                                        if isinstance(r, Mapping) and r.get("role") == "tool"
+                                        and (r.get("name") == "astakos_remember"
+                                             or r.get("tool_name") == "astakos_remember")),
+                                       default=-1)
+                        if last_rem >= 0:
+                            allow_late_steer = any(
+                                isinstance(r, Mapping) and r.get("display_kind") == "steer"
+                                for r in later[last_rem + 1:]
+                            )
+                    if allow_late_steer:
+                        committed_followup = (slot.followup_receipt["id"], slot.followup_receipt["revision"])
                 # Even if the confirmed write changed the original revision, this
                 # remains a grouped turn, not an ordinary extraction opportunity.
-                if scheduling_handled:
+                if scheduling_handled or (followup_handled and committed_followup is not None and steered is not None):
                     pass
                 elif slot is not None and slot.batch_turn is not None and slot.ctx.session_id == tctx.session_id:
                     if slot.batch_turn.requires_confirmation:
@@ -937,6 +963,7 @@ class AstakosMemoryProvider(MemoryProvider):
                     **({"reminder_reference": reminder} if reminder is not None else {}),
                     **({"steering_updates": steered.updates} if steered is not None else {}),
                     **({"committed_schedule": committed_schedule} if committed_schedule is not None else {}),
+                    **({"committed_followup": committed_followup} if committed_followup is not None else {}),
                     **({"scheduling_handled": True} if scheduling_handled else {}),
                     **({"followup_handled": True} if followup_handled else {}),
                     **({"request_time": slot.started_at} if slot is not None
@@ -1383,6 +1410,15 @@ class AstakosMemoryProvider(MemoryProvider):
                     )
                     if res.get("status") == "updated" and is_tracked_update and slot is not None:
                         slot.followup_tool_handled = True
+                        rid = res.get("id")
+                        rrev = res.get("revision")
+                        if rid and rrev is not None:
+                            if (not slot.followup_receipt_ambiguous
+                                    and (slot.followup_receipt is None or slot.followup_receipt["id"] == rid)):
+                                slot.followup_receipt = {"id": rid, "revision": rrev}
+                            else:
+                                slot.followup_receipt = None
+                                slot.followup_receipt_ambiguous = True
                 elif slot_key and self._store.history(ctx=tctx, slot_key=slot_key, limit=1):
                     req_ch = args.get("applicable_channel")
                     ch_clean = str(req_ch).strip().lower() if isinstance(req_ch, str) and req_ch.strip() else None

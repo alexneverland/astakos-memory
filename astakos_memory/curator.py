@@ -1215,6 +1215,7 @@ class AstakosCurator:
         reminder_reference: Optional[ReminderReference] = None,
         steering_updates: tuple[str, ...] = (),
         committed_schedule: Optional[tuple[str, int]] = None,
+        committed_followup: Optional[tuple[str, int]] = None,
         scheduling_handled: bool = False,
         followup_handled: bool = False,
         request_time: Optional[datetime] = None,
@@ -1285,6 +1286,21 @@ class AstakosCurator:
                     or not is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"),
                                                        fact.get("structured_value"))):
                 return {"status": "skipped", "outcome": "committed_schedule_unverified",
+                        "ops_applied": 0, "results": []}
+            referenced = {fid: fact}
+        elif committed_followup is not None and steering_updates:
+            # A local, successful astakos_remember update is NOT a transport receipt.
+            # It scopes only a later verified owner steer to the exact committed ID/revision
+            # (including reopening an episode the tool just marked completed).
+            fid, rev = committed_followup
+            fact = self.store._active_fact_by_id(fid, eff_ctx, now=now)
+            env = project_followup_for_shortlist(fact.get("structured_value")) if fact else None
+            if (not steering_updates or reminder_reference is not None or not eff_ctx.user_id
+                    or not fact or fact.get("owner_user_id") != eff_ctx.user_id
+                    or fact.get("revision") != rev or fact.get("verification_state") != "user_confirmed"
+                    or fact.get("visibility") not in {"global", "user_private"}
+                    or not env or not env.get("episode_key")):
+                return {"status": "skipped", "outcome": "committed_followup_unverified",
                         "ops_applied": 0, "results": []}
             referenced = {fid: fact}
         if reminder_reference is not None and (reminder_reference.unresolved or referenced is None):
@@ -1394,13 +1410,19 @@ class AstakosCurator:
 
         reminder_block = ""
         if referenced is not None:
-            prefix = "Verified schedule commit" if committed_schedule is not None else "Verified delivery reference"
+            if committed_schedule is not None:
+                prefix = "Verified schedule commit"
+                context_note = (" The original schedule was already committed by a tool. Only the later "
+                                "owner messages may change it. This is not a delivery receipt. ")
+            elif committed_followup is not None:
+                prefix = "Verified follow-up commit"
+                context_note = (" The original follow-up update was already committed by a tool. Only the later "
+                                "owner messages may change it. This is not a delivery receipt. ")
+            else:
+                prefix = "Verified delivery reference"
+                context_note = " The preceding delivered reminder identifies only these items, not their outcomes. "
             refs = "; ".join(f"{prefix}: {f['id']} (revision {f['revision']})."
                              for f in referenced.values())
-            context_note = (" The original schedule was already committed by a tool. Only the later "
-                            "owner messages may change it. This is not a delivery receipt. "
-                            if committed_schedule is not None else
-                            " The preceding delivered reminder identifies only these items, not their outcomes. ")
             reminder_block = (
                 refs + context_note
                 + "Interpret the current owner message in context; UPDATE only the exact "
@@ -1434,7 +1456,7 @@ class AstakosCurator:
                 "Do not recreate, reschedule, complete, cancel or otherwise alter a follow-up from this turn, "
                 "and do not add a parallel plain reminder/event. Extract only genuinely independent non-lifecycle facts.\n"
             )
-        elif followup_handled:
+        elif followup_handled and not (committed_followup is not None and steering_updates):
             schedule_block = (
                 "The live turn already updated this turn's tracked follow-up. "
                 "Do not recreate, reschedule, complete, cancel or otherwise alter any follow-up from this turn. "
@@ -1610,7 +1632,7 @@ class AstakosCurator:
                     had_invalid_op = True
                     results[orig_idx] = {"action": action, "status": "rejected", "reason": "explicit_schedule_already_handled"}
                     continue
-            if followup_handled and action != "NOOP":
+            if followup_handled and not (committed_followup is not None and steering_updates) and action != "NOOP":
                 targets = [target] + [candidate_by_id.get(fid, {}) for fid in (op.get("source_ids") or [])]
                 replacements = op.get("replacement_facts") or []
                 if (any(project_followup_for_shortlist(f.get("structured_value")) for f in targets)
