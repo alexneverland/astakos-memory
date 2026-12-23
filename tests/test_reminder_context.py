@@ -1886,6 +1886,7 @@ class ReceiptContextTests(unittest.TestCase):
         self.assertIsNone(saved_desk["applicable_channel"])
         self.assertIsNotNone(self.store._active_fact_by_id(desk_res["id"], self.ctx))
 
+    @unittest.skipUnless(os.environ.get("HERMES_WORKSPACE"), "requires Hermes host")
     def test_verified_desktop_local_dm_authorizes_turn_policy_and_schedule_commit(self):
         from gateway.config import Platform
         from gateway.platforms.event import MessageEvent
