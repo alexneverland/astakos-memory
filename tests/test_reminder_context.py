@@ -1885,3 +1885,136 @@ class ReceiptContextTests(unittest.TestCase):
         saved_desk = self.store._active_fact_by_id(desk_res["id"], desktop_ctx)
         self.assertIsNone(saved_desk["applicable_channel"])
         self.assertIsNotNone(self.store._active_fact_by_id(desk_res["id"], self.ctx))
+
+    @unittest.skipUnless(os.environ.get("HERMES_WORKSPACE"), "requires Hermes host")
+    def test_verified_desktop_local_dm_authorizes_turn_policy_and_schedule_commit(self):
+        from gateway.config import Platform
+        from gateway.platforms.event import MessageEvent
+        from gateway.session import SessionSource
+        from gateway.session_context import clear_session_vars, set_session_vars
+        from astakos_memory.batch_confirmation import current_schedule_commit, ordinary_write_allowed
+
+        desk_actor = "desktop-owner"
+        sid = "desk-real-session"
+        desk_key = f"agent:main:local:dm:{sid}"
+        (self.memory_dir / "owner-links.json").write_text(
+            json.dumps({"telegram": {ACTOR: "owner-a"}, "desktop": {desk_actor: "owner-a"}}),
+            encoding="utf-8",
+        )
+        desk_provider = AstakosMemoryProvider()
+        self.addCleanup(desk_provider.shutdown)
+        desk_provider.initialize(sid, hermes_home=str(self.home), platform="desktop",
+                                 gateway_session_key=desk_key, is_multiplexed=True,
+                                 embedder=HashEmbedder(), llm_fn=lambda _s, _p: '{"ops": []}')
+
+        def bind_local(*, message_id="adm-1", internal=False, is_bot=False, chat_type="dm",
+                       user_id=desk_actor, actor_id=desk_actor, chat_id=sid,
+                       session_msg_id="", cron_session="", platform=Platform.LOCAL,
+                       env_platform="local"):
+            src = SessionSource(platform=platform, chat_id=chat_id, user_id=user_id,
+                                chat_type=chat_type, is_bot=is_bot)
+            evt = MessageEvent(text="Check reminders", source=src, message_id=message_id, internal=internal)
+            return set_session_vars(
+                platform=env_platform, chat_id=chat_id, chat_type=chat_type,
+                user_id=user_id, actor_id=actor_id, session_key=desk_key,
+                session_id=sid, message_id=session_msg_id, cron_session=cron_session,
+                turn_event=evt,
+            )
+
+        # Real Hermes Desktop turn: Platform.LOCAL, empty HERMES_SESSION_MESSAGE_ID, attested MessageEvent.
+        tokens = bind_local(message_id="adm-1")
+        try:
+            desk_provider.on_turn_start(1, "Remind me in ten minutes.", author_id=desk_actor,
+                                        platform="local", session_id=sid, caller_gsk=desk_key)
+            self.assertTrue(ordinary_write_allowed(self.ctx.profile_id, desk_key, "owner-a"))
+            res = json.loads(desk_provider.handle_tool_call(
+                "astakos_schedule_reminder",
+                {"action": "create", "content": "Desktop reminder check.", "title": "Desktop check",
+                 "delay_seconds": 600},
+                caller_gsk=desk_key, session_id=sid, platform="local", author_id=desk_actor,
+            ))
+            self.assertEqual(res["status"], "committed", res)
+            self.assertEqual(res["bridge_confirmation"]["tool"], "bridge_confirm_schedule")
+            self.assertTrue(current_schedule_commit(
+                self.ctx.profile_id, desk_key, "owner-a", res["id"], res["revision"]))
+            # Replaying the exact same args in the same turn is idempotent.
+            replay = json.loads(desk_provider.handle_tool_call(
+                "astakos_schedule_reminder",
+                {"action": "create", "content": "Desktop reminder check.", "title": "Desktop check",
+                 "delay_seconds": 600},
+                caller_gsk=desk_key, session_id=sid, platform="local", author_id=desk_actor,
+            ))
+            self.assertEqual(replay["id"], res["id"])
+        finally:
+            clear_session_vars(tokens)
+
+        # Next admission ID cannot reuse the previous turn's receipt.
+        tokens = bind_local(message_id="adm-2")
+        try:
+            self.assertFalse(current_schedule_commit(
+                self.ctx.profile_id, desk_key, "owner-a", res["id"], res["revision"]))
+        finally:
+            clear_session_vars(tokens)
+
+        # Negative cases must all fail closed.
+        negatives = [
+            ("internal_wake", dict(message_id="adm-int", internal=True)),
+            ("bot_event", dict(message_id="adm-bot", is_bot=True)),
+            ("group_chat", dict(message_id="adm-grp", chat_type="group")),
+            ("unlinked_actor", dict(message_id="adm-unl", user_id="stranger", actor_id="stranger")),
+            ("actor_mismatch", dict(message_id="adm-mis", actor_id="other")),
+            ("cron_session", dict(message_id="adm-crn", cron_session="job")),
+            ("wrong_chat_id", dict(message_id="adm-cid", chat_id="wrong-chat")),
+            ("mismatched_msg_id", dict(message_id="adm-a", session_msg_id="adm-b")),
+            ("empty_event_msg_id", dict(message_id="")),
+        ]
+        for label, kwargs in negatives:
+            with self.subTest(case=label):
+                toks = bind_local(**kwargs)
+                try:
+                    desk_provider.on_turn_start(
+                        2, "Test", author_id=kwargs.get("user_id", desk_actor),
+                        author_is_bot=kwargs.get("is_bot", False),
+                        platform="local", session_id=sid, caller_gsk=desk_key,
+                    )
+                    self.assertFalse(ordinary_write_allowed(self.ctx.profile_id, desk_key, "owner-a"))
+                    self.assertFalse(current_schedule_commit(
+                        self.ctx.profile_id, desk_key, "owner-a", res["id"], res["revision"]))
+                finally:
+                    clear_session_vars(toks)
+
+        # Missing MessageEvent with empty HERMES_SESSION_MESSAGE_ID fails closed.
+        toks = set_session_vars(
+            platform="local", chat_id=sid, chat_type="dm", user_id=desk_actor,
+            actor_id=desk_actor, session_key=desk_key, session_id=sid,
+            message_id="", cron_session="", turn_event=None,
+        )
+        try:
+            desk_provider.on_turn_start(3, "No event", author_id=desk_actor,
+                                        platform="local", session_id=sid, caller_gsk=desk_key)
+            self.assertFalse(ordinary_write_allowed(self.ctx.profile_id, desk_key, "owner-a"))
+        finally:
+            clear_session_vars(toks)
+
+        # Foreign/revoked owner link fails closed on existing provider; fresh owner-b session succeeds for owner-b only.
+        (self.memory_dir / "owner-links.json").write_text(
+            json.dumps({"telegram": {ACTOR: "owner-a"}, "desktop": {desk_actor: "owner-b"}}),
+            encoding="utf-8",
+        )
+        owner_b_provider = AstakosMemoryProvider()
+        self.addCleanup(owner_b_provider.shutdown)
+        owner_b_provider.initialize(sid, hermes_home=str(self.home), platform="desktop",
+                                    gateway_session_key=desk_key, is_multiplexed=True,
+                                    embedder=HashEmbedder(), llm_fn=lambda _s, _p: '{"ops": []}')
+        toks = bind_local(message_id="adm-foreign")
+        try:
+            desk_provider.on_turn_start(4, "Revoked", author_id=desk_actor,
+                                        platform="local", session_id=sid, caller_gsk=desk_key)
+            self.assertFalse(ordinary_write_allowed(self.ctx.profile_id, desk_key, "owner-a"))
+            self.assertFalse(ordinary_write_allowed(self.ctx.profile_id, desk_key, "owner-b"))
+            owner_b_provider.on_turn_start(1, "Owner B", author_id=desk_actor,
+                                           platform="local", session_id=sid, caller_gsk=desk_key)
+            self.assertFalse(ordinary_write_allowed(self.ctx.profile_id, desk_key, "owner-a"))
+            self.assertTrue(ordinary_write_allowed(self.ctx.profile_id, desk_key, "owner-b"))
+        finally:
+            clear_session_vars(toks)
