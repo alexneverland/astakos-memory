@@ -4,7 +4,12 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-rc.5] - 2026-12-23
+
+Paired with Astakos Follow-up Bridge `v0.1.0-rc.3` and Astakos Memory Explorer `v1.0.0-rc.2`. Schema v3 unchanged, 9 tools unchanged, zero extra LLM calls, zero new dependencies.
+
 - Authorize ordinary turn-write policy and same-turn explicit schedule confirmation receipts for verified, explicitly linked Desktop/local DM turns, accepting the host's attested non-internal `MessageEvent.message_id` when `HERMES_SESSION_MESSAGE_ID` is empty on `Platform.LOCAL` turns. Fail closed for internal wakes, bots, unlinked/foreign actors, cron sessions, and mismatched chat/actor bindings.
+- **Verification**: 396/396 local Memory tests (Hermes host integration + paired Bridge, 0 skips) and GitHub CI + Codex Review clean on PR #35 (`8b3edd6`).
 
 ## [0.2.0-rc.4] - 2026-12-23
 
