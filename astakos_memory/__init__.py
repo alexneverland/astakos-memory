@@ -30,7 +30,7 @@ from .batch_confirmation import (
     BatchTurn, capture_batch_turn, recheck_batch_turn, prepare_proposal,
     ask_human, commit_proposal, host_interrupted, _MAX_ROUNDS, _CONFIRM_TTL_SECONDS,
     publish_turn_policy, turn_allows_ordinary_write, verified_batch_facts, confirmation_subjects, owner_link_matches,
-    host_dm_matches, clear_schedule_commit, publish_schedule_commit, _host_message_id,
+    host_dm_matches, clear_schedule_commit, publish_schedule_commit, _host_message_id, _host_turn_message_id,
 )
 from .document import KEY as DOCUMENT_KEY, document_slot, document_slot_reserved, has_document, project_document, validate_document
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
@@ -484,6 +484,8 @@ class AstakosMemoryProvider(MemoryProvider):
                     mapped = self._owner_links.get(plat, {}).get(uid)
                     if mapped is None and desktop_over_local:
                         mapped = self._owner_links.get("local", {}).get(uid)
+                    if mapped is None and plat == "local":
+                        mapped = self._owner_links.get("desktop", {}).get(uid)
                     linked_local = mapped is not None and (plat == "local" or desktop_over_local)
                     uid = mapped or ("" if uid in self._linked_owners else uid)
                 elif uid in self._linked_owners:
@@ -659,7 +661,16 @@ class AstakosMemoryProvider(MemoryProvider):
             and host_dm_matches(linked, clean_aid, channel="whatsapp")
             and owner_link_matches(self._hermes_home, clean_aid, linked.user_id, channel="whatsapp")
         )
-        publish_turn_policy(linked, slot.batch_turn, available=linked_telegram or linked_whatsapp)
+        linked_desktop = bool(
+            slot.has_author
+            and linked.verified_channel == "desktop"
+            and (self._owner_links.get("desktop", {}).get(clean_aid) == linked.user_id
+                 or self._owner_links.get("local", {}).get(clean_aid) == linked.user_id)
+            and self._hermes_home is not None
+            and host_dm_matches(linked, clean_aid, channel="desktop")
+            and owner_link_matches(self._hermes_home, clean_aid, linked.user_id, channel="desktop")
+        )
+        publish_turn_policy(linked, slot.batch_turn, available=linked_telegram or linked_whatsapp or linked_desktop)
 
         if not uid or (
             prev_slot is not None
@@ -1121,7 +1132,7 @@ class AstakosMemoryProvider(MemoryProvider):
         def committed(fact, check_at):
             receipt = {"status": "committed", "id": fact["id"], "revision": fact["revision"],
                        "check_at": check_at, "bridge_enrollment": "awaiting_reconciliation"}
-            if ctx.verified_channel == "telegram":
+            if ctx.verified_channel in {"telegram", "desktop"}:
                 receipt["bridge_confirmation"] = {
                     "tool": "bridge_confirm_schedule",
                     "arguments": {"fact_id": fact["id"], "expected_revision": fact["revision"]},
@@ -1186,7 +1197,7 @@ class AstakosMemoryProvider(MemoryProvider):
                 if (not isinstance(content, str) or not content.strip() or len(content) > 800
                         or contains_secret(content) or not title or ("question" in args and not question)):
                     return reject("invalid_reminder_content")
-                turn_identity = _host_message_id() or (str(slot.turn_number) + "|" + slot.started_at.isoformat())
+                turn_identity = _host_turn_message_id() or (str(slot.turn_number) + "|" + slot.started_at.isoformat())
                 episode = "explicit-reminder-" + hashlib.sha256(
                     (ctx.session_id + "|" + turn_identity).encode()
                 ).hexdigest()[:32]

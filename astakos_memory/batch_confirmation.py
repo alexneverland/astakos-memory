@@ -59,7 +59,7 @@ def clear_schedule_commit():
 
 def publish_schedule_commit(ctx, receipt):
     """Ephemeral tool-to-tool evidence, never authority from model arguments."""
-    session_id, message_id = _host_session_id(), _host_message_id()
+    session_id, message_id = _host_session_id(), _host_turn_message_id()
     box = _schedule_commit.get()
     if box is not None and session_id == ctx.session_id and message_id:
         box["receipt"] = (ctx.profile_id, ctx.gateway_session_key, ctx.user_id,
@@ -67,7 +67,7 @@ def publish_schedule_commit(ctx, receipt):
 
 
 def current_schedule_commit(profile_id, session_key, owner, fact_id, revision):
-    session_id, message_id = _host_session_id(), _host_message_id()
+    session_id, message_id = _host_session_id(), _host_turn_message_id()
     return bool(session_id and message_id and type(revision) is int and
                 (_schedule_commit.get() or {}).get("receipt") ==
                 (profile_id, session_key, owner, session_id, message_id, fact_id, revision))
@@ -80,12 +80,12 @@ def turn_allows_ordinary_write(turn):
 
 def publish_turn_policy(ctx, turn, *, available):
     _write_policy.set((ctx.profile_id, ctx.gateway_session_key, ctx.user_id,
-                       ctx.session_id, _host_message_id(),
+                       ctx.session_id, _host_turn_message_id(),
                        bool(available and turn_allows_ordinary_write(turn))))
 
 
 def ordinary_write_allowed(profile_id, session_key, owner):
-    session_id, message_id = _host_session_id(), _host_message_id()
+    session_id, message_id = _host_session_id(), _host_turn_message_id()
     return bool(session_id and message_id and _write_policy.get() ==
                 (profile_id, session_key, owner, session_id, message_id, True))
 
@@ -96,6 +96,52 @@ def _host_session_id():
 
 def _host_message_id():
     return _host_value("HERMES_SESSION_MESSAGE_ID")
+
+
+def _local_turn_event():
+    """Return the attested non-internal local MessageEvent, None if unbound, or False if invalid."""
+    try:
+        from gateway.session_context import _SESSION_TURN_EVENT
+        from gateway.platforms.event import MessageEvent
+        event = _SESSION_TURN_EVENT.get()
+    except ImportError:
+        return None
+    if event is None:
+        return None
+    try:
+        plat = _host_value("HERMES_SESSION_PLATFORM")
+        chat_id = _host_value("HERMES_SESSION_CHAT_ID")
+        user_id = _host_value("HERMES_SESSION_USER_ID")
+        actor_id = _host_value("HERMES_SESSION_ACTOR_ID")
+        src = event.source
+        if (not isinstance(event, MessageEvent)
+                or getattr(event, "internal", False)
+                or getattr(src, "is_bot", False)
+                or getattr(src.platform, "value", "") != plat
+                or src.chat_type not in {"dm", "private"}
+                or not chat_id or str(src.chat_id) != chat_id
+                or not user_id or str(src.user_id) != user_id or actor_id != user_id
+                or not str(event.message_id or "").strip()):
+            return False
+        return event
+    except AttributeError:
+        return False
+
+
+def _host_turn_message_id():
+    """Turn message ID; accepts attested MessageEvent.message_id on local/desktop DM turns."""
+    msg_id = _host_message_id()
+    plat = _host_value("HERMES_SESSION_PLATFORM")
+    if plat in {"local", "desktop"}:
+        event = _local_turn_event()
+        if event is False:
+            return ""
+        if msg_id:
+            if event is not None and str(event.message_id or "") != msg_id:
+                return ""
+            return msg_id
+        return str(event.message_id or "") if event is not None else ""
+    return msg_id
 
 
 def _host_value(name):
@@ -152,6 +198,24 @@ def host_dm_matches(ctx, actor, *, channel="telegram"):
         from gateway.session_context import bound_session_env
         value = bound_session_env
         parts = ctx.gateway_session_key.split(":", 4)
+        if channel == "desktop":
+            plat = value("HERMES_SESSION_PLATFORM")
+            chat_id = value("HERMES_SESSION_CHAT_ID")
+            route_ok = (parts[2] == "local" if plat == "local" else parts[2] in {"local", "desktop"}) if len(parts) == 5 else False
+            return bool(
+                ctx.is_primary_context and ctx.verified_channel == "desktop"
+                and ctx.origin_channel == "desktop" and actor
+                and plat in {"local", "desktop"} and chat_id
+                and len(parts) == 5 and parts[0] == "agent" and parts[1]
+                and route_ok and parts[3] == "dm" and parts[4] == chat_id
+                and value("HERMES_SESSION_KEY") == ctx.gateway_session_key
+                and value("HERMES_SESSION_ACTOR_ID") == actor
+                and value("HERMES_SESSION_USER_ID") == actor
+                and value("HERMES_SESSION_CHAT_TYPE") in {"dm", "private"}
+                and value("HERMES_SESSION_ID") in {"", ctx.session_id}
+                and not value("HERMES_CRON_SESSION")
+                and _host_turn_message_id()
+            )
         if not (ctx.is_primary_context and ctx.verified_channel == channel
                     and ctx.origin_channel == channel and actor
                     and len(parts) == 5 and parts[0] == "agent" and parts[1]
