@@ -451,6 +451,94 @@ class ReceiptContextTests(unittest.TestCase):
         self.assertEqual(len(self.calls), calls_before_stale)
         self.assertEqual(self.store._active_fact_by_id(bumped["id"], self.ctx)["revision"], res5["revision"] + 1)
 
+    def test_followup_receipt_follows_same_episode_replacement_and_rejects_distinct_episodes(self):
+        """Two astakos_remember updates to the same episode refresh the receipt; two distinct episodes fail closed."""
+        ep_a = self.store.add_fact(
+            "Boiler repair pending.",
+            ctx=self.ctx, slot_key="home.boiler_chain", entity="Boiler", attribute="repair",
+            memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "pending", "responsibility": "owner", "episode_key": "boiler-chain",
+            }},
+        )
+        ep_b = self.store.add_fact(
+            "Window repair pending.",
+            ctx=self.ctx, slot_key="home.window_chain", entity="Window", attribute="repair",
+            memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "delivery", "status": "pending", "responsibility": "owner", "episode_key": "window-chain",
+            }},
+        )
+        user = "Update the boiler repair."
+        answer = "Updated per your message."
+        self.notice = "What else can I help with?"
+        msgs_after = self.steered_transcript(
+            user=user, answer=answer, update="Actually keep the boiler repair pending.",
+        )
+        msgs_after[3]["tool_name"] = "astakos_remember"
+
+        # 1. Two successive updates to the SAME episode in one turn refresh the receipt via superseded_ids.
+        self.provider.on_turn_start(1, user, author_id=ACTOR, platform="telegram")
+        u1 = json.loads(self.provider.handle_tool_call("astakos_remember", {
+            "content": "Boiler step 1.", "replaces_id": ep_a["id"], "expected_revision": 1,
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "pending", "episode_key": "boiler-chain",
+            }},
+        }))
+        u2 = json.loads(self.provider.handle_tool_call("astakos_remember", {
+            "content": "Boiler step 2 completed.", "replaces_id": u1["id"], "expected_revision": u1["revision"],
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "episode_key": "boiler-chain",
+            }},
+        }))
+        self.assertEqual((u1["status"], u2["status"]), ("updated", "updated"))
+        self.ops = [{
+            "action": "UPDATE", "replaces_id": u2["id"], "content": "Boiler reopened by late steer.",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "pending", "episode_key": "boiler-chain",
+            }},
+        }]
+        self.provider.sync_turn(user, answer, session_id=self.ctx.session_id,
+            messages=msgs_after, turn_author={"id": ACTOR})
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("Verified follow-up commit: " + u2["id"], self.calls[0])
+        latest_a = next(f for f in self.store.list_active(ctx=self.ctx)
+                        if f["structured_value"]["followup_v1"]["episode_key"] == "boiler-chain")
+        self.assertEqual(latest_a["revision"], u2["revision"] + 1)
+        self.assertEqual(latest_a["structured_value"]["followup_v1"]["status"], "pending")
+
+        # 2. Updates to TWO distinct episodes in one turn stay ambiguous and block late steer mutation.
+        self.provider.on_turn_start(2, user, author_id=ACTOR, platform="telegram")
+        d1 = json.loads(self.provider.handle_tool_call("astakos_remember", {
+            "content": "Boiler done.", "replaces_id": latest_a["id"], "expected_revision": latest_a["revision"],
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "episode_key": "boiler-chain",
+            }},
+        }))
+        d2 = json.loads(self.provider.handle_tool_call("astakos_remember", {
+            "content": "Window done.", "replaces_id": ep_b["id"], "expected_revision": 1,
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "delivery", "status": "completed", "episode_key": "window-chain",
+            }},
+        }))
+        self.assertEqual((d1["status"], d2["status"]), ("updated", "updated"))
+        self.ops = [{
+            "action": "UPDATE", "replaces_id": d1["id"], "content": "Must not mutate.",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "pending", "episode_key": "boiler-chain",
+            }},
+        }]
+        self.provider.sync_turn(user, answer, session_id=self.ctx.session_id,
+            messages=msgs_after, turn_author={"id": ACTOR})
+        self.assertEqual(self.store._active_fact_by_id(d1["id"], self.ctx)["revision"], d1["revision"])
+        self.assertEqual(self.store._active_fact_by_id(d2["id"], self.ctx)["revision"], d2["revision"])
+
     def test_explicit_schedule_commit_handoff_is_same_turn_and_cross_context(self):
         import contextvars
         from astakos_memory import batch_confirmation as policy

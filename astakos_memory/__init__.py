@@ -1413,8 +1413,11 @@ class AstakosMemoryProvider(MemoryProvider):
                         rid = res.get("id")
                         rrev = res.get("revision")
                         if rid and rrev is not None:
+                            superseded = res.get("superseded_ids") or ()
                             if (not slot.followup_receipt_ambiguous
-                                    and (slot.followup_receipt is None or slot.followup_receipt["id"] == rid)):
+                                    and (slot.followup_receipt is None
+                                         or slot.followup_receipt["id"] == rid
+                                         or slot.followup_receipt["id"] in superseded)):
                                 slot.followup_receipt = {"id": rid, "revision": rrev}
                             else:
                                 slot.followup_receipt = None
