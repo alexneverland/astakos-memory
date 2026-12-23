@@ -405,9 +405,9 @@ def format_clarification_alternatives(
     *,
     max_items: int = 8,
 ) -> List[Dict[str, Any]]:
-    """Compact redacted representation preserving exact 1-based order and revisions."""
+    """Compact redacted summaries of competing pending follow-ups (no ordinal bindings)."""
     out: List[Dict[str, Any]] = []
-    for idx, fact in enumerate(facts[:max_items], 1):
+    for fact in facts[:max_items]:
         fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
         anchor = next(
             (
@@ -419,7 +419,6 @@ def format_clarification_alternatives(
         )
         title = clean_notification_title(fv.get("notification_title")) or clean_notification_title(fact.get("entity")) or ""
         out.append({
-            "index": idx,
             "id": str(fact.get("id") or ""),
             "revision": int(fact.get("revision") or 1),
             "category": str(fv.get("category") or ""),

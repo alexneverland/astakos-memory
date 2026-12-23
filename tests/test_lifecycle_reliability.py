@@ -374,16 +374,36 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
         )
         self.addCleanup(provider.shutdown)
 
-        # Turn 1: live clarification flow required when two competing tournaments exist.
+        # (a) While t.19 and t.21 are BOTH active & pending, completing t.21 conservatively abstains.
+        provider.on_turn_start(1, "Πήραν μετάλλιο.", author_id="desk-1", platform="desktop", caller_gsk="agent:main:desktop:dm:desk-1")
+        rej = json.loads(provider.handle_tool_call("astakos_remember", {
+            "content": "Alexandros's team got a medal at Agrotikos Asteras on 2026-12-21",
+            "replaces_id": id21,
+            "expected_revision": 1,
+            "memory_type": "fact",
+            "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_21"}},
+        }))
+        self.assertEqual(rej["status"], "rejected", rej)
+        self.assertEqual(rej["reason"], "clarification_required", rej)
+        still_active = {f["bound_slot_key"]: f for f in b_store.list_followups(ctx=b_ctx)}
+        self.assertEqual(still_active["t.19"]["status"], "active")
+        self.assertEqual(still_active["t.21"]["status"], "active")
+
+        # (b) Once t.19 expires independently, t.21 is non-competing -> completes cleanly and Bridge closes only t.21.
         all_pending = mem_store.list_active_pending_followups(desk_ctx, now=t22)
         id19 = [f["id"] for f in all_pending if f["structured_value"]["followup_v1"]["episode_key"] == "ep_19"][0]
-        provider.on_turn_start(1, "Πήραν μετάλλιο.", author_id="desk-1", platform="desktop", caller_gsk="agent:main:desktop:dm:desk-1")
-        clar = json.loads(provider.handle_tool_call("astakos_clarify_followup", {"candidate_ids": [id19, id21]}))
-        self.assertEqual(clar["status"], "ready", clar)
-        provider.sync_turn("Πήραν μετάλλιο.", "Εννοείς #1 Dinos Kouis ή #2 Agrotikos Asteras;", session_id="s-desk")
+        import sqlite3 as _sq
+        conn = _sq.connect(str(self.home / "astakos_memory" / "pair.db"))
+        try:
+            conn.execute(
+                "UPDATE facts SET valid_until = ? WHERE id = ?",
+                ((datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(), id19),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
-        # Turn 2: owner clarifies -> live astakos_remember commits ep_21 cleanly -> Bridge closes only t.21.
-        provider.on_turn_start(2, "Στο Αγροτικό Αστέρα.", author_id="desk-1", platform="desktop", caller_gsk="agent:main:desktop:dm:desk-1")
+        provider.on_turn_start(2, "Στο Αγροτικό Αστέρα πήραν μετάλλιο.", author_id="desk-1", platform="desktop", caller_gsk="agent:main:desktop:dm:desk-1")
         upd = json.loads(provider.handle_tool_call("astakos_remember", {
             "content": "Alexandros's team got a medal at Agrotikos Asteras on 2026-12-21",
             "replaces_id": id21,
@@ -392,14 +412,14 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
             "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_21"}},
         }))
         self.assertEqual(upd["status"], "updated", upd)
-        provider.sync_turn("Στο Αγροτικό Αστέρα.", "Καταγράφηκε για το Agrotikos Asteras.", session_id="s-desk")
+        provider.sync_turn("Στο Αγροτικό Αστέρα πήραν μετάλλιο.", "Καταγράφηκε.", session_id="s-desk")
 
         proc.clock = lambda: datetime.now(timezone.utc) + timedelta(minutes=2)
         proc.tick()
         after_fus = {f["bound_slot_key"]: f for f in b_store.list_followups(ctx=b_ctx)}
         self.assertEqual(after_fus["t.21"]["status"], "completed")
         self.assertEqual(after_fus["t.21"]["close_reason"], "confirmed_completion")
-        self.assertEqual(after_fus["t.19"]["status"], "active")
+        self.assertNotEqual(after_fus["t.19"]["status"], "completed")
 
     def test_finding4_pending_filter_before_limit_preserves_competing_episodes(self) -> None:
         """30 newer completed followup_v1 facts must NOT crowd out 2 older active pending tournaments."""

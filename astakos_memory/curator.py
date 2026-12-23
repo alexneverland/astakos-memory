@@ -1190,7 +1190,6 @@ class AstakosCurator:
         committed_schedule: Optional[tuple[str, int]] = None,
         scheduling_handled: bool = False,
         followup_handled: bool = False,
-        clarification_presented: bool = False,
         request_time: Optional[datetime] = None,
         allow_forget: bool = False,
         now: Optional[datetime] = None,
@@ -1403,9 +1402,9 @@ class AstakosCurator:
                 "Do not recreate, reschedule, complete, cancel or otherwise alter a follow-up from this turn, "
                 "and do not add a parallel plain reminder/event. Extract only genuinely independent non-lifecycle facts.\n"
             )
-        elif followup_handled or clarification_presented:
+        elif followup_handled:
             schedule_block = (
-                "The live turn already handled this turn's follow-up completion or clarification. "
+                "The live turn already updated this turn's tracked follow-up. "
                 "Do not recreate, reschedule, complete, cancel or otherwise alter any follow-up from this turn. "
                 "Extract only genuinely independent non-lifecycle facts.\n"
             )
@@ -1579,7 +1578,7 @@ class AstakosCurator:
                     had_invalid_op = True
                     results[orig_idx] = {"action": action, "status": "rejected", "reason": "explicit_schedule_already_handled"}
                     continue
-            if (followup_handled or clarification_presented) and action != "NOOP":
+            if followup_handled and action != "NOOP":
                 targets = [target] + [candidate_by_id.get(fid, {}) for fid in (op.get("source_ids") or [])]
                 replacements = op.get("replacement_facts") or []
                 if (any(project_followup_for_shortlist(f.get("structured_value")) for f in targets)
@@ -1619,9 +1618,6 @@ class AstakosCurator:
                         if len(competing) >= 2:
                             return {
                                 "reason": "clarification_required",
-                                "competing_bindings": [
-                                    (f["id"], int(f.get("revision") or 1)) for f in competing
-                                ],
                                 "alternatives": format_clarification_alternatives(competing),
                             }
                         return None

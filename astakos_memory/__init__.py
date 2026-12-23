@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import contextvars
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import hashlib
 import json
@@ -15,7 +15,7 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .authz import (
     AccessContext,
@@ -36,12 +36,9 @@ from .document import KEY as DOCUMENT_KEY, document_slot, document_slot_reserved
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
 from .gates import select_prefetch_facts, select_bounded_anchors, select_bounded_facts
 from .followup import (
-    FOLLOWUP_RESOLVED,
-    canonical_status,
     clean_notification_question,
     clean_notification_title,
     competing_pending_followups,
-    followup_sort_key,
     format_clarification_alternatives,
     is_pending_tracked_followup,
     is_tracked_followup_fact,
@@ -99,18 +96,6 @@ except ModuleNotFoundError as _imp_err:
 
 
 _UNSET: Any = object()
-_CLARIFICATION_TTL_SECONDS = 3600.0
-_CLARIFICATION_MAX_ENTRIES = 64
-
-
-@dataclass(frozen=True)
-class _ClarificationState:
-    """Ephemeral session-scoped record of competing pending follow-up alternatives."""
-    alternatives: Tuple[Tuple[str, int], ...]
-    state: str  # "staged" (not yet shown to owner) or "presented" (shown on a completed turn)
-    created_at: float
-    presented_turn_seq: int
-    source_channel: str
 
 
 @dataclass
@@ -126,16 +111,10 @@ class _TurnSlot:
     batch_correction: Optional[str] = None
     started_at: Optional[datetime] = None
     turn_number: int = 0
-    turn_seq: int = 0
     schedule_attempted: bool = False
     schedule_request: str = ""
     schedule_receipt: Optional[Dict[str, Any]] = None
-    clarification_answered_state: Optional[_ClarificationState] = None
-    clarification_invalidated_ids: Set[str] = field(default_factory=set)
-    presented_clarification_bindings: Optional[Tuple[Tuple[str, int], ...]] = None
-    resolved_clarification_ids: Set[str] = field(default_factory=set)
     followup_tool_handled: bool = False
-    mapped_user_id: str = ""
 
 
 def _schema(name: str, description: str, properties: Dict[str, Any], required: tuple = ()) -> Dict[str, Any]:
@@ -258,20 +237,6 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
         }}}, ("decisions",),
     ),
     _schema(
-        "astakos_clarify_followup",
-        "Read-only check that verifies and locks the exact ordered list of competing active pending followup_v1 alternatives before asking the owner a natural clarification question. Never writes or claims completion.",
-        {
-            "candidate_ids": {
-                "type": "array",
-                "minItems": 2,
-                "maxItems": 8,
-                "items": {"type": "string"},
-                "description": "Exact recalled/prefetched fact IDs of the competing pending follow-ups.",
-            },
-        },
-        ("candidate_ids",),
-    ),
-    _schema(
         "astakos_stats",
         "Return sanitized memory & retrieval diagnostics (counts, cache hit ratio, integrity status).",
         {},
@@ -310,8 +275,6 @@ class AstakosMemoryProvider(MemoryProvider):
         self._previous_assistant_by_identity: Dict[Tuple[str, str, str], str] = {}
         self._last_session_user: Dict[Tuple[str, str], str] = {}
         self._session_flags: Dict[str, Any] = {}
-        self._clarifications: Dict[Tuple[str, str, str], _ClarificationState] = {}
-        self._turn_seq: int = 0
 
     @property
     def name(self) -> str:
@@ -534,26 +497,6 @@ class AstakosMemoryProvider(MemoryProvider):
         for k in keys:
             self._previous_assistant_by_identity.pop(k, None)
         self._last_session_user.pop((profile_id, session_id), None)
-        self._clear_session_clarifications(profile_id, session_id)
-
-    def _clear_session_clarifications(self, profile_id: str, session_id: str) -> None:
-        keys = [k for k in self._clarifications if k[0] == profile_id and k[1] == session_id]
-        for k in keys:
-            self._clarifications.pop(k, None)
-
-    def _prune_clarifications(self, now_mono: float) -> None:
-        expired = [k for k, v in self._clarifications.items() if now_mono - v.created_at > _CLARIFICATION_TTL_SECONDS]
-        for k in expired:
-            self._clarifications.pop(k, None)
-        if len(self._clarifications) > _CLARIFICATION_MAX_ENTRIES:
-            oldest = sorted(self._clarifications.items(), key=lambda kv: kv[1].created_at)
-            for k, _ in oldest[: len(self._clarifications) - _CLARIFICATION_MAX_ENTRIES]:
-                self._clarifications.pop(k, None)
-
-    def _set_clarification_state(self, key: Tuple[str, str, str], state: _ClarificationState) -> None:
-        now_mono = time.monotonic()
-        self._clarifications[key] = state
-        self._prune_clarifications(now_mono)
 
     def identity_signature(self) -> Dict[str, Any]:
         if self._ctx is None:
@@ -648,14 +591,8 @@ class AstakosMemoryProvider(MemoryProvider):
             "change set before claiming it was updated; never use other memory write tools to bypass that confirmation. "
             "One native confirmation covers all requested items. If the tool cannot verify the context or the user "
             "declines, nothing was changed. Do not create a replacement reminder just to bypass that outcome. "
-            "When multiple competing pending follow-ups are shown or a pending clarification has not yet been shown to the owner, "
-            "do NOT guess or claim completion: call astakos_clarify_followup with the competing IDs and ask a brief natural "
-            "clarification question naming the returned alternatives in their exact #1, #2, ... order (never show raw IDs). "
-            "When the owner clearly confirms a single non-competing pending follow-up or answers a previously presented clarification, "
-            "update that exact fact via astakos_remember (replaces_id, expected_revision, memory_type='fact', structured_value.followup_v1 "
-            "preserving category and episode_key) and only confirm completion if the tool returns status='updated'. "
-            "If astakos_remember returns clarification_required or clarification_alternatives_changed, do not claim completion; "
-            "report honestly and ask the owner to choose from the updated alternatives. "
+            "Do not claim a pending follow-up was completed unless a write succeeded; when multiple competing pending "
+            "follow-ups exist, leave them pending and ask naturally rather than guessing. "
             "Use `astakos_recall` for active facts, `astakos_remember` for explicit memory requests, "
             "`astakos_merge` to combine fragments safely, `astakos_forget` to retire wrong memories, "
             "and `astakos_history` for expired, superseded or archived memories."
@@ -704,37 +641,10 @@ class AstakosMemoryProvider(MemoryProvider):
 
         turn_ctx = base.with_turn(session_id=sid, user_id=uid, caller_gsk=gsk, origin_channel=plat)
         prev_slot = self._turn_slot_var.get()
-        with self._lock:
-            self._turn_seq += 1
-            seq = self._turn_seq
         slot = _TurnSlot(ctx=turn_ctx, has_author=bool(clean_aid) and not is_bot, is_bot=is_bot,
-                         started_at=datetime.now().astimezone(), turn_number=turn_number, turn_seq=seq)
+                         started_at=datetime.now().astimezone(), turn_number=turn_number)
         self._turn_slot_var.set(slot)
         linked = self._turn_ctx()
-        slot.mapped_user_id = linked.user_id
-        if not linked.user_id or (
-            prev_slot is not None
-            and prev_slot.ctx.session_id == sid
-            and prev_slot.mapped_user_id
-            and prev_slot.mapped_user_id != linked.user_id
-        ):
-            with self._lock:
-                self._clear_session_prev_assistant(base.profile_id, sid)
-        else:
-            with self._lock:
-                last_user = self._last_session_user.get((base.profile_id, sid))
-                if last_user and linked.user_id and last_user != linked.user_id:
-                    self._clear_session_prev_assistant(base.profile_id, sid)
-                self._prune_clarifications(time.monotonic())
-                clar_key = (linked.profile_id, linked.session_id, linked.user_id)
-                clar = self._clarifications.get(clar_key) if (linked.user_id and not is_bot) else None
-                if (
-                    clar is not None
-                    and clar.state == "presented"
-                    and clar.source_channel == (linked.verified_channel or "")
-                    and clar.presented_turn_seq < slot.turn_seq
-                ):
-                    slot.clarification_answered_state = clar
         linked_telegram = (slot.has_author and linked.verified_channel == "telegram"
                            and self._owner_links.get("telegram", {}).get(clean_aid) == linked.user_id)
         if linked_telegram and self._hermes_home is not None:
@@ -748,6 +658,15 @@ class AstakosMemoryProvider(MemoryProvider):
             and owner_link_matches(self._hermes_home, clean_aid, linked.user_id, channel="whatsapp")
         )
         publish_turn_policy(linked, slot.batch_turn, available=linked_telegram or linked_whatsapp)
+
+        if not uid or (
+            prev_slot is not None
+            and prev_slot.ctx.session_id == sid
+            and prev_slot.ctx.user_id
+            and prev_slot.ctx.user_id != uid
+        ):
+            with self._lock:
+                self._clear_session_prev_assistant(base.profile_id, sid)
 
     def _is_verified_trace_owner(self, tctx: AccessContext, slot: Optional[_TurnSlot]) -> bool:
         """Positive verified-owner allowlist; unknown or unverified transports never produce traces."""
@@ -787,116 +706,6 @@ class AstakosMemoryProvider(MemoryProvider):
                 return False
         return True
 
-    def _clarification_prefetch_block(
-        self,
-        tctx: AccessContext,
-        slot: Optional[_TurnSlot],
-        selected: Optional[List[Dict[str, Any]]] = None,
-        direct_candidates: Optional[List[Dict[str, Any]]] = None,
-    ) -> str:
-        """Build companion follow-up clarification context without altering recall ranking or tracing."""
-        if not tctx.user_id or (slot is not None and slot.is_bot) or self._store is None:
-            return ""
-        ident_key = (tctx.profile_id, tctx.session_id, tctx.user_id)
-        ver_ch = tctx.verified_channel or ""
-        with self._lock:
-            self._prune_clarifications(time.monotonic())
-            clar = self._clarifications.get(ident_key)
-        if clar is not None and clar.source_channel == ver_ch:
-            now = datetime.now().astimezone()
-            all_pending = self._store.list_active_pending_followups(tctx, now=now, limit=None)
-            live_by_id: Dict[str, Dict[str, Any]] = {}
-            for fid, _ in clar.alternatives:
-                fact = self._store._active_fact_by_id(fid, tctx, now=now)
-                if (
-                    fact is not None
-                    and fact.get("owner_user_id") == tctx.user_id
-                    and fact.get("verification_state") == "user_confirmed"
-                    and is_pending_tracked_followup(
-                        fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")
-                    )
-                ):
-                    for comp in competing_pending_followups(fact, all_pending):
-                        live_by_id[comp["id"]] = comp
-            live_ordered = sorted(live_by_id.values(), key=followup_sort_key)
-            live_bindings = tuple((f["id"], int(f.get("revision") or 1)) for f in live_ordered)
-            if clar.state == "staged":
-                if len(live_ordered) >= 2:
-                    alts = format_clarification_alternatives(live_ordered, max_items=8)
-                    return (
-                        "## Pending Follow-up Clarification (Not Yet Shown to Owner)\n"
-                        "These competing pending follow-ups were deferred in an earlier background turn and have NOT "
-                        "yet been presented to the owner. Do NOT treat this message as an answer; call "
-                        "astakos_clarify_followup with these IDs and ask the owner to clarify.\n"
-                        + json.dumps(alts, ensure_ascii=False, separators=(",", ":"))
-                    )
-                with self._lock:
-                    if self._clarifications.get(ident_key) is clar:
-                        self._clarifications.pop(ident_key, None)
-                return ""
-            if clar.state == "presented":
-                if live_bindings == clar.alternatives and len(live_ordered) >= 2:
-                    alts = format_clarification_alternatives(live_ordered, max_items=8)
-                    return (
-                        "## Presented Follow-up Clarification Alternatives\n"
-                        "Resolve the owner's answer against these exact #1, #2, ... alternatives using "
-                        "astakos_remember(replaces_id, expected_revision, memory_type='fact', "
-                        "structured_value.followup_v1 preserving category and episode_key).\n"
-                        + json.dumps(alts, ensure_ascii=False, separators=(",", ":"))
-                    )
-                with self._lock:
-                    if self._clarifications.get(ident_key) is clar:
-                        self._clarifications.pop(ident_key, None)
-                if slot is not None and slot.clarification_answered_state is clar:
-                    slot.clarification_answered_state = None
-                if slot is not None:
-                    slot.clarification_invalidated_ids.update(fid for fid, _ in clar.alternatives)
-                alts = format_clarification_alternatives(live_ordered, max_items=8)
-                return (
-                    "## Previously Presented Follow-up Alternatives Changed\n"
-                    "The alternatives previously shown to the owner have changed (expired, updated, removed, or "
-                    "joined by another item). Do NOT reinterpret positional references such as 'the second one'. "
-                    "Call astakos_clarify_followup with these fresh IDs (if >= 2 remain) and ask the owner again.\n"
-                    + json.dumps(alts, ensure_ascii=False, separators=(",", ":"))
-                )
-
-        if selected is None:
-            return ""
-        seeds: List[Dict[str, Any]] = [
-            f for f in selected
-            if f.get("owner_user_id") == tctx.user_id
-            and f.get("verification_state") == "user_confirmed"
-            and is_pending_tracked_followup(f.get("memory_type"), f.get("relation_type"), f.get("structured_value"))
-        ]
-        if not seeds and direct_candidates:
-            embedder = getattr(self._store, "embedder", None)
-            model_name = str(getattr(embedder, "model_name", "") or "")
-            if embedder is not None and "hash" not in model_name.lower():
-                seeds = [
-                    f for f in direct_candidates
-                    if f.get("owner_user_id") == tctx.user_id
-                    and f.get("verification_state") == "user_confirmed"
-                    and float(f.get("dense_score") or 0.0) >= 0.42
-                    and is_pending_tracked_followup(f.get("memory_type"), f.get("relation_type"), f.get("structured_value"))
-                ]
-        if not seeds:
-            return ""
-        all_pending = self._store.list_active_pending_followups(tctx, limit=None)
-        comp_by_id: Dict[str, Dict[str, Any]] = {}
-        for seed in seeds:
-            for comp in competing_pending_followups(seed, all_pending):
-                comp_by_id[comp["id"]] = comp
-        if len(comp_by_id) < 2:
-            return ""
-        ordered = sorted(comp_by_id.values(), key=followup_sort_key)
-        alts = format_clarification_alternatives(ordered, max_items=5)
-        return (
-            "## Competing Pending Follow-ups\n"
-            "Multiple active pending follow-ups share this entity or category. Do NOT guess or close one "
-            "without owner disambiguation; call astakos_clarify_followup with these IDs and ask the owner.\n"
-            + json.dumps(alts, ensure_ascii=False, separators=(",", ":"))
-        )
-
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         slot = self._turn_slot_var.get()
         with self._lock:
@@ -921,7 +730,7 @@ class AstakosMemoryProvider(MemoryProvider):
                     + datetime.now().astimezone().isoformat(timespec="seconds")
                     + "\n" + json.dumps(display, ensure_ascii=False))
         if is_trivial_prompt(query) or should_skip_prefetch(query):
-            return self._clarification_prefetch_block(tctx, slot)
+            return ""
 
         _store_trace_on = self._store is not None and self._store.recall_tracing_enabled
         self._recall_tracing_enabled = _store_trace_on
@@ -940,7 +749,7 @@ class AstakosMemoryProvider(MemoryProvider):
 
         candidates, norm_query = self._store.search_active(query, ctx=tctx, top_k=16, trace_collector=collector)
         if not candidates:
-            return self._clarification_prefetch_block(tctx, slot)
+            return ""
 
         direct_candidates = candidates
         candidates = self._store.expand_structured_relationships(query, candidates, ctx=tctx, trace_collector=collector)
@@ -987,7 +796,7 @@ class AstakosMemoryProvider(MemoryProvider):
 
             related_evidence = bool(selected)
         if not selected:
-            return self._clarification_prefetch_block(tctx, slot, selected=[], direct_candidates=direct_candidates)
+            return ""
 
         _t_fmt = time.perf_counter() if collector is not None else 0.0
         status = RecallStatus("Astakos Memory", len(selected), glyph="🦞")
@@ -1045,9 +854,6 @@ class AstakosMemoryProvider(MemoryProvider):
             trace_total_latency_ms=(time.perf_counter() - _trace_t0) * 1000.0 if collector is not None else None,
         )
         self._recall_tracing_enabled = self._store.recall_tracing_enabled
-        clar_block = self._clarification_prefetch_block(tctx, slot, selected=selected, direct_candidates=direct_candidates)
-        if clar_block:
-            return output + "\n\n" + clar_block
         return output
 
     def sync_turn(
@@ -1102,35 +908,6 @@ class AstakosMemoryProvider(MemoryProvider):
                                           and slot.schedule_attempted)
                 followup_handled = bool(slot is not None and slot.ctx.session_id == tctx.session_id
                                         and slot.followup_tool_handled)
-                clar_presented = (
-                    slot.presented_clarification_bindings
-                    if (slot is not None and slot.ctx.session_id == tctx.session_id)
-                    else None
-                )
-                if followup_handled and slot is not None and slot.clarification_answered_state is not None:
-                    with self._lock:
-                        if self._clarifications.get(ident_key) is slot.clarification_answered_state:
-                            self._clarifications.pop(ident_key, None)
-                if (
-                    clar_presented is not None
-                    and len(clar_presented) >= 2
-                    and raw_asst.strip()
-                    and tctx.user_id
-                    and not turn_has_secret
-                    and slot is not None
-                    and not slot.is_bot
-                ):
-                    with self._lock:
-                        self._set_clarification_state(
-                            ident_key,
-                            _ClarificationState(
-                                alternatives=clar_presented,
-                                state="presented",
-                                created_at=time.monotonic(),
-                                presented_turn_seq=slot.turn_seq,
-                                source_channel=tctx.verified_channel or "",
-                            ),
-                        )
                 if scheduling_handled and slot.schedule_receipt is not None:
                     committed_schedule = (slot.schedule_receipt["id"], slot.schedule_receipt["revision"])
                 # Even if the confirmed write changed the original revision, this
@@ -1162,36 +939,12 @@ class AstakosMemoryProvider(MemoryProvider):
                     **({"committed_schedule": committed_schedule} if committed_schedule is not None else {}),
                     **({"scheduling_handled": True} if scheduling_handled else {}),
                     **({"followup_handled": True} if followup_handled else {}),
-                    **({"clarification_presented": True} if clar_presented is not None else {}),
                     **({"request_time": slot.started_at} if slot is not None
                        and slot.ctx.session_id == tctx.session_id and slot.started_at is not None else {}),
                 )
             except Exception as exc:
                 logger.warning("Astakos sync_turn error: %s", type(exc).__name__)
                 return
-            if not clar_presented and not followup_handled and tctx.user_id and not turn_has_secret:
-                for res_item in result.get("results") or ():
-                    if (
-                        isinstance(res_item, dict)
-                        and res_item.get("reason") == "clarification_required"
-                        and isinstance(res_item.get("competing_bindings"), list)
-                        and len(res_item["competing_bindings"]) >= 2
-                    ):
-                        bindings = tuple((str(fid), int(rev)) for fid, rev in res_item["competing_bindings"])
-                        with self._lock:
-                            existing = self._clarifications.get(ident_key)
-                            if existing is None or existing.state != "presented":
-                                self._set_clarification_state(
-                                    ident_key,
-                                    _ClarificationState(
-                                        alternatives=bindings,
-                                        state="staged",
-                                        created_at=time.monotonic(),
-                                        presented_turn_seq=-1,
-                                        source_channel=tctx.verified_channel or "",
-                                    ),
-                                )
-                        break
             if tctx.user_id and not turn_has_secret and result.get("status") in {"curated", "skipped"}:
                 with self._lock:
                     if self._last_session_user.get(sess_key) == tctx.user_id:
@@ -1478,74 +1231,6 @@ class AstakosMemoryProvider(MemoryProvider):
             publish_schedule_commit(ctx, receipt)
             return dict(receipt)
 
-    def _clarify_followup_tool(self, args: Any, ctx: AccessContext, slot: Optional[_TurnSlot]) -> Dict[str, Any]:
-        """Read-only tool that verifies & locks ordered competing pending follow-up alternatives."""
-        def reject(reason: str, **extra: Any) -> Dict[str, Any]:
-            return {"status": "rejected", "reason": reason, **extra}
-
-        if not ctx.is_primary_context or (slot is not None and slot.is_bot):
-            return reject("missing_trusted_author")
-        if self._linked_owners and not ctx.user_id:
-            return reject("missing_trusted_author")
-        if not ctx.user_id:
-            return reject("missing_trusted_author")
-        if slot is not None and not turn_allows_ordinary_write(slot.batch_turn):
-            return reject("batch_requires_confirmation")
-        if not isinstance(args, dict) or set(args) != {"candidate_ids"}:
-            return reject("invalid_arguments")
-        raw_ids = args.get("candidate_ids")
-        if (
-            not isinstance(raw_ids, list)
-            or not 2 <= len(raw_ids) <= 8
-            or any(not isinstance(fid, str) or not fid.strip() for fid in raw_ids)
-        ):
-            return reject("invalid_candidate_ids")
-        clean_ids = [fid.strip() for fid in raw_ids]
-        if len(set(clean_ids)) != len(clean_ids):
-            return reject("duplicate_candidate_ids")
-        if self._store is None:
-            return reject("store_unavailable")
-
-        now = datetime.now().astimezone()
-        verified: List[Dict[str, Any]] = []
-        for fid in clean_ids:
-            fact = self._store._active_fact_by_id(fid, ctx, now=now)
-            if (
-                fact is None
-                or fact.get("owner_user_id") != ctx.user_id
-                or fact.get("verification_state") != "user_confirmed"
-                or not is_pending_tracked_followup(
-                    fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")
-                )
-            ):
-                return reject("candidate_unavailable_or_unauthorized", fact_id=fid)
-            verified.append(fact)
-
-        all_pending = self._store.list_active_pending_followups(ctx, now=now, limit=None)
-        expanded: Dict[str, Dict[str, Any]] = {}
-        for fact in verified:
-            for comp in competing_pending_followups(fact, all_pending):
-                expanded[comp["id"]] = comp
-        ordered = sorted(expanded.values(), key=followup_sort_key)
-        if len(ordered) > 8:
-            return {
-                "status": "too_many_alternatives",
-                "count": len(ordered),
-                "alternatives": format_clarification_alternatives(ordered, max_items=8),
-            }
-        if len(ordered) < 2:
-            return {
-                "status": "not_ambiguous",
-                "alternatives": format_clarification_alternatives(ordered, max_items=8),
-            }
-        bindings = tuple((f["id"], int(f.get("revision") or 1)) for f in ordered)
-        if slot is not None:
-            slot.presented_clarification_bindings = bindings
-        return {
-            "status": "ready",
-            "alternatives": format_clarification_alternatives(ordered, max_items=8),
-        }
-
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         with self._lock:
             if self._closed or not self._store or not self._ctx:
@@ -1570,8 +1255,6 @@ class AstakosMemoryProvider(MemoryProvider):
         slot = self._turn_slot_var.get()
         if tool_name == "astakos_confirm_batch":
             return json.dumps(self._confirm_batch_tool(args, tctx, slot), ensure_ascii=False)
-        if tool_name == "astakos_clarify_followup":
-            return json.dumps(self._clarify_followup_tool(args, tctx, slot), ensure_ascii=False)
         if tool_name == "astakos_schedule_reminder":
             return json.dumps(self._schedule_reminder_tool(args, tctx, slot), ensure_ascii=False)
         if (slot is not None and not turn_allows_ordinary_write(slot.batch_turn) and tool_name in {
@@ -1678,45 +1361,14 @@ class AstakosMemoryProvider(MemoryProvider):
                     if "importance" not in args:
                         common["importance"] = None
                     common["valid_until"] = args.get("valid_until")
-                    ident_key = (tctx.profile_id, tctx.session_id, tctx.user_id)
-                    ver_ch = tctx.verified_channel or ""
-                    answered = slot.clarification_answered_state if slot is not None else None
-                    answered_valid = bool(
-                        answered is not None
-                        and answered.state == "presented"
-                        and answered.source_channel == ver_ch
-                    )
-                    answered_ids = {fid for fid, _ in answered.alternatives} if answered_valid else set()
-                    invalidated_ids = set(slot.clarification_invalidated_ids) if slot is not None else set()
-                    resolved_ids = set(slot.resolved_clarification_ids) if slot is not None else set()
-
                     def _validate_live_tool_completion(
                         live_target: Dict[str, Any],
                         live_pending: List[Dict[str, Any]],
                     ) -> Optional[Dict[str, Any]]:
                         live_competing = competing_pending_followups(live_target, live_pending)
-                        live_bindings = tuple((f["id"], int(f.get("revision") or 1)) for f in live_competing)
-                        live_ids = {fid for fid, _ in live_bindings}
-                        if invalidated_ids and (live_target["id"] in invalidated_ids or bool(live_ids & invalidated_ids)):
-                            return {
-                                "reason": "clarification_alternatives_changed",
-                                "competing_bindings": [list(b) for b in live_bindings] if len(live_bindings) >= 2 else [],
-                                "alternatives": format_clarification_alternatives(live_competing, max_items=8),
-                            }
-                        if answered_valid and (live_target["id"] in answered_ids or bool(live_ids & answered_ids)):
-                            expected_remaining = tuple(b for b in answered.alternatives if b[0] not in resolved_ids)
-                            target_binding = (live_target["id"], int(live_target.get("revision") or 1))
-                            if live_bindings != expected_remaining or target_binding not in expected_remaining:
-                                return {
-                                    "reason": "clarification_alternatives_changed",
-                                    "competing_bindings": [list(b) for b in live_bindings] if len(live_bindings) >= 2 else [],
-                                    "alternatives": format_clarification_alternatives(live_competing, max_items=8),
-                                }
-                            return None
                         if len(live_competing) >= 2:
                             return {
                                 "reason": "clarification_required",
-                                "competing_bindings": [list(b) for b in live_bindings],
                                 "alternatives": format_clarification_alternatives(live_competing, max_items=8),
                             }
                         return None
@@ -1729,34 +1381,8 @@ class AstakosMemoryProvider(MemoryProvider):
                         pending_completion_validator=_validate_live_tool_completion,
                         **common,
                     )
-                    reason = res.get("reason")
-                    if reason in {"clarification_required", "clarification_alternatives_changed"}:
-                        comp_bindings = res.pop("competing_bindings", None)
-                        if reason == "clarification_alternatives_changed":
-                            with self._lock:
-                                if answered is not None and self._clarifications.get(ident_key) is answered:
-                                    self._clarifications.pop(ident_key, None)
-                            if slot is not None:
-                                slot.clarification_answered_state = None
-                        if (
-                            slot is not None
-                            and isinstance(comp_bindings, list)
-                            and len(comp_bindings) >= 2
-                        ):
-                            slot.presented_clarification_bindings = tuple(
-                                (str(fid), int(rev)) for fid, rev in comp_bindings
-                            )
-                    elif res.get("status") == "updated" and is_tracked_update and slot is not None:
+                    if res.get("status") == "updated" and is_tracked_update and slot is not None:
                         slot.followup_tool_handled = True
-                        slot.resolved_clarification_ids.add(str(replaces_id))
-                        if (
-                            answered_valid
-                            and str(replaces_id) in answered_ids
-                            and all(fid in slot.resolved_clarification_ids for fid, _ in answered.alternatives)
-                        ):
-                            with self._lock:
-                                if self._clarifications.get(ident_key) is answered:
-                                    self._clarifications.pop(ident_key, None)
                 elif slot_key and self._store.history(ctx=tctx, slot_key=slot_key, limit=1):
                     req_ch = args.get("applicable_channel")
                     ch_clean = str(req_ch).strip().lower() if isinstance(req_ch, str) and req_ch.strip() else None
@@ -1925,7 +1551,6 @@ class AstakosMemoryProvider(MemoryProvider):
         with self._write_lock:
             with self._lock:
                 self._closed = True
-                self._clarifications.clear()
                 self._turn_slot_var.set(None)
                 if self._store is not None:
                     self._store.close()
