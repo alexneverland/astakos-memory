@@ -11,6 +11,7 @@ provides_tools:
   - astakos_merge
   - astakos_archive_stale
   - astakos_confirm_batch
+  - astakos_clarify_followup
   - astakos_stats
 config_keys:
   - memory.provider

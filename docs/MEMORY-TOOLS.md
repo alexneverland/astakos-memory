@@ -1,6 +1,6 @@
 # Memory Tools Reference
 
-The current development tree exposes nine runtime tool schemas through Hermes's MemoryProvider. Every tool enforces the active turn's `AccessContext` (trusted profile, user, session, and visibility policies).
+The current development tree exposes ten runtime tool schemas through Hermes's MemoryProvider. Every tool enforces the active turn's `AccessContext` (trusted profile, user, session, and visibility policies).
 
 ## 1. `astakos_remember`
 
@@ -74,6 +74,15 @@ Explicitly register or reschedule one tracked owner task during an authorized cu
 For a verified grouped reminder, propose 1-8 changes in decisions. Each includes the displayed 1-based member, action (complete, cancel or reschedule), check_at (future offset-aware datetime for reschedule, null otherwise), verbatim target_evidence, action_evidence and time_evidence (null unless rescheduling).
 
 The host presents one confirmation for all proposed changes. Numeric replies are optional. A confirmed proposal applies atomically; cancellation, timeout, invalid receipt or stale revision writes nothing. The model cannot approve its own proposal. See [the receipt and authorization contract](REMINDER-CONTEXT.md). These two reminder tools are included in beta.10.
+
+## 10. `astakos_clarify_followup`
+
+Read-only tool that verifies and locks the exact ordered list (`#1, #2, ...`) of competing active pending `followup_v1` alternatives before the assistant asks the owner a natural clarification question.
+
+- **Arguments**: `candidate_ids` *(array of 2–8 unique active pending fact IDs)*.
+- **Behavior**: Re-reads each candidate live under the active `AccessContext` and expands the structural competing group (same owner and same folded `entity` or canonical `category`). Never writes or claims completion.
+- **Clarification binding**: Alternatives become eligible to be answered only after a non-interrupted turn completes with a non-empty reply that presented them. Background-staged clarifications are not treated as answered until shown. Live resolution via `astakos_remember` revalidates authorization, revisions, exact order, and competing membership transactionally; any change (expiry, revision bump, deletion, or new competitor) rejects with `clarification_alternatives_changed`.
+- **Single-episode & receipt paths**: A single non-competing pending episode or a verified single-reminder delivery receipt continues to complete normally. Automatic Bridge expiration runs independently of clarification.
 
 ## Selective document memory (existing remember/recall tools)
 

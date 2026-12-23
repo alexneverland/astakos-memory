@@ -32,7 +32,7 @@ from .authz import (
     sql_retrieval_filter,
 )
 from .embedder import Embedder
-from .followup import FOLLOWUP_RESOLVED, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
+from .followup import FOLLOWUP_COMPLETED, FOLLOWUP_RESOLVED, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
     build_phonetic_vocab_from_texts,
     contains_secret,
@@ -2091,7 +2091,7 @@ class AstakosStore:
         relationships: Optional[Sequence[Dict[str, Any]]] = None,
         relationship_evidence: Optional[str] = None,
         pending_completion_validator: Optional[
-            Callable[[Dict[str, Any], List[Dict[str, Any]]], Optional[str]]
+            Callable[[Dict[str, Any], List[Dict[str, Any]]], Any]
         ] = None,
         source: str = "curator",
         now: Optional[datetime] = None,
@@ -2346,6 +2346,8 @@ class AstakosStore:
                     conn, eff_ctx, now_iso=tx_now_iso, now_dt=tx_now_dt, limit=None
                 )
                 comp_err = pending_completion_validator(primary, live_pending)
+                if isinstance(comp_err, dict):
+                    return {"status": "rejected", **comp_err}
                 if comp_err:
                     return {"status": "rejected", "reason": comp_err}
             old_type = primary["memory_type"]
@@ -2365,7 +2367,14 @@ class AstakosStore:
                         preserve_fact_type=not old_episode and vstate == "user_confirmed"
                         and is_tracked_followup_fact(eff_mtype, eff_relation, eff_struct),
                         preserve_pending_lifecycle=not old_episode and vstate == "user_confirmed"
-                        and is_pending_tracked_followup(eff_mtype, eff_relation, eff_struct),
+                        and (
+                            is_pending_tracked_followup(eff_mtype, eff_relation, eff_struct)
+                            or (
+                                is_tracked_followup_fact(old_type, old_relation, old_struct)
+                                and is_tracked_followup_fact(eff_mtype, eff_relation, eff_struct)
+                                and canonical_status((eff_struct.get("followup_v1") or {}).get("status")) in FOLLOWUP_COMPLETED
+                            )
+                        ),
                     )
                 episode = old_episode or _is_episode(eff_mtype, eff_relation)
                 if episode:
