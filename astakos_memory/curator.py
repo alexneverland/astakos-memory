@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import unicodedata
 
-from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES, can_mutate_target, can_read_fact, can_write_fact
+from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
 from .reminder_context import ReminderReference, select_batch_member
 from .followup import (
     FOLLOWUP_RESOLVED,
@@ -21,7 +21,6 @@ from .followup import (
     is_pending_tracked_followup,
     is_tracked_followup_fact,
     project_followup_for_shortlist,
-    reconcile_followup_patch,
     sanitize_structured_value_for_curator,
 )
 from .document import KEY as DOCUMENT_KEY, document_slot_reserved, has_document, project_document
@@ -131,10 +130,10 @@ _DESKTOP_ONLY_RE = re.compile(
 )
 
 
-def _bilingual_stems(text: str) -> Set[str]:
+def _stems_for_tokens(tokens: Tuple[str, ...]) -> Set[str]:
     """Language-independent Greek/Greeklish/English stems excluding short/stopword tokens."""
     out: Set[str] = set()
-    for tok in folded_tokens(text):
+    for tok in tokens:
         if len(tok) < 3 or tok in _OVERLAP_STOPWORDS:
             continue
         out.add(tok)
@@ -160,6 +159,11 @@ def _bilingual_stems(text: str) -> Set[str]:
     return out
 
 
+def _bilingual_stems(text: str) -> Set[str]:
+    """Language-independent Greek/Greeklish/English stems excluding short/stopword tokens."""
+    return _stems_for_tokens(folded_tokens(text))
+
+
 def _strip_invisible_format(text: str) -> str:
     """Strip Unicode Format (Cf), non-spacing mark (Mn), and non-whitespace control (Cc) chars."""
     out: List[str] = []
@@ -171,28 +175,63 @@ def _strip_invisible_format(text: str) -> str:
     return "".join(out)
 
 
+def _is_token_char(ch: str) -> bool:
+    """True for Unicode letters (L*), numbers (N*), marks (M*), or connector punctuation (Pc)."""
+    cat = unicodedata.category(ch)
+    return cat[0] in ("L", "N", "M") or cat == "Pc"
+
+
+def _unicode_word_tokens(text: str) -> Tuple[str, ...]:
+    """Split text into contiguous runs of Unicode token characters (incl. Pc connectors)."""
+    out: List[str] = []
+    buf: List[str] = []
+    for ch in text or "":
+        if _is_token_char(ch):
+            buf.append(ch)
+        elif buf:
+            out.append("".join(buf))
+            buf.clear()
+    if buf:
+        out.append("".join(buf))
+    return tuple(out)
+
+
 def _message_identifying_tokens(text: str) -> Set[str]:
     """Language-independent identifying stems and numeric date tokens from an owner message."""
     raw = _strip_invisible_format(fold_greek(text or ""))
-    tokens = _bilingual_stems(raw)
-    for num in re.findall(r"(?<!\w)\d{1,4}(?!\w)", raw):
+    tokens = _stems_for_tokens(_unicode_word_tokens(raw))
+    r_len = len(raw)
+
+    def _bounded(m: re.Match[str]) -> bool:
+        s, e = m.start(), m.end()
+        return (s == 0 or not _is_token_char(raw[s - 1])) and (e == r_len or not _is_token_char(raw[e]))
+
+    for m in re.finditer(r"\d{1,4}", raw):
+        if not _bounded(m):
+            continue
+        num = m.group(0)
         tokens.add(num)
         stripped = num.lstrip("0")
         if stripped:
             tokens.add(stripped)
-    for iso in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", raw):
+    for m in re.finditer(r"\d{4}-\d{2}-\d{2}", raw):
+        if not _bounded(m):
+            continue
+        iso = m.group(0)
         tokens.add(iso)
-        _y, m, d = iso.split("-")
-        tokens.add(f"{d.lstrip('0') or '0'}/{m.lstrip('0') or '0'}")
-    for dm in re.findall(r"\b(\d{1,2})/(\d{1,2})(?:/\d{2,4})?\b", raw):
-        d, m = dm[0].lstrip("0") or "0", dm[1].lstrip("0") or "0"
-        tokens.add(f"{d}/{m}")
+        _y, mo, d = iso.split("-")
+        tokens.add(f"{d.lstrip('0') or '0'}/{mo.lstrip('0') or '0'}")
+    for m in re.finditer(r"(\d{1,2})/(\d{1,2})(?:/\d{2,4})?", raw):
+        if not _bounded(m):
+            continue
+        d, mo = m.group(1).lstrip("0") or "0", m.group(2).lstrip("0") or "0"
+        tokens.add(f"{d}/{mo}")
         tokens.add(d)
     return tokens
 
 
 def _episode_identifying_tokens(fact: Dict[str, Any]) -> Tuple[Set[str], str, Set[str], str]:
-    """Extract distinguishing stems, numeric dates, entity, and canonical category for a pending follow-up."""
+    """Extract distinguishing stems, scheduled event dates, entity, and canonical category."""
     fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
     ent = str(fact.get("entity") or "")
     ent_folded = fold_greek(ent).strip()
@@ -206,7 +245,8 @@ def _episode_identifying_tokens(fact: Dict[str, Any]) -> Tuple[Set[str], str, Se
         str(fv.get("episode_key") or "").replace("_", " "),
     ))
     tokens = _message_identifying_tokens(body)
-    for raw_date in (fv.get("start_at"), fv.get("due_at"), fv.get("check_at"), fact.get("observed_at")):
+    # Use only lifecycle/event schedule anchors, never fact.observed_at.
+    for raw_date in (fv.get("start_at"), fv.get("due_at"), fv.get("check_at"), fv.get("eta")):
         if isinstance(raw_date, str) and raw_date.strip():
             d10 = raw_date.strip()[:10]
             tokens.add(d10)
@@ -223,11 +263,6 @@ def _episode_identifying_tokens(fact: Dict[str, Any]) -> Tuple[Set[str], str, Se
 def _normalize_verbatim_quote(text: str) -> str:
     """Fold case/diacritics, strip invisible Unicode format/mark chars, and collapse whitespace."""
     return " ".join(_strip_invisible_format(fold_greek(text or "")).split())
-
-
-def _is_token_char(ch: str) -> bool:
-    """True for Unicode alphanumeric, underscore, or combining/enclosing mark characters."""
-    return ch.isalnum() or ch == "_" or unicodedata.category(ch).startswith("M")
 
 
 def _matches_verbatim_at_token_boundaries(norm_quote: str, norm_text: str) -> bool:
@@ -1615,7 +1650,8 @@ class AstakosCurator:
             )
             return {"status": "failed", "outcome": parse_err or "invalid_json", "ops_applied": 0, "results": []}
 
-        results: List[Dict[str, Any]] = []
+        capped_ops = ops[: self.config.max_ops_per_turn]
+        results: List[Optional[Dict[str, Any]]] = [None] * len(capped_ops)
         had_invalid_op = False
         had_auth_reject = False
         had_stale = False
@@ -1623,29 +1659,34 @@ class AstakosCurator:
         dup_count = 0
         lesson_seen = False
         turn_pending = list(all_pending)
-        capped_ops = ops[: self.config.max_ops_per_turn]
-        if (
-            referenced is None
-            and not episode_command
-            and eff_ctx.user_id
-            and not (scheduling_handled and not (committed_schedule is not None and steering_updates))
-        ):
-            turn_pending.extend(
-                self._collect_batch_introduced_pending(
-                    capped_ops,
-                    allowed_ids=allowed_ids,
-                    candidates=candidates,
-                    candidate_by_id=candidate_by_id,
-                    episode_sources=episode_sources,
-                    ctx=eff_ctx,
-                    user_text=user_text,
-                    allow_forget=allow_forget,
-                    default_vis=def_vis,
-                    share_owner_channels=share_owner_channels,
-                )
-            )
 
-        for raw_op in capped_ops:
+        def _is_pending_completion(raw_op: Any) -> bool:
+            if referenced is not None or episode_command or not isinstance(raw_op, dict):
+                return False
+            if str(raw_op.get("action") or "").strip().upper() != "UPDATE":
+                return False
+            raw_rid = raw_op.get("replaces_id")
+            if not isinstance(raw_rid, str):
+                return False
+            tgt = candidate_by_id.get(raw_rid.strip())
+            if not isinstance(tgt, dict) or not is_pending_tracked_followup(
+                tgt.get("memory_type"), tgt.get("relation_type"), tgt.get("structured_value")
+            ):
+                return False
+            sv = raw_op.get("structured_value")
+            fv = sv.get("followup_v1") if isinstance(sv, dict) else None
+            if not isinstance(fv, dict):
+                return False
+            return canonical_status(fv.get("status") or fv.get("state")) in FOLLOWUP_RESOLVED
+
+        # Two-phase execution: commit validated non-completion ops first so only actually
+        # committed ops appear in live_pending when evaluating completion proposals.
+        ordered_ops = (
+            [(i, op) for i, op in enumerate(capped_ops) if not _is_pending_completion(op)]
+            + [(i, op) for i, op in enumerate(capped_ops) if _is_pending_completion(op)]
+        )
+
+        for orig_idx, raw_op in ordered_ops:
             raw_rid = raw_op.get("replaces_id") if isinstance(raw_op, dict) else None
             target_hint = candidate_by_id.get(raw_rid.strip()) if isinstance(raw_rid, str) else None
             op, err = validate_curator_op(
@@ -1660,7 +1701,7 @@ class AstakosCurator:
                 if "unauthorized" in err or "forget_requires" in err:
                     had_auth_reject = True
                 raw_action = str(raw_op.get("action") or "INVALID") if isinstance(raw_op, dict) else "INVALID"
-                results.append({"action": raw_action, "status": "rejected", "reason": err})
+                results[orig_idx] = {"action": raw_action, "status": "rejected", "reason": err}
                 continue
 
             lesson, lesson_error = _prepare_lesson_op(
@@ -1672,7 +1713,7 @@ class AstakosCurator:
                 lesson_error = "lesson_limit_per_turn"
             if lesson_error:
                 had_invalid_op = True
-                results.append({"action": op["action"], "status": "rejected", "reason": lesson_error})
+                results[orig_idx] = {"action": op["action"], "status": "rejected", "reason": lesson_error}
                 continue
             lesson_seen = lesson_seen or lesson
 
@@ -1693,12 +1734,12 @@ class AstakosCurator:
                     + ([candidate_by_id.get(fid, {}) for fid in op["source_ids"]] if action == "MERGE" else [])
                     + (op["replacement_facts"] if action == "SPLIT_UPDATE" else [])):
                 had_invalid_op = True
-                results.append({"action": action, "status": "rejected", "reason": "document_requires_explicit_tool"})
+                results[orig_idx] = {"action": action, "status": "rejected", "reason": "document_requires_explicit_tool"}
                 continue
             quality_error = _ordinary_add_quality_error(op, candidates)
             if quality_error:
                 had_invalid_op = True
-                results.append({"action": action, "status": "rejected", "reason": quality_error})
+                results[orig_idx] = {"action": action, "status": "rejected", "reason": quality_error}
                 continue
             old_type = target.get("memory_type")
             old_episode = _is_episode(old_type, target.get("relation_type") or "")
@@ -1712,7 +1753,7 @@ class AstakosCurator:
                         or project_followup_for_shortlist(op.get("structured_value"))
                         or any(project_followup_for_shortlist(r.get("structured_value")) for r in replacements)):
                     had_invalid_op = True
-                    results.append({"action": action, "status": "rejected", "reason": "explicit_schedule_already_handled"})
+                    results[orig_idx] = {"action": action, "status": "rejected", "reason": "explicit_schedule_already_handled"}
                     continue
             completion_evidence = op.pop("completion_evidence", None)
             completion_validator: Optional[Callable[[Dict[str, Any], List[Dict[str, Any]]], Optional[str]]] = None
@@ -1726,8 +1767,8 @@ class AstakosCurator:
                         or patch.get("episode_key", tracked["episode_key"]) != tracked["episode_key"]
                         or op["memory_type"] != "fact" or op.get("relation_type")):
                     had_invalid_op = True
-                    results.append({"action": action, "status": "rejected",
-                                    "reason": "tracked_followup_requires_matching_envelope"})
+                    results[orig_idx] = {"action": action, "status": "rejected",
+                                         "reason": "tracked_followup_requires_matching_envelope"}
                     continue
                 if (referenced is None and not episode_command
                         and is_pending_tracked_followup(old_type, target.get("relation_type"), target.get("structured_value"))
@@ -1770,16 +1811,16 @@ class AstakosCurator:
                         or (op.get("visibility") or op.get("scope") or bound.get("visibility")) != bound.get("visibility")
                         or ("applicable_channel" in op and op.get("applicable_channel") != bound.get("applicable_channel"))):
                     had_invalid_op = True
-                    results.append({"action": action, "status": "rejected", "reason": "reminder_target_mismatch"})
+                    results[orig_idx] = {"action": action, "status": "rejected", "reason": "reminder_target_mismatch"}
                     continue
             if episode_command and action != "NOOP" and (action != "UPDATE" or not old_episode or op.get("replaces_id") != episode_command[1]):
                 had_invalid_op = True
-                results.append({"action": action, "status": "rejected", "reason": "explicit_episode_command_requires_matching_update"})
+                results[orig_idx] = {"action": action, "status": "rejected", "reason": "explicit_episode_command_requires_matching_update"}
                 continue
             if action == "UPDATE" and old_episode and not raw_op.get("memory_type"):
                 op["memory_type"] = old_type or "fact"
             if action == "NOOP":
-                results.append({"action": "NOOP", "status": "noop"})
+                results[orig_idx] = {"action": "NOOP", "status": "noop"}
                 continue
 
             if action == "FORGET":
@@ -1788,7 +1829,7 @@ class AstakosCurator:
                     wrote_count += 1
                 else:
                     had_auth_reject = True
-                results.append({"action": "FORGET", "id": op["replaces_id"], "status": "forgotten" if ok else "rejected"})
+                results[orig_idx] = {"action": "FORGET", "id": op["replaces_id"], "status": "forgotten" if ok else "rejected"}
                 continue
 
             if action in {"ADD", "UPDATE", "SPLIT_UPDATE"} and not is_rel_enrichment:
@@ -1825,13 +1866,13 @@ class AstakosCurator:
                             entry["valid_until"] = until
                 except (ValueError, TypeError, OverflowError):
                     had_invalid_op = True
-                    results.append({"action": action, "status": "rejected", "reason": "invalid_valid_until"})
+                    results[orig_idx] = {"action": action, "status": "rejected", "reason": "invalid_valid_until"}
                     continue
 
             if (action == "ADD" and _is_episode(op["memory_type"], str(op.get("relation_type") or ""))
                 and (looks_like_memory_correction(user_text) or _EPISODE_CHANGE_CUE.search(fold_greek(user_text)))):
                 had_invalid_op = True
-                results.append({"action": action, "status": "rejected", "reason": "episode_update_requires_explicit_lineage"})
+                results[orig_idx] = {"action": action, "status": "rejected", "reason": "episode_update_requires_explicit_lineage"}
                 continue
 
             raw_ch = op.get("applicable_channel")
@@ -1848,7 +1889,7 @@ class AstakosCurator:
             if action == "SPLIT_UPDATE":
                 if old_episode:
                     had_invalid_op = True
-                    results.append({"action": action, "status": "rejected", "reason": "episode_split_requires_explicit_authorization"})
+                    results[orig_idx] = {"action": action, "status": "rejected", "reason": "episode_split_requires_explicit_authorization"}
                     continue
                 res = self.store.split_update_fact(
                     op["replaces_id"],
@@ -1866,13 +1907,13 @@ class AstakosCurator:
                     had_stale = True
                 elif "denied" in str(res.get("reason")) or "unauthorized" in str(res.get("reason")):
                     had_auth_reject = True
-                results.append({"action": "SPLIT_UPDATE", **res})
+                results[orig_idx] = {"action": "SPLIT_UPDATE", **res}
                 continue
 
             if action == "MERGE":
                 if op.get("valid_until") is not None or op.get("memory_type") in {"event", "temporary_state"}:
                     had_invalid_op = True
-                    results.append({"action": "MERGE", "status": "rejected", "reason": "cannot_merge_into_time_limited_fact"})
+                    results[orig_idx] = {"action": "MERGE", "status": "rejected", "reason": "cannot_merge_into_time_limited_fact"}
                     continue
                 res = self.store.merge_facts(
                     op["source_ids"],
@@ -1902,7 +1943,7 @@ class AstakosCurator:
                     wrote_count += 1
                 elif "denied" in str(res.get("reason")):
                     had_auth_reject = True
-                results.append({"action": "MERGE", **res})
+                results[orig_idx] = {"action": "MERGE", **res}
                 continue
 
             replaces_id = op.get("replaces_id")
@@ -1933,7 +1974,7 @@ class AstakosCurator:
                         had_stale = True
                     elif res["status"] == "rejected":
                         had_invalid_op = True
-                    results.append({"action": "UPDATE", **res})
+                    results[orig_idx] = {"action": "UPDATE", **res}
                     continue
                 reschedule = False
                 episodic = old_episode or _is_episode(op["memory_type"], op_rel)
@@ -1952,7 +1993,7 @@ class AstakosCurator:
                         error = "episode_update_requires_explicit_lineage"
                     if error:
                         had_invalid_op = True
-                        results.append({"action": action, "status": "rejected", "reason": error})
+                        results[orig_idx] = {"action": action, "status": "rejected", "reason": error}
                         continue
                     # The exact episode command authorizes content (and, for reschedule,
                     # a date), not model-generated changes to other fields or scope.
@@ -1999,7 +2040,7 @@ class AstakosCurator:
                     had_auth_reject = True
                 elif st == "rejected":
                     had_invalid_op = True
-                results.append({"action": "UPDATE", **res})
+                results[orig_idx] = {"action": "UPDATE", **res}
                 continue
 
             if action == "ADD":
@@ -2029,7 +2070,7 @@ class AstakosCurator:
                     channels = {f["applicable_channel"] for f in protected if f.get("applicable_channel")}
                     if channels and channels != {eff_ctx.verified_channel}:
                         had_auth_reject = True
-                        results.append({"action": "ADD", "status": "rejected", "reason": "shared_owner_scope_conflict"})
+                        results[orig_idx] = {"action": "ADD", "status": "rejected", "reason": "shared_owner_scope_conflict"}
                         continue
                     # Preserve explicit user channel restrictions and protected source scopes;
                     # ordinary personal ADDs do not inherit origin channel.
@@ -2052,7 +2093,7 @@ class AstakosCurator:
                     if source_channels:
                         if source_channels != {eff_ctx.verified_channel} or add_ch not in {None, eff_ctx.verified_channel}:
                             had_auth_reject = True
-                            results.append({"action": "ADD", "status": "rejected", "reason": "followup_channel_scope_conflict"})
+                            results[orig_idx] = {"action": "ADD", "status": "rejected", "reason": "followup_channel_scope_conflict"}
                             continue
                         add_ch = eff_ctx.verified_channel
                 res = self.store.add_fact(
@@ -2084,8 +2125,9 @@ class AstakosCurator:
                     wrote_count += 1
                 elif st == "noop_duplicate":
                     dup_count += 1
-                results.append({"action": "ADD", **res})
+                results[orig_idx] = {"action": "ADD", **res}
 
+        final_results = [r for r in results if r is not None]
         if wrote_count > 0:
             outcome = "ok_write"
         elif had_stale:
@@ -2111,224 +2153,5 @@ class AstakosCurator:
             "status": "curated" if outcome not in {"invalid_op", "auth_rejected", "stale_revision"} else "rejected",
             "outcome": outcome,
             "ops_applied": wrote_count,
-            "results": results,
+            "results": final_results,
         }
-
-    def _collect_batch_introduced_pending(
-        self,
-        capped_ops: List[Dict[str, Any]],
-        *,
-        allowed_ids: Set[str],
-        candidates: List[Dict[str, Any]],
-        candidate_by_id: Dict[str, Dict[str, Any]],
-        episode_sources: List[Dict[str, Any]],
-        ctx: AccessContext,
-        user_text: str,
-        allow_forget: bool,
-        default_vis: str,
-        share_owner_channels: bool,
-    ) -> List[Dict[str, Any]]:
-        """Pre-collect authorized pending followup_v1 episodes introduced by the same batch.
-
-        Ensures mixed ADD/UPDATE/SPLIT_UPDATE/MERGE batches cannot depend on proposal order
-        when guarding against ambiguous completions. Invalid, secret, or unauthorized ops
-        are skipped so they cannot pollute the competing-episode set.
-        """
-        introduced: List[Dict[str, Any]] = []
-        for idx, raw_op in enumerate(capped_ops):
-            raw_rid = raw_op.get("replaces_id") if isinstance(raw_op, dict) else None
-            target_hint = candidate_by_id.get(raw_rid.strip()) if isinstance(raw_rid, str) else None
-            op, _err = validate_curator_op(
-                raw_op,
-                allowed_ids=allowed_ids,
-                user_text=user_text,
-                allow_forget=allow_forget,
-                existing_sv=target_hint.get("structured_value") if isinstance(target_hint, dict) else None,
-            )
-            if op is None:
-                continue
-            action = op["action"]
-            if action in {"NOOP", "FORGET"}:
-                continue
-            target = candidate_by_id.get(op.get("replaces_id"), {})
-            if any(
-                has_document(entry.get("structured_value")) or document_slot_reserved(entry.get("slot_key"))
-                for entry in (
-                    [op, target]
-                    + ([candidate_by_id.get(fid, {}) for fid in op["source_ids"]] if action == "MERGE" else [])
-                    + (op["replacement_facts"] if action == "SPLIT_UPDATE" else [])
-                )
-            ):
-                continue
-
-            raw_ch = op.get("applicable_channel")
-            app_ch = str(raw_ch).strip().lower() if isinstance(raw_ch, str) and raw_ch.strip().lower() in APPLICABLE_CHANNELS else None
-            vis = str(op.get("visibility") or op.get("scope") or default_vis).strip().lower()
-            if vis not in VISIBILITIES:
-                vis = default_vis
-
-            if action == "ADD":
-                if _is_learned_lesson(op) or op.get("verification_state") != "user_confirmed":
-                    continue
-                sv = op.get("structured_value") if isinstance(op.get("structured_value"), dict) else None
-                if not is_pending_tracked_followup(op.get("memory_type"), op.get("relation_type"), sv):
-                    continue
-                add_ch = _resolve_curated_add_channel(
-                    app_ch,
-                    user_text=user_text,
-                    content=op["content"],
-                    verified_channel=ctx.verified_channel,
-                )
-                if share_owner_channels:
-                    protected = [f for f in candidates if _source_scope_for_new_owner_memory(f, ctx, True)]
-                    if vis == "session" or default_vis == "session" or any(f.get("visibility") == "session" for f in protected):
-                        vis = "session"
-                    else:
-                        vis = "user_private"
-                    channels = {f["applicable_channel"] for f in protected if f.get("applicable_channel")}
-                    if channels and channels != {ctx.verified_channel}:
-                        continue
-                    add_ch = next(iter(channels), add_ch)
-                source_visibility = {fact.get("visibility") for fact in episode_sources}
-                source_channels = {
-                    fact["applicable_channel"] for fact in episode_sources
-                    if fact.get("applicable_channel")
-                    and _source_scope_for_new_owner_memory(fact, ctx, share_owner_channels)
-                }
-                if "session" in source_visibility:
-                    vis = "session"
-                elif "user_private" in source_visibility and vis == "global":
-                    vis = "user_private"
-                if source_channels:
-                    if source_channels != {ctx.verified_channel} or add_ch not in {None, ctx.verified_channel}:
-                        continue
-                    add_ch = ctx.verified_channel
-                if not can_write_fact(ctx, visibility=vis, session_id=ctx.session_id, owner_user_id=ctx.user_id)[0]:
-                    continue
-                if add_ch is not None and add_ch != ctx.verified_channel:
-                    continue
-                synth = {
-                    "id": f"__batch_op_{idx}",
-                    "profile_id": ctx.profile_id,
-                    "owner_user_id": ctx.user_id,
-                    "session_id": ctx.session_id,
-                    "visibility": vis,
-                    "applicable_channel": add_ch,
-                    "memory_type": op["memory_type"],
-                    "relation_type": str(op.get("relation_type") or ""),
-                    "slot_key": str(op.get("slot_key") or "").strip(),
-                    "entity": str(op.get("entity") or "").strip(),
-                    "attribute": str(op.get("attribute") or "").strip(),
-                    "content": op["content"],
-                    "structured_value": sv,
-                    "verification_state": "user_confirmed",
-                }
-                if can_read_fact(ctx, synth)[0]:
-                    introduced.append(synth)
-                continue
-
-            if action == "UPDATE":
-                if (
-                    not target
-                    or target.get("owner_user_id") != ctx.user_id
-                    or _is_episode(target.get("memory_type"), target.get("relation_type") or "")
-                    or _is_learned_lesson(op)
-                    or _is_learned_lesson(target)
-                    or op.get("verification_state") != "user_confirmed"
-                ):
-                    continue
-                if not can_mutate_target(ctx, target)[0]:
-                    continue
-                old_sv = target.get("structured_value") if isinstance(target.get("structured_value"), dict) else {}
-                new_sv = op.get("structured_value") if isinstance(op.get("structured_value"), dict) else {}
-                eff_sv = {**old_sv, **new_sv}
-                if "followup_v1" in old_sv or "followup_v1" in new_sv:
-                    eff_sv = reconcile_followup_patch(old_sv, new_sv, eff_sv)
-                eff_rel = str(op.get("relation_type") or target.get("relation_type") or "")
-                eff_mtype = str(op.get("memory_type") or target.get("memory_type") or "fact")
-                if is_pending_tracked_followup(eff_mtype, eff_rel, eff_sv):
-                    introduced.append({
-                        **target,
-                        "id": target["id"],
-                        "memory_type": eff_mtype,
-                        "relation_type": eff_rel,
-                        "slot_key": str(op.get("slot_key") or target.get("slot_key") or "").strip(),
-                        "entity": str(op.get("entity") or target.get("entity") or "").strip(),
-                        "attribute": str(op.get("attribute") or target.get("attribute") or "").strip(),
-                        "content": op["content"],
-                        "structured_value": eff_sv,
-                        "verification_state": "user_confirmed",
-                    })
-                continue
-
-            if action == "SPLIT_UPDATE":
-                if (
-                    not target
-                    or target.get("owner_user_id") != ctx.user_id
-                    or _is_episode(target.get("memory_type"), target.get("relation_type") or "")
-                    or _is_learned_lesson(target)
-                    or not can_mutate_target(ctx, target)[0]
-                ):
-                    continue
-                for r_idx, rep in enumerate(op.get("replacement_facts") or []):
-                    if _is_learned_lesson(rep) or rep.get("verification_state") != "user_confirmed":
-                        continue
-                    r_sv = rep.get("structured_value") if isinstance(rep.get("structured_value"), dict) else None
-                    if not is_pending_tracked_followup(rep.get("memory_type"), rep.get("relation_type"), r_sv):
-                        continue
-                    introduced.append({
-                        **target,
-                        "id": f"__batch_op_{idx}_{r_idx}",
-                        "memory_type": str(rep.get("memory_type") or "fact"),
-                        "relation_type": str(rep.get("relation_type") or ""),
-                        "slot_key": str(rep.get("slot_key") or target.get("slot_key") or "").strip(),
-                        "entity": str(rep.get("entity") or target.get("entity") or "").strip(),
-                        "attribute": str(rep.get("attribute") or target.get("attribute") or "").strip(),
-                        "content": rep["content"],
-                        "structured_value": r_sv,
-                        "verification_state": "user_confirmed",
-                    })
-                continue
-
-            if action == "MERGE":
-                if (
-                    op.get("verification_state") != "user_confirmed"
-                    or op.get("valid_until") is not None
-                    or op.get("memory_type") in {"event", "temporary_state"}
-                    or _is_learned_lesson(op)
-                ):
-                    continue
-                srcs = [candidate_by_id.get(sid) for sid in (op.get("source_ids") or [])]
-                if not srcs or any(
-                    s is None
-                    or s.get("owner_user_id") != ctx.user_id
-                    or not can_mutate_target(ctx, s)[0]
-                    for s in srcs
-                ):
-                    continue
-                m_sv = op.get("structured_value") if isinstance(op.get("structured_value"), dict) else None
-                if not is_pending_tracked_followup(op.get("memory_type"), op.get("relation_type"), m_sv):
-                    continue
-                if not can_write_fact(ctx, visibility=vis, session_id=ctx.session_id, owner_user_id=ctx.user_id)[0]:
-                    continue
-                if app_ch is not None and app_ch != ctx.verified_channel:
-                    continue
-                synth_m = {
-                    "id": f"__batch_op_{idx}",
-                    "profile_id": ctx.profile_id,
-                    "owner_user_id": ctx.user_id,
-                    "session_id": ctx.session_id,
-                    "visibility": vis,
-                    "applicable_channel": app_ch,
-                    "memory_type": op["memory_type"],
-                    "relation_type": str(op.get("relation_type") or ""),
-                    "slot_key": str(op.get("slot_key") or "").strip(),
-                    "entity": str(op.get("entity") or "").strip(),
-                    "attribute": str(op.get("attribute") or "").strip(),
-                    "content": op["content"],
-                    "structured_value": m_sv,
-                    "verification_state": "user_confirmed",
-                }
-                if can_read_fact(ctx, synth_m)[0]:
-                    introduced.append(synth_m)
-        return introduced
