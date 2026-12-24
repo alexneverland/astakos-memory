@@ -114,7 +114,7 @@ FOLLOWUP_NON_ASSERTIONS = frozenset({
     "speculation",
 })
 
-FOLLOWUP_SCHEDULE_KEYS = ("check_at", "recheck_at", "due_at", "deadline", "start_at", "eta")
+FOLLOWUP_SCHEDULE_KEYS = ("check_at", "recheck_at", "due_at", "deadline", "start_at", "end_at", "eta")
 FOLLOWUP_ALL_SCHEDULE_KEYS = FOLLOWUP_SCHEDULE_KEYS + ("event",)
 FOLLOWUP_SCHEDULE_GROUPS = (
     ("check_at", "recheck_at"),
@@ -274,13 +274,19 @@ def sanitize_followup_v1(
         raw_event = raw["event"]
         if allow_null_schedule and raw_event is None:
             clean["event"] = None
-        elif isinstance(raw_event, dict) and "start_at" in raw_event:
-            if allow_null_schedule and raw_event["start_at"] is None:
-                clean["event"] = {"start_at": None}
-            else:
-                ev_start = _clean_schedule_str(raw_event["start_at"])
-                if ev_start is not None:
-                    clean["event"] = {"start_at": ev_start}
+        elif isinstance(raw_event, dict) and ("start_at" in raw_event or "end_at" in raw_event):
+            ev_clean: Dict[str, Any] = {}
+            for ev_key in ("start_at", "end_at"):
+                if ev_key not in raw_event:
+                    continue
+                if allow_null_schedule and raw_event[ev_key] is None:
+                    ev_clean[ev_key] = None
+                else:
+                    ev_val = _clean_schedule_str(raw_event[ev_key])
+                    if ev_val is not None:
+                        ev_clean[ev_key] = ev_val
+            if ev_clean:
+                clean["event"] = ev_clean
 
     for marker_key in ("assertion", "modality"):
         if marker_key in raw:
