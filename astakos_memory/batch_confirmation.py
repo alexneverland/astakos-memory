@@ -128,8 +128,45 @@ def _local_turn_event():
         return False
 
 
+def _viewer_telegram_event(ctx, actor):
+    """Return the attested non-internal Viewer MessageEvent inside a Telegram DM session.
+
+    Hermes's ``prompt.submit`` path constructs ``MessageEvent(message_id=admission_id)``
+    while keeping ``live.source.message_id`` at the last Telegram message ID. Validate
+    ``viewer_turn`` strictly so unattested native mismatches still fail closed.
+    """
+    try:
+        from gateway.session_context import _SESSION_TURN_EVENT
+        from gateway.session_ingress import viewer_turn
+        from gateway.platforms.event import MessageEvent
+        live = viewer_turn.get()
+        event = _SESSION_TURN_EVENT.get()
+        if (live is None or getattr(live, "route", None) != ctx.gateway_session_key
+                or not isinstance(event, MessageEvent)
+                or getattr(event, "internal", False)
+                or getattr(event, "reply_to_message_id", None)
+                or getattr(event.source.platform, "value", "") != "telegram"
+                or getattr(event.source, "chat_type", "") not in {"dm", "private"}
+                or getattr(event.source, "is_bot", False)
+                or str(event.source.chat_id) != actor
+                or str(event.source.user_id) != actor
+                or not str(event.message_id or "").strip()):
+            return None
+        return event
+    except (ImportError, AttributeError):
+        return None
+
+
+def _viewer_turn_active():
+    try:
+        from gateway.session_ingress import viewer_turn
+        return viewer_turn.get() is not None
+    except ImportError:
+        return False
+
+
 def _host_turn_message_id():
-    """Turn message ID; accepts attested MessageEvent.message_id on local/desktop DM turns."""
+    """Turn message ID; accepts attested MessageEvent.message_id on local/desktop DM or Viewer Telegram turns."""
     msg_id = _host_message_id()
     plat = _host_value("HERMES_SESSION_PLATFORM")
     if plat in {"local", "desktop"}:
@@ -141,6 +178,32 @@ def _host_turn_message_id():
                 return ""
             return msg_id
         return str(event.message_id or "") if event is not None else ""
+    if plat == "telegram":
+        try:
+            from gateway.session_context import _SESSION_TURN_EVENT
+            from gateway.session_ingress import viewer_turn
+            from gateway.platforms.event import MessageEvent
+            live = viewer_turn.get()
+            if live is not None:
+                event = _SESSION_TURN_EVENT.get()
+                session_key = _host_value("HERMES_SESSION_KEY")
+                chat_id = _host_value("HERMES_SESSION_CHAT_ID")
+                user_id = _host_value("HERMES_SESSION_USER_ID")
+                actor_id = _host_value("HERMES_SESSION_ACTOR_ID")
+                if (not session_key or getattr(live, "route", None) != session_key
+                        or not isinstance(event, MessageEvent)
+                        or getattr(event, "internal", False)
+                        or getattr(event.source.platform, "value", "") != "telegram"
+                        or getattr(event.source, "chat_type", "") not in {"dm", "private"}
+                        or getattr(event.source, "is_bot", False)
+                        or not chat_id or str(event.source.chat_id) != chat_id
+                        or not user_id or str(event.source.user_id) != user_id
+                        or actor_id != user_id
+                        or not str(event.message_id or "").strip()):
+                    return ""
+                return str(event.message_id)
+        except (ImportError, AttributeError):
+            pass
     return msg_id
 
 
@@ -318,8 +381,9 @@ def capture_batch_turn(home, ctx, actor, user, now=None):
                 or contains_secret(evidence) or contains_secret(user)):
             ref = ReminderReference("", 0, "", unresolved=True)
         return BatchTurn(ref, "", 0, user, actor, (_host_message_id(), reply_id, body), evidence)
+    viewer_event = _viewer_telegram_event(ctx, actor) if event is None else None
     rows = _rows(home, ctx)
-    if rows is None or (_host_message_id() and event is None):
+    if rows is None or ((_host_message_id() or _viewer_turn_active()) and event is None and viewer_event is None):
         return BatchTurn(ReminderReference("", 0, "", unresolved=True), "", 0, user, actor)
     if not rows:
         return None

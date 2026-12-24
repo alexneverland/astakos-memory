@@ -1432,7 +1432,10 @@ class AstakosCurator:
                 "An explicit request to remind the owner again at a new time is a reschedule: preserve the episode, "
                 "set status scheduled, responsibility owner and check_at to the requested offset ISO timestamp. "
                 "Do not close from assistant wording alone. If the intended item or change is uncertain, NOOP for that item. "
-                "Never change an unrelated item or create a new fact from this reminder.\n"
+                "If the owner confirms the asked-about item is completed while also reporting a distinct still-unknown or "
+                "still-pending downstream outcome, UPDATE the bound fact to completed (recording the completed step and noting "
+                "what remains unknown) and, only when clearly stated as a separate open item, ADD a separate user_confirmed "
+                "fact with a distinct episode_key (or plain fact). Never change an unrelated item.\n"
                 + (f"<untrusted_previous_reminder>{json.dumps(reminder_reference.message, ensure_ascii=False)}</untrusted_previous_reminder>\n\n"
                    if reminder_reference is not None else "")
             )
@@ -1558,10 +1561,33 @@ class AstakosCurator:
 
         # Two-phase execution: commit validated non-completion ops first so only actually
         # committed ops appear in live_pending when evaluating completion proposals.
-        ordered_ops = (
-            [(i, op) for i, op in enumerate(capped_ops) if not _is_pending_completion(op)]
-            + [(i, op) for i, op in enumerate(capped_ops) if _is_pending_completion(op)]
+        # On a verified single-item delivery receipt, run the bound UPDATE before any
+        # companion ADD so outcome separation only executes after the bound item resolves.
+        allow_companion_add = (
+            referenced is not None
+            and len(referenced) == 1
+            and reminder_reference is not None
         )
+        bound_single_id = next(iter(referenced)) if allow_companion_add else None
+        bound_resolved_committed = False
+        if allow_companion_add:
+            def _single_ref_rank(item: Tuple[int, Any]) -> int:
+                raw_op = item[1]
+                if not isinstance(raw_op, dict):
+                    return 2
+                act = str(raw_op.get("action") or "").strip().upper()
+                rid = raw_op.get("replaces_id")
+                if act == "UPDATE" and isinstance(rid, str) and rid.strip() == bound_single_id:
+                    return 0
+                if act == "ADD":
+                    return 1
+                return 2
+            ordered_ops = sorted(enumerate(capped_ops), key=_single_ref_rank)
+        else:
+            ordered_ops = (
+                [(i, op) for i, op in enumerate(capped_ops) if not _is_pending_completion(op)]
+                + [(i, op) for i, op in enumerate(capped_ops) if _is_pending_completion(op)]
+            )
 
         for orig_idx, raw_op in ordered_ops:
             raw_rid = raw_op.get("replaces_id") if isinstance(raw_op, dict) else None
@@ -1679,21 +1705,49 @@ class AstakosCurator:
             if referenced is not None and action != "NOOP":
                 # A contextual reply can update only the receipt-bound
                 # lifecycle, never reschedule another item, forget, split,
-                # merge or create a second fact. Store CAS checks its revision.
+                # or merge. Store CAS checks its revision. A companion ADD
+                # is allowed ONLY after the exact bound single-item delivery
+                # receipt resolves in this same turn, with distinct episode_key
+                # and no visibility/channel widening.
                 patch = project_followup_for_shortlist(op.get("structured_value"))
-                bound = referenced.get(op.get("replaces_id"), {})
-                reference_envelope = project_followup_for_shortlist(bound.get("structured_value"))
-                if (action != "UPDATE" or not bound
-                        or not patch or not reference_envelope
-                        or patch.get("category") != reference_envelope.get("category")
-                        or patch.get("episode_key", reference_envelope.get("episode_key")) != reference_envelope.get("episode_key")
-                        or op.get("verification_state") != "user_confirmed"
-                        or op.get("memory_type") != bound.get("memory_type")
-                        or (op.get("visibility") or op.get("scope") or bound.get("visibility")) != bound.get("visibility")
-                        or ("applicable_channel" in op and op.get("applicable_channel") != bound.get("applicable_channel"))):
-                    had_invalid_op = True
-                    results[orig_idx] = {"action": action, "status": "rejected", "reason": "reminder_target_mismatch"}
-                    continue
+                is_valid_companion_add = False
+                if action == "ADD" and allow_companion_add and bound_resolved_committed:
+                    bound = referenced[bound_single_id]
+                    reference_envelope = project_followup_for_shortlist(bound.get("structured_value")) or {}
+                    req_vis = op.get("visibility") or op.get("scope")
+                    bound_vis = bound.get("visibility") or "user_private"
+                    bound_ch = bound.get("applicable_channel")
+                    vis_ok = (req_vis is None) or (req_vis == bound_vis) or (req_vis == "session") or (
+                        bound_vis == "global" and req_vis == "user_private"
+                    )
+                    if bound_ch is not None:
+                        ch_ok = op.get("applicable_channel") in (None, bound_ch)
+                    else:
+                        ch_ok = ("applicable_channel" not in op) or (op.get("applicable_channel") is None)
+                    ep_ok = (patch is None) or (
+                        bool(patch.get("episode_key"))
+                        and patch.get("episode_key") != reference_envelope.get("episode_key")
+                    )
+                    if op.get("verification_state") == "user_confirmed" and vis_ok and ch_ok and ep_ok:
+                        is_valid_companion_add = True
+                        if req_vis is None:
+                            op["visibility"] = bound_vis
+                        if bound_ch is not None:
+                            op["applicable_channel"] = bound_ch
+                if not is_valid_companion_add:
+                    bound = referenced.get(op.get("replaces_id"), {})
+                    reference_envelope = project_followup_for_shortlist(bound.get("structured_value"))
+                    if (action != "UPDATE" or not bound
+                            or not patch or not reference_envelope
+                            or patch.get("category") != reference_envelope.get("category")
+                            or patch.get("episode_key", reference_envelope.get("episode_key")) != reference_envelope.get("episode_key")
+                            or op.get("verification_state") != "user_confirmed"
+                            or op.get("memory_type") != bound.get("memory_type")
+                            or (op.get("visibility") or op.get("scope") or bound.get("visibility")) != bound.get("visibility")
+                            or ("applicable_channel" in op and op.get("applicable_channel") != bound.get("applicable_channel"))):
+                        had_invalid_op = True
+                        results[orig_idx] = {"action": action, "status": "rejected", "reason": "reminder_target_mismatch"}
+                        continue
             if episode_command and action != "NOOP" and (action != "UPDATE" or not old_episode or op.get("replaces_id") != episode_command[1]):
                 had_invalid_op = True
                 results[orig_idx] = {"action": action, "status": "rejected", "reason": "explicit_episode_command_requires_matching_update"}
@@ -1832,6 +1886,7 @@ class AstakosCurator:
             op_rel = str(op.get("relation_type") or "").strip().lower()
             if (
                 action == "ADD"
+                and referenced is None
                 and not lesson
                 and replaces_id is None
                 and slot_key
@@ -1913,6 +1968,10 @@ class AstakosCurator:
                 st = res.get("status")
                 if st == "updated":
                     wrote_count += 1
+                    if allow_companion_add and replaces_id == bound_single_id:
+                        _u_patch = project_followup_for_shortlist(op.get("structured_value"))
+                        if _u_patch and canonical_status(_u_patch.get("status")) in FOLLOWUP_RESOLVED:
+                            bound_resolved_committed = True
                 elif st == "unchanged":
                     dup_count += 1
                 elif res.get("reason") in {"stale_revision", "stale_slot_target"}:
@@ -1937,6 +1996,10 @@ class AstakosCurator:
                     content=op["content"],
                     verified_channel=eff_ctx.verified_channel,
                 )
+                if allow_companion_add and referenced[bound_single_id].get("applicable_channel"):
+                    # Preserve channel restriction from a channel-scoped reminder even when
+                    # share_owner_channels is enabled or the owner omitted the channel name.
+                    add_ch = referenced[bound_single_id]["applicable_channel"]
                 if share_owner_channels and not lesson:
                     # An owner-authorized automatic capture policy, not a read
                     # authorization bypass. Preserve narrower non-owner or
