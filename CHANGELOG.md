@@ -4,6 +4,15 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-rc.6] - 2026-12-24
+
+Paired with Astakos Follow-up Bridge `v0.1.0-rc.4` and Astakos Memory Explorer `v1.0.0-rc.2`. Schema v3 unchanged, 9 tools unchanged, zero extra LLM calls, zero new dependencies.
+
+- **Viewer-originated Telegram DM reminder settlement (`batch_confirmation.py`)**: Accept attested Hermes Viewer (`prompt.submit`) turns into linked Telegram DM sessions when the live route matches `HERMES_SESSION_KEY`, instead of failing closed as unresolved. Keep `_native_event(actor)` strict and fail closed for unlinked/foreign actors, internal wakes, bots, cron sessions, and mismatched routes.
+- **Optional `end_at` / `event.end_at` sanitization (`followup.py`)**: Support optional event end boundaries in `sanitize_followup_v1`.
+- **Distinct completion vs. downstream follow-up on verified delivery receipts (`curator.py`)**: Order bound `UPDATE` before `ADD` on single verified delivery receipts and permit a companion `user_confirmed` `ADD` with a distinct `episode_key` (without widening visibility or channel scope) only after the bound resolving `UPDATE` commits. Guard slot-only `ADD -> UPDATE` coercion when `referenced is None`.
+- **Verification**: 401/401 local Memory tests (Hermes host integration + paired Bridge, 0 skips), GitHub CI (3/3) & Codex Review clean on PR #37 (`e56bfb2`).
+
 ## [0.2.0-rc.5] - 2026-12-23
 
 Paired with Astakos Follow-up Bridge `v0.1.0-rc.3` and Astakos Memory Explorer `v1.0.0-rc.2`. Schema v3 unchanged, 9 tools unchanged, zero extra LLM calls, zero new dependencies.
