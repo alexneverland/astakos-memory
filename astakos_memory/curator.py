@@ -2053,7 +2053,13 @@ class AstakosCurator:
                 all_recalled_for_turn = list(eff_recalled_items)
                 if had_recall_signal:
                     all_recalled_for_turn.extend(
-                        RecalledMemoryItem(content=str(f.get("content") or ""), status="active")
+                        RecalledMemoryItem(
+                            content=str(f.get("content") or ""),
+                            status="active",
+                            slot_key=str(f.get("slot_key") or "").strip(),
+                            memory_type=str(f.get("memory_type") or "").strip().lower(),
+                            relation_type=str(f.get("relation_type") or "").strip().lower(),
+                        )
                         for f in candidates if f.get("content")
                     )
                 if (
@@ -2062,6 +2068,9 @@ class AstakosCurator:
                         op["content"],
                         all_recalled_for_turn,
                         verification_state=op["verification_state"],
+                        slot_key=slot_key,
+                        memory_type=op["memory_type"],
+                        relation_type=op_rel,
                     )
                     and not op.get("relationships")
                     and not (isinstance(op.get("structured_value"), dict) and op["structured_value"].get("followup_v1"))

@@ -766,6 +766,127 @@ class MemoryIngestionHygieneTests(unittest.TestCase):
         active_now = [r["content"] for r in pv._store.list_active(ctx=pv._turn_ctx())]
         self.assertIn(exp_content, active_now)
 
+    def test_distinct_episodic_slot_keys_preserved_while_same_slot_blocked(self) -> None:
+        llm = _CountingLLM()
+        pv = self._start_provider(llm_fn=llm)
+
+        # Cases A & B: event and temporary_state with distinct vs same explicit slot_key
+        for kind in ("event", "temporary_state"):
+            with self.subTest(kind=kind):
+                summary = f"Nightly {kind} backup completed cleanly."
+                slot1 = f"backup.{kind}.run1"
+                slot2 = f"backup.{kind}.run2"
+                pv._store.add_fact(
+                    summary,
+                    ctx=pv._turn_ctx(),
+                    entity="Backup",
+                    attribute=kind,
+                    slot_key=slot1,
+                    memory_type=kind,
+                    verification_state="user_confirmed",
+                )
+
+                # Case A: distinct explicit slot_key must succeed even when identical text was recalled
+                llm._handler = lambda _sys, _up, k=kind, s=summary, sk=slot2: json.dumps({
+                    "ops": [{
+                        "action": "ADD",
+                        "content": s,
+                        "entity": "Backup",
+                        "attribute": k,
+                        "slot_key": sk,
+                        "memory_type": k,
+                        "verification_state": "user_confirmed",
+                    }]
+                })
+                pv.on_turn_start(2, f"Another {kind} backup completed cleanly ({slot2}).", author_id="desk-actor")
+                pv.prefetch(summary, session_id="sess-hygiene")
+                recall_raw = pv.handle_tool_call("astakos_recall", {"query": summary})
+                pv.sync_turn(
+                    f"Another {kind} backup completed cleanly ({slot2}).",
+                    "Logged the new backup run.",
+                    session_id="sess-hygiene",
+                    turn_author={"id": "desk-actor"},
+                    messages=[
+                        {"role": "user", "content": f"Another {kind} backup completed cleanly ({slot2})."},
+                        {"role": "assistant", "content": "", "tool_calls": [{"id": f"r-{kind}", "function": {"name": "astakos_recall"}}]},
+                        {"role": "tool", "name": "astakos_recall", "content": recall_raw},
+                        {"role": "assistant", "content": "Logged the new backup run."},
+                    ],
+                )
+                active_kind = [r for r in pv._store.list_active(ctx=pv._turn_ctx()) if r["content"] == summary]
+                self.assertEqual({r["slot_key"] for r in active_kind}, {slot1, slot2})
+
+                # Case B: same explicit slot_key must still be blocked as duplicate_recalled
+                llm._handler = lambda _sys, _up, k=kind, s=summary, sk=slot1: json.dumps({
+                    "ops": [{
+                        "action": "ADD",
+                        "content": s,
+                        "entity": "Backup",
+                        "attribute": k,
+                        "slot_key": sk,
+                        "memory_type": k,
+                        "verification_state": "user_confirmed",
+                    }]
+                })
+                pv.on_turn_start(3, f"Repeat {kind} summary ({slot1}).", author_id="desk-actor")
+                pv.prefetch(summary, session_id="sess-hygiene")
+                recall_raw_2 = pv.handle_tool_call("astakos_recall", {"query": summary})
+                pv.sync_turn(
+                    f"Repeat {kind} summary ({slot1}).",
+                    summary,
+                    session_id="sess-hygiene",
+                    turn_author={"id": "desk-actor"},
+                    messages=[
+                        {"role": "user", "content": f"Repeat {kind} summary ({slot1})."},
+                        {"role": "assistant", "content": "", "tool_calls": [{"id": f"r2-{kind}", "function": {"name": "astakos_recall"}}]},
+                        {"role": "tool", "name": "astakos_recall", "content": recall_raw_2},
+                        {"role": "assistant", "content": summary},
+                    ],
+                )
+                active_after_dup = [r for r in pv._store.list_active(ctx=pv._turn_ctx()) if r["content"] == summary]
+                self.assertEqual(len(active_after_dup), 2)
+
+        # Case C: non-episodic fact with different invented slot_key must still be blocked
+        fact_text = "Atlas backup target is Orion."
+        pv._store.add_fact(
+            fact_text,
+            ctx=pv._turn_ctx(),
+            entity="Atlas",
+            attribute="backup_target",
+            slot_key="atlas.backup_target",
+            memory_type="fact",
+            verification_state="user_confirmed",
+        )
+        llm._handler = lambda _sys, _up: json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": fact_text,
+                "entity": "Atlas",
+                "attribute": "backup_node",
+                "slot_key": "atlas.backup_node",
+                "memory_type": "fact",
+                "verification_state": "user_confirmed",
+            }]
+        })
+        pv.on_turn_start(4, "What is the Atlas backup target?", author_id="desk-actor")
+        pv.prefetch(fact_text, session_id="sess-hygiene")
+        fact_recall_raw = pv.handle_tool_call("astakos_recall", {"query": fact_text})
+        pv.sync_turn(
+            "What is the Atlas backup target?",
+            fact_text,
+            session_id="sess-hygiene",
+            turn_author={"id": "desk-actor"},
+            messages=[
+                {"role": "user", "content": "What is the Atlas backup target?"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "r-fact", "function": {"name": "astakos_recall"}}]},
+                {"role": "tool", "name": "astakos_recall", "content": fact_recall_raw},
+                {"role": "assistant", "content": fact_text},
+            ],
+        )
+        active_facts = [r for r in pv._store.list_active(ctx=pv._turn_ctx()) if r["content"] == fact_text]
+        self.assertEqual(len(active_facts), 1)
+        self.assertEqual(active_facts[0]["slot_key"], "atlas.backup_target")
+
 
 if __name__ == "__main__":
     unittest.main()

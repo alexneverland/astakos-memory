@@ -115,6 +115,17 @@ _SYNTHETIC_SCAFFOLDING_FLAGS = (
 
 _SKIP_AGENT_CONTEXTS = frozenset({"cron", "subagent", "flush", "skill_loop"})
 
+_EPISODIC_MEMORY_TYPES = frozenset({"event", "temporary_state"})
+_EPISODIC_RELATION_TYPES = frozenset({"follow_up", "state_update", "temporary_state"})
+
+
+def _is_episodic_item(memory_type: str, relation_type: str) -> bool:
+    return (
+        str(memory_type or "").strip().lower() in _EPISODIC_MEMORY_TYPES
+        or str(relation_type or "").strip().lower() in _EPISODIC_RELATION_TYPES
+    )
+
+
 MEMORY_READ_TOOLS = frozenset({
     "astakos_recall",
     "astakos_history",
@@ -126,14 +137,21 @@ MEMORY_READ_TOOLS = frozenset({
 
 @dataclass(frozen=True)
 class RecalledMemoryItem:
-    """A recalled memory snippet paired with its store lifecycle status."""
+    """A recalled memory snippet paired with its store lifecycle status and episodic identity."""
 
     content: str
     status: str = "active"
+    slot_key: str = ""
+    memory_type: str = ""
+    relation_type: str = ""
 
     @property
     def is_active(self) -> bool:
         return str(self.status or "active").strip().lower() == "active"
+
+    @property
+    def is_episode(self) -> bool:
+        return _is_episodic_item(self.memory_type, self.relation_type)
 
 
 @dataclass(frozen=True)
@@ -262,7 +280,13 @@ def extract_recalled_items_from_tool_output(
                 status = "historical"
             else:
                 status = "historical" if key == "history" else "active"
-            out.append(RecalledMemoryItem(content=content, status=status))
+            out.append(RecalledMemoryItem(
+                content=content,
+                status=status,
+                slot_key=str(row.get("slot_key") or "").strip(),
+                memory_type=str(row.get("memory_type") or "").strip().lower(),
+                relation_type=str(row.get("relation_type") or "").strip().lower(),
+            ))
     return tuple(out)
 
 
@@ -429,25 +453,44 @@ def is_circular_recalled_add(
     recalled_contents: Sequence[Union[str, RecalledMemoryItem]],
     *,
     verification_state: str = "",
+    slot_key: str = "",
+    memory_type: str = "",
+    relation_type: str = "",
 ) -> bool:
     """True when an ADD proposal circularly repeats recalled content.
 
-    Active matches are always blocked. Matches against only non-active/historical rows
-    are allowed when explicitly user-confirmed so genuine owner reassertions succeed,
-    while passive inferred/uncertain resurrections remain blocked.
+    Distinct explicit slot_keys for episodic instances (matching store.add_fact) are not
+    treated as circular duplicates. Active matches are always blocked. Matches against
+    only non-active/historical rows are allowed when explicitly user-confirmed so genuine
+    owner reassertions succeed, while passive inferred/uncertain resurrections remain blocked.
     """
     target = _canonical_fact_text(op_content)
     if not target or not recalled_contents:
         return False
+    op_slot = str(slot_key or "").strip()
+    op_is_episode = _is_episodic_item(memory_type, relation_type)
+    known_episodic_keys = {
+        (_canonical_fact_text(i.content), i.slot_key.strip())
+        for i in recalled_contents
+        if isinstance(i, RecalledMemoryItem) and i.content and i.slot_key.strip() and i.is_episode
+    }
     matched_historical = False
     for raw_item in recalled_contents:
         if isinstance(raw_item, RecalledMemoryItem):
             item_text = raw_item.content
             item_active = raw_item.is_active
+            item_slot = raw_item.slot_key.strip()
+            item_is_episode = raw_item.is_episode or (
+                bool(item_slot) and (target, item_slot) in known_episodic_keys
+            )
         else:
             item_text = str(raw_item or "")
             item_active = True
+            item_slot = ""
+            item_is_episode = False
         if not item_text or _canonical_fact_text(item_text) != target:
+            continue
+        if op_slot and item_slot and op_slot != item_slot and (op_is_episode or item_is_episode):
             continue
         if item_active:
             return True
