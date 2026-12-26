@@ -520,6 +520,11 @@ class LifecycleRevocationErasureTests(unittest.TestCase):
         self.addCleanup(vec_store.close)
         f = vec_store.add_fact("Helios runs on port 9090.", ctx=self.ctx_owner, visibility="user_private", now=self.now)
         fid = f["id"]
+        with vec_store._lock:
+            self.assertIsNotNone(
+                vec_store._conn.execute("SELECT 1 FROM facts_vec WHERE fact_id = ?", (fid,)).fetchone(),
+                "expected row in facts_vec immediately after add_fact",
+            )
         self.assertEqual(vec_store.revoke_fact(fid, ctx=self.ctx_owner)["status"], "revoked")
         conn = sqlite3.connect(str(vec_db))
         try:
@@ -529,13 +534,87 @@ class LifecycleRevocationErasureTests(unittest.TestCase):
         finally:
             conn.close()
         self.assertEqual(vec_store.restore_fact(fid, ctx=self.ctx_owner)["status"], "restored")
+        with vec_store._lock:
+            all_ids = [r[0] for r in vec_store._conn.execute("SELECT fact_id FROM facts_vec").fetchall()]
+            hit_same_conn = vec_store._conn.execute("SELECT 1 FROM facts_vec WHERE fact_id = ?", (fid,)).fetchone()
         conn = sqlite3.connect(str(vec_db))
         try:
             backend = SqliteVecBackend()
             self.assertTrue(backend.is_available(conn))
-            self.assertIsNotNone(conn.execute("SELECT 1 FROM facts_vec WHERE fact_id = ?", (fid,)).fetchone())
+            hit_ext = conn.execute("SELECT 1 FROM facts_vec WHERE fact_id = ?", (fid,)).fetchone()
+            ext_all = [r[0] for r in conn.execute("SELECT fact_id FROM facts_vec").fetchall()]
+            self.assertIsNotNone(
+                hit_ext,
+                msg=f"facts_vec missing {fid} after restore (sqlite={sqlite3.sqlite_version}, "
+                    f"sqlite_vec={getattr(sqlite_vec, '__version__', '?')}, "
+                    f"same_conn_hit={hit_same_conn}, same_conn_all={all_ids}, ext_all={ext_all})",
+            )
         finally:
             conn.close()
+
+    def test_unauthorized_restore_does_not_reembed_private_content(self) -> None:
+        fact = self.store.add_fact(
+            "PrivateRevokedReembedSentinel7741",
+            ctx=self.ctx_tg,
+            slot_key="priv.reembed",
+            visibility="user_private",
+            applicable_channel="telegram",
+            now=self.now,
+        )
+        fid = fact["id"]
+        self.assertEqual(self.store.revoke_fact(fid, ctx=self.ctx_tg, now=self.now)["status"], "revoked")
+        # Force missing embedding so restore would need re-embedding if authorized
+        conn = self._raw_conn()
+        try:
+            conn.execute("UPDATE facts SET embedding = NULL, embed_model = '' WHERE id = ?", (fid,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        with patch.object(self.embedder, "embed_documents", side_effect=AssertionError("must not embed for unauthorized caller")):
+            for bad_ctx in (self.ctx_other, self.ctx_foreign_profile, self.ctx_owner):
+                res = self.store.restore_fact(fid, ctx=bad_ctx, now=self.now)
+                self.assertEqual(res["status"], "rejected")
+
+    def test_later_erase_preserves_and_clears_earlier_failed_cleanup(self) -> None:
+        text_a = "CleanupGapFactAlpha8811"
+        text_b = "CleanupGapFactBeta8822"
+        fa = self.store.add_fact(text_a, ctx=self.ctx_owner, visibility="user_private", now=self.now)
+        fb = self.store.add_fact(text_b, ctx=self.ctx_owner, visibility="user_private", now=self.now)
+        key_a = SqliteEmbeddingsCache.make_key(self.embedder.model_name, self.embedder.dim, "document", text_a)
+        key_b = SqliteEmbeddingsCache.make_key(self.embedder.model_name, self.embedder.dim, "document", text_b)
+
+        # First erase fails during cache invalidation -> seq 1 pending, text_a still cached
+        with patch.object(self.embedder, "invalidate_texts", side_effect=sqlite3.OperationalError("database is locked")):
+            er_a = self.store.erase_fact(fa["id"], ctx=self.ctx_owner, explicit_confirm=True, now=self.now)
+        self.assertEqual(er_a["status"], "erased")
+        self.assertEqual(er_a["cache_cleanup"]["status"], "pending_retry")
+        self.assertTrue(self.store.get_diagnostics(ctx=self.ctx_owner)["pending_cleanup"])
+
+        # Case 1: if full clear also fails on erase B, watermark MUST stay pending (never jump past A)
+        with patch.object(self.embedder, "clear_cache", side_effect=sqlite3.OperationalError("still locked")):
+            er_b = self.store.erase_fact(fb["id"], ctx=self.ctx_owner, explicit_confirm=True, now=self.now)
+        self.assertEqual(er_b["status"], "erased")
+        self.assertEqual(er_b["cache_cleanup"]["status"], "pending_retry")
+        self.assertTrue(self.store.get_diagnostics(ctx=self.ctx_owner)["pending_cleanup"])
+        cache_conn = sqlite3.connect(str(self.cache_db_path))
+        try:
+            self.assertIsNotNone(cache_conn.execute("SELECT 1 FROM embeddings_cache WHERE key = ?", (key_a,)).fetchone())
+        finally:
+            cache_conn.close()
+
+        # Case 2: subsequent erase C sees cur_done < target_seq - 1 -> executes full clear wiping A, B, and C
+        fc = self.store.add_fact("CleanupGapFactGamma8833", ctx=self.ctx_owner, visibility="user_private", now=self.now)
+        er_c = self.store.erase_fact(fc["id"], ctx=self.ctx_owner, explicit_confirm=True, now=self.now)
+        self.assertEqual(er_c["status"], "erased")
+        self.assertEqual(er_c["cache_cleanup"]["status"], "cleared_pending")
+        self.assertFalse(self.store.get_diagnostics(ctx=self.ctx_owner)["pending_cleanup"])
+        cache_conn = sqlite3.connect(str(self.cache_db_path))
+        try:
+            self.assertIsNone(cache_conn.execute("SELECT 1 FROM embeddings_cache WHERE key = ?", (key_a,)).fetchone())
+            self.assertIsNone(cache_conn.execute("SELECT 1 FROM embeddings_cache WHERE key = ?", (key_b,)).fetchone())
+        finally:
+            cache_conn.close()
 
     def test_crash_interrupted_cache_cleanup_recovers_idempotently(self) -> None:
         f = self.store.add_fact(

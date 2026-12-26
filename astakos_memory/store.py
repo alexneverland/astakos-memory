@@ -3700,24 +3700,37 @@ class AstakosStore:
         now_iso = _utc_now(now)
         safe_reason = self._sanitize_lifecycle_reason(reason, default="explicit_restore")
 
-        # Compute fresh embedding outside write lock ONLY when revoked row lacks a valid matching vector.
+        # Authorize BEFORE reading content or calling _embed_text() outside the write lock.
         fresh_vec_bytes: Optional[bytes] = None
         fresh_emb_model: Optional[str] = None
         need_reembed_text: Optional[str] = None
         with self._lock:
             self._ensure_open()
             pre_row = self._conn.execute(
-                "SELECT status, content, embedding, embed_model FROM facts WHERE id = ?",
+                "SELECT * FROM facts WHERE id = ?",
                 (clean_id,),
             ).fetchone()
-            if pre_row is not None and pre_row["status"] == "revoked":
-                blob = pre_row["embedding"]
-                if (
-                    blob is None
-                    or len(blob) != self.embedder.dim * 4
-                    or str(pre_row["embed_model"] or "") != self.embedder.model_name
-                ):
-                    need_reembed_text = str(pre_row["content"] or "")
+            if pre_row is None:
+                return {"status": "rejected", "reason": "not_found_or_erased"}
+            pre_fact = self._row_to_dict(pre_row)
+            ok_m, m_reason = can_mutate_target(eff_ctx, pre_fact)
+            if not ok_m:
+                return {"status": "rejected", "reason": m_reason}
+            if not _source_channel_allowed(eff_ctx, pre_fact["applicable_channel"]):
+                return {"status": "rejected", "reason": "source_channel_denied"}
+            if pre_fact["status"] == "forgotten":
+                return {"status": "rejected", "reason": "forgotten_fact_not_restorable"}
+            if pre_fact["status"] != "revoked":
+                return {"status": "rejected", "reason": f"fact_not_revoked:{pre_fact['status']}"}
+            if expected_revision is not None and int(pre_fact.get("revision") or 1) != expected_revision:
+                return {"status": "rejected", "reason": "stale_revision"}
+            blob = pre_row["embedding"]
+            if (
+                blob is None
+                or len(blob) != self.embedder.dim * 4
+                or str(pre_row["embed_model"] or "") != self.embedder.model_name
+            ):
+                need_reembed_text = str(pre_row["content"] or "")
         if need_reembed_text:
             fresh_vec_bytes, fresh_emb_model = self._embed_text(need_reembed_text)
 
@@ -4054,24 +4067,54 @@ class AstakosStore:
         self._numpy_backend.invalidate()
         if self._fault_hook is not None:
             self._fault_hook("post_erase_cache_cleanup")
-        invalidate_fn = getattr(self.embedder, "invalidate_texts", None)
+        with self._lock:
+            self._ensure_open()
+            _cur_target, cur_done = self._cleanup_seqs_on_conn(self._conn)
+        used_full_clear = cur_done < int(target_seq) - 1
         cache_rep: Dict[str, Any] = {"status": "skipped", "deleted_rows": 0, "l1_removed": 0}
         cleanup_ok = True
-        if callable(invalidate_fn) and unreferenced_embed_items:
-            try:
-                raw_rep = invalidate_fn(list(unreferenced_embed_items))
-                cache_rep = {"status": "cleaned", **(raw_rep if isinstance(raw_rep, dict) else {})}
-            except Exception as exc:
-                cleanup_ok = False
-                cache_rep = {"status": "pending_retry", "error": type(exc).__name__}
+        if used_full_clear:
+            clear_fn = getattr(self.embedder, "clear_cache", None)
+            if callable(clear_fn):
+                try:
+                    raw_rep = clear_fn()
+                    cache_rep = {"status": "cleared_pending", **(raw_rep if isinstance(raw_rep, dict) else {})}
+                except Exception as exc:
+                    cleanup_ok = False
+                    cache_rep = {"status": "pending_retry", "error": type(exc).__name__}
+        else:
+            invalidate_fn = getattr(self.embedder, "invalidate_texts", None)
+            if callable(invalidate_fn) and unreferenced_embed_items:
+                try:
+                    raw_rep = invalidate_fn(list(unreferenced_embed_items))
+                    cache_rep = {"status": "cleaned", **(raw_rep if isinstance(raw_rep, dict) else {})}
+                except Exception as exc:
+                    cleanup_ok = False
+                    cache_rep = {"status": "pending_retry", "error": type(exc).__name__}
         if cleanup_ok:
-            def _mark_done(conn: sqlite3.Connection) -> None:
-                conn.execute(
-                    "UPDATE schema_meta SET value = CAST(MAX(CAST(value AS INTEGER), ?) AS TEXT) "
-                    "WHERE key = 'embed_cache_cleanup_done_seq'",
-                    (int(target_seq),),
-                )
-            self._write_tx("mark_cleanup_done", _mark_done)
+            if used_full_clear:
+                def _mark_done_full(conn: sqlite3.Connection) -> None:
+                    conn.execute(
+                        "UPDATE schema_meta SET value = CAST(MAX(CAST(value AS INTEGER), ?) AS TEXT) "
+                        "WHERE key = 'embed_cache_cleanup_done_seq'",
+                        (int(target_seq),),
+                    )
+                self._write_tx("mark_cleanup_done", _mark_done_full)
+            else:
+                def _mark_done_contig(conn: sqlite3.Connection) -> bool:
+                    cur = conn.execute(
+                        "UPDATE schema_meta SET value = CAST(? AS TEXT) "
+                        "WHERE key = 'embed_cache_cleanup_done_seq' AND CAST(value AS INTEGER) = ?",
+                        (int(target_seq), int(target_seq) - 1),
+                    )
+                    return (cur.rowcount or 0) == 1
+                advanced = bool(self._write_tx("mark_cleanup_done", _mark_done_contig))
+                if not advanced:
+                    with self._lock:
+                        self._ensure_open()
+                        _ct, latest_done = self._cleanup_seqs_on_conn(self._conn)
+                    if latest_done < int(target_seq):
+                        cache_rep = {"status": "pending_retry", "reason": "non_contiguous_cleanup_seq"}
         wal_rep = self._checkpoint_wal(mode="TRUNCATE")
         return cache_rep, wal_rep
 
