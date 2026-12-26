@@ -978,6 +978,63 @@ class TestCuratorOutageRecovery(unittest.TestCase):
         ))
         p.shutdown()
 
+    def test_delayed_replay_preserves_independent_episodic_facts_same_entity_attr(self) -> None:
+        """Codex P2 #5062885635: independent episodic/followup facts sharing (entity, attribute) coexist."""
+        t0 = self.clock.now
+        t1 = t0 + timedelta(minutes=5)
+        t_replay = t0 + timedelta(minutes=15)
+        p = self._make_provider(lambda _s, _u: '{"ops": []}')
+
+        # Newer live appointment on (doctor, appointment)
+        live_appt = p._store.add_fact(
+            "Οδοντίατρος 2026-12-30 στις 11:00",
+            ctx=p._ctx, entity="doctor", attribute="appointment",
+            memory_type="event", slot_key="appt.dec30",
+            verification_state="user_confirmed", now=t1,
+        )
+        self.assertEqual(live_appt["status"], "added")
+
+        # Older delayed event on same (doctor, appointment) with distinct slot_key -> allowed
+        old_ev = p._store.add_fact(
+            "Καρδιολόγος 2026-12-28 στις 09:00",
+            ctx=p._ctx, entity="doctor", attribute="appointment",
+            memory_type="event", slot_key="appt.dec28",
+            verification_state="user_confirmed", now=t_replay, replay_observed_at=t0,
+        )
+        self.assertEqual(old_ev["status"], "added")
+        self.assertEqual(old_ev["revision"], 1)
+
+        # Older delayed followup_v1 appointment on same (doctor, appointment) with distinct episode_key -> allowed
+        old_fu = p._store.add_fact(
+            "Οφθαλμίατρος 2026-12-29 στις 16:00",
+            ctx=p._ctx, entity="doctor", attribute="appointment",
+            memory_type="fact",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "eye-check-dec29",
+                "start_at": (t0 + timedelta(days=3)).isoformat(),
+            }},
+            verification_state="user_confirmed", now=t_replay, replay_observed_at=t0,
+        )
+        self.assertEqual(old_fu["status"], "added")
+
+        # Single-value fact conflict on same (entity, attribute) stays rejected
+        live_sv = p._store.add_fact(
+            "Η πόρτα του server είναι 9000",
+            ctx=p._ctx, entity="gateway", attribute="port",
+            memory_type="fact", verification_state="user_confirmed", now=t1,
+        )
+        self.assertEqual(live_sv["status"], "added")
+        old_sv = p._store.add_fact(
+            "Η πόρτα του server είναι 8000",
+            ctx=p._ctx, entity="gateway", attribute="port",
+            memory_type="fact", verification_state="user_confirmed",
+            now=t_replay, replay_observed_at=t0,
+        )
+        self.assertEqual(old_sv["status"], "rejected")
+        self.assertEqual(old_sv["reason"], "stale_delayed_replay_newer_fact_exists")
+        p.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

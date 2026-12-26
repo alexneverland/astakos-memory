@@ -2002,6 +2002,11 @@ class AstakosStore:
                     ")",
                     (*params, obs_iso, obs_iso, obs_iso),
                 ).fetchall()
+                incoming_is_multi = (
+                    mtype in _MULTI_VALUE_TYPES
+                    or _is_episode(mtype, relation_type)
+                    or incoming_followup is not None
+                )
                 for dr in delta_rows:
                     d_dict = self._row_to_dict(dr)
                     d_ts = self._fact_latest_ts(dr, conn)
@@ -2019,12 +2024,35 @@ class AstakosStore:
                     elif d_dict.get("status") == "active":
                         d_eid = str(d_dict.get("entity_id") or "")
                         d_attr = str(d_dict.get("attribute") or "").strip().lower()
-                        if eid_in and attr_in and d_eid == eid_in and d_attr == attr_in:
+                        d_mtype = str(d_dict.get("memory_type") or "fact").strip().lower()
+                        d_rel = str(d_dict.get("relation_type") or "").strip().lower()
+                        d_is_multi = (
+                            d_mtype in _MULTI_VALUE_TYPES
+                            or _is_episode(d_mtype, d_rel)
+                            or project_followup_for_shortlist(d_dict.get("structured_value")) is not None
+                        )
+                        distinct_slots = bool(slot_key and d_dict.get("slot_key") and slot_key != d_dict.get("slot_key"))
+                        if (
+                            not incoming_is_multi
+                            and not d_is_multi
+                            and not distinct_slots
+                            and eid_in and attr_in and d_eid == eid_in and d_attr == attr_in
+                        ):
                             return {"status": "rejected", "reason": "stale_delayed_replay_newer_fact_exists"}
-                        if d_dict.get("content_folded") == folded:
+                        if d_dict.get("content_folded") == folded and not distinct_slots and not (incoming_is_multi and d_is_multi):
                             return {"status": "rejected", "reason": "stale_delayed_replay_newer_fact_exists"}
-                        if d_sim >= 0.85 and _signals_conflict(
-                            clean, d_dict.get("content") or "", struct_val, d_dict.get("structured_value") or {}
+                        if (
+                            not incoming_is_multi
+                            and not d_is_multi
+                            and not distinct_slots
+                            and d_sim >= 0.85
+                            and not memory_looks_episodic(
+                                clean, d_dict.get("content") or "",
+                                new_memory_type=mtype, new_relation_type=relation_type, new_state_markers=state_markers,
+                            )
+                            and _signals_conflict(
+                                clean, d_dict.get("content") or "", struct_val, d_dict.get("structured_value") or {}
+                            )
                         ):
                             return {"status": "rejected", "reason": "stale_delayed_replay_newer_fact_exists"}
             rows = conn.execute(
