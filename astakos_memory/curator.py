@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 import json
@@ -9,7 +10,7 @@ import logging
 import math
 import re
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, ContextManager, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
 from .hygiene import (
@@ -1164,6 +1165,7 @@ class AstakosCurator:
 
     def _complete_split_partition(
         self, replacements: List[Dict[str, Any]], parent: Dict[str, Any], ctx: AccessContext, now: datetime,
+        network_window: Callable[[], ContextManager[None]] = nullcontext,
     ) -> List[Dict[str, Any]]:
         """Ask about unresolved fields only after the judge proposes a multi-child split."""
         structured = parent.get("structured_value")
@@ -1198,7 +1200,8 @@ class AstakosCurator:
         )
         if contains_secret(prompt):
             return replacements
-        raw, _ = self._call_judge(prompt)
+        with network_window():
+            raw, _ = self._call_judge(prompt)
         assignments, _ = _parse_ops_json(raw) if raw is not None else (None, "")
         if (
             assignments is None
@@ -1248,6 +1251,7 @@ class AstakosCurator:
         display_metadata: Optional[Mapping[str, Any]] = None,
         recalled_contents: Sequence[Union[str, RecalledMemoryItem]] = (),
         memory_read_tools_used: Sequence[str] = (),
+        network_window: Callable[[], ContextManager[None]] = nullcontext,
     ) -> Dict[str, Any]:
         eff_ctx = ctx or self.store._ctx(session_id=session_id, origin_channel=origin_channel)
         share_owner_channels = bool(share_owner_channels is True and eff_ctx.user_id
@@ -1598,7 +1602,8 @@ class AstakosCurator:
             self.store.record_curator_metric("blocked_secret", profile_id=eff_ctx.profile_id, provider="local", model="scrubber")
             return {"status": "blocked_secret", "outcome": "blocked_secret", "ops_applied": 0, "results": []}
 
-        raw, telemetry = self._call_judge(prompt)
+        with network_window():
+            raw, telemetry = self._call_judge(prompt)
         if raw is None:
             outcome = telemetry.get("outcome") or "provider_unavailable"
             self.store.record_curator_metric(
@@ -1924,7 +1929,7 @@ class AstakosCurator:
                     continue
                 res = self.store.split_update_fact(
                     op["replaces_id"],
-                    self._complete_split_partition(op["replacement_facts"], target, eff_ctx, now),
+                    self._complete_split_partition(op["replacement_facts"], target, eff_ctx, now, network_window),
                     ctx=eff_ctx,
                     expected_revision=target.get("revision"),
                     relationship_evidence=owner_edge_evidence,

@@ -39,9 +39,10 @@ sequenceDiagram
     C->>S: BEGIN IMMEDIATE atomic ADD/UPDATE/SPLIT_UPDATE/MERGE
 ```
 
-1. **No long-held write locks**: Embedding generation and auxiliary LLM calls complete before opening `BEGIN IMMEDIATE` transactions.
-2. **Optimistic revision checks**: Conflicting concurrent edits detect stale revisions and reject rather than silently overwriting newer turns.
-3. **Cross-instance consistency**: `schema_meta` (`mutation_seq`) increments on every write commit so separate `AstakosStore` instances invalidate identity-scoped caches immediately.
+1. Embedding generation and curator inference run outside SQLite write transactions. The provider serializes curator turns, but releases its write lock during each existing LLM call so manual writes and shutdown can proceed.
+2. The curator checks the store revision after inference and again inside each write transaction. An intervening mutation invalidates the remaining proposals, including `ADD`. Already committed operations keep their original order. Existing authorization and per-fact revision checks still apply.
+3. `schema_meta.mutation_seq` and SQLite `data_version` keep cross-instance reads coherent. Local recall and curator statistics still advance the cache sequence but do not invalidate the same store's curator response.
+4. Repeat recall statistics without a trace use a non-waiting write attempt. First-recall counts protect against archival and retain durable writes. Trace-enabled recalls keep the existing atomic count and trace transaction.
 
 ## Bounded relationship fallback
 

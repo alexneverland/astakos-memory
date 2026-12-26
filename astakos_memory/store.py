@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -815,6 +816,10 @@ def is_reserved_lesson_write(attribute: Any, slot_key: Any) -> bool:
     )
 
 
+class StaleCuratorResponse(RuntimeError):
+    """The curator's input changed while its response was in flight."""
+
+
 class AstakosStore:
     """Single-file SQLite WAL durable store for curated facts, entities, relationships, FTS5, and audit."""
 
@@ -847,6 +852,8 @@ class AstakosStore:
         self._trace_schema_ready = False
         self._lock = threading.RLock()
         self._closed = False
+        self._curator_fence = threading.local()
+        self._local_stat_commits = 0
         self._fault_hook: Optional[Callable[[str], None]] = None
         self._numpy_backend = NumpyExactCosineBackend()
         if vector_backend is not None:
@@ -1005,15 +1012,53 @@ class AstakosStore:
         if self._closed:
             raise RuntimeError("AstakosStore is closed")
 
+    def _curator_revision(self) -> Tuple[int, int]:
+        seq = int(self._conn.execute("SELECT value FROM schema_meta WHERE key = 'mutation_seq'").fetchone()[0])
+        version = int(self._conn.execute("PRAGMA data_version").fetchone()[0])
+        return seq - self._local_stat_commits, version
+
+    def _check_curator_revision(self, expected: Tuple[int, int]) -> None:
+        if self._closed or self._curator_revision() != expected:
+            raise StaleCuratorResponse()
+
+    @contextmanager
+    def curator_write_fence(self):
+        """Fence the shortlist and its ordered writes against intervening mutations."""
+        with self._lock:
+            self._ensure_open()
+            self._curator_fence.revision = self._curator_revision()
+        try:
+            yield
+        finally:
+            self._curator_fence.revision = None
+
+    @contextmanager
+    def curator_network_window(self):
+        expected = self._curator_fence.revision
+        with self._lock:
+            self._check_curator_revision(expected)
+        # A reentrant tool call made during inference is an independent write.
+        self._curator_fence.revision = None
+        try:
+            yield
+        finally:
+            self._curator_fence.revision = expected
+        with self._lock:
+            self._check_curator_revision(expected)
+
     def _write_tx(self, op_name: str, fn: Callable[[sqlite3.Connection], Any], *,
                   max_retries: int = 5, before_commit: Optional[Callable[[], None]] = None) -> Any:
         """Execute mutating work inside an atomic BEGIN IMMEDIATE transaction with busy retry/backoff."""
         self._ensure_open()
+        stats_only = op_name in {"mark_recalled", "record_curator_metric"}
         for attempt in range(max_retries):
             with self._lock:
                 self._ensure_open()
                 try:
                     self._conn.execute("BEGIN IMMEDIATE")
+                    expected = getattr(self._curator_fence, "revision", None)
+                    if expected is not None:
+                        self._check_curator_revision(expected)
                     res = fn(self._conn)
                     if self._fault_hook is not None:
                         self._fault_hook(op_name)
@@ -1023,6 +1068,10 @@ class AstakosStore:
                     if before_commit is not None:
                         before_commit()
                     self._conn.execute("COMMIT")
+                    if stats_only:
+                        self._local_stat_commits += 1
+                    elif expected is not None:
+                        self._curator_fence.revision = (expected[0] + 1, expected[1])
                     self._identity_cache.clear()
                     return res
                 except sqlite3.OperationalError as exc:
@@ -3538,6 +3587,7 @@ class AstakosStore:
         relationship_hops: int = 0,
         trace_collector: Optional[RecallTraceCollector] = None,
         trace_total_latency_ms: Optional[float] = None,
+        best_effort: bool = False,
     ) -> None:
         if not fact_ids:
             return
@@ -3591,6 +3641,24 @@ class AstakosStore:
                 trace_outcome["fenced"] = res.fenced
                 trace_outcome["schema_ready"] = res.schema_ready
 
+        if best_effort and trace_collector is None:
+            # Callers use this only for facts whose first recall is already durable.
+            if not self._lock.acquire(blocking=False):
+                return
+            try:
+                if self._closed:
+                    return
+                self._conn.execute("PRAGMA busy_timeout=0")
+                try:
+                    self._write_tx("mark_recalled", write, max_retries=1)
+                except sqlite3.OperationalError as exc:
+                    if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
+                finally:
+                    self._conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+            finally:
+                self._lock.release()
+            return
         self._write_tx("mark_recalled", write)
         if prepared_trace is not None:
             with self._lock:
