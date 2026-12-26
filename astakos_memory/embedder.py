@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterable, List, Optional, Protocol, Tuple
 
 import numpy as np
 
-from .text_norm import contains_secret
+from .text_norm import contains_private_marker, contains_secret
 
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"
 
@@ -123,7 +123,7 @@ class SqliteEmbeddingsCache:
             self._l1.popitem(last=False)
 
     def get(self, model: str, dim: int, role: str, text: str) -> Optional[np.ndarray]:
-        if self._closed or contains_secret(text):
+        if self._closed or contains_secret(text) or contains_private_marker(text):
             return None
         key = self.make_key(model, dim, role, text)
         with self._lock:
@@ -171,7 +171,7 @@ class SqliteEmbeddingsCache:
         rows = []
         with self._lock:
             for text, vec in items:
-                if contains_secret(text):
+                if contains_secret(text) or contains_private_marker(text):
                     continue
                 norm_vec = _l2_normalize(vec, expected_dim=dim)
                 key = self.make_key(model, dim, role, text)

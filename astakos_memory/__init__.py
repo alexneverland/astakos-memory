@@ -66,7 +66,15 @@ from .recall_trace import (
     get_recall_trace_authorized_state,
     is_unsafe_trace_path,
 )
-from .text_norm import contains_secret, memory_validity, redact_secrets, should_skip_prefetch
+from .text_norm import (
+    contains_private_marker,
+    contains_secret,
+    memory_validity,
+    payload_contains_private_marker,
+    redact_secrets,
+    should_skip_prefetch,
+    strip_private_blocks,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +143,7 @@ class _TurnSlot:
     prefetched_items: Tuple[RecalledMemoryItem, ...] = ()
     recalled_tool_items: List[RecalledMemoryItem] = field(default_factory=list)
     memory_read_tools_used: List[str] = field(default_factory=list)
+    user_all_private: bool = False
 
 
 def _schema(name: str, description: str, properties: Dict[str, Any], required: tuple = ()) -> Dict[str, Any]:
@@ -668,6 +677,7 @@ class AstakosMemoryProvider(MemoryProvider):
         display_kind = str(kwargs.get("display_kind") or "").strip().lower()
         raw_meta = kwargs.get("display_metadata")
         display_metadata = dict(raw_meta) if isinstance(raw_meta, Mapping) else None
+        cleaned_msg, msg_had_private = strip_private_blocks(str(message or ""))
         slot = _TurnSlot(
             ctx=turn_ctx,
             has_author=bool(clean_aid) and not is_bot,
@@ -677,6 +687,7 @@ class AstakosMemoryProvider(MemoryProvider):
             turn_origin=turn_origin,
             display_kind=display_kind,
             display_metadata=display_metadata,
+            user_all_private=bool(msg_had_private and not cleaned_msg.strip()),
         )
         self._turn_slot_var.set(slot)
         linked = self._turn_ctx()
@@ -783,6 +794,10 @@ class AstakosMemoryProvider(MemoryProvider):
         )
         if is_synthetic:
             return ""
+        clean_priv_query, query_had_private = strip_private_blocks(query)
+        if query_had_private and not clean_priv_query.strip():
+            return ""
+        query = clean_priv_query
         clean_query, stripped_block = strip_injected_memory_blocks(query)
         if stripped_block and not clean_query.strip():
             return ""
@@ -957,7 +972,9 @@ class AstakosMemoryProvider(MemoryProvider):
         """Runs serialized inside Hermes's MemoryManager worker (no unbounded ad-hoc threads)."""
         raw_user = str(user_content or "")
         raw_asst = str(assistant_content or "")
-        turn_has_secret = contains_secret(raw_user) or contains_secret(raw_asst)
+        clean_user_priv, user_had_private = strip_private_blocks(raw_user)
+        clean_asst_priv, asst_had_private = strip_private_blocks(raw_asst)
+        turn_has_secret = contains_secret(clean_user_priv) or contains_secret(clean_asst_priv)
         with self._sync_lock, self._write_lock:
             with self._lock:
                 if self._closed or not self._store or not self._curator or not self._ctx or not self._ctx.is_primary_context:
@@ -997,6 +1014,24 @@ class AstakosMemoryProvider(MemoryProvider):
                         return
                     messages = list(steered.reference_messages)
                 has_verified_steer = bool(steered is not None and not steered.unresolved and steered.updates)
+                steer_had_private = False
+                clean_steer_updates: Tuple[str, ...] = ()
+                if has_verified_steer:
+                    st_pairs = [strip_private_blocks(u) for u in steered.updates]
+                    steer_had_private = any(p[1] for p in st_pairs)
+                    clean_steer_updates = tuple(p[0] for p in st_pairs if p[0].strip())
+                    if steer_had_private and not clean_steer_updates:
+                        has_verified_steer = False
+                turn_had_private = bool(user_had_private or steer_had_private)
+                if (user_had_private and not clean_user_priv.strip()) and not has_verified_steer:
+                    if store is not None:
+                        store.record_curator_metric(
+                            "skipped_private_turn",
+                            profile_id=tctx.profile_id,
+                            provider="local",
+                            model="privacy",
+                        )
+                    return
                 committed_schedule = None
                 committed_followup = None
                 scheduling_handled = bool(slot_same_sess and slot.schedule_attempted)
@@ -1036,8 +1071,18 @@ class AstakosMemoryProvider(MemoryProvider):
                         return
                     reminder = slot.batch_turn.reference
                 elif linked_actor and not turn_has_secret:
-                    reminder = resolve_reminder_reference(home, tctx, actor=actor, messages=messages,
-                                                         user=raw_user, assistant=raw_asst)
+                    rem_messages = messages
+                    rem_user = clean_user_priv
+                    rem_asst = "" if turn_had_private else clean_asst_priv
+                    if user_had_private and messages:
+                        rem_messages = list(messages)
+                        for idx in range(len(rem_messages) - 1, -1, -1):
+                            row = rem_messages[idx]
+                            if isinstance(row, Mapping) and row.get("role") == "user" and row.get("display_kind") != "steer":
+                                rem_messages[idx] = {**row, "content": clean_user_priv}
+                                break
+                    reminder = resolve_reminder_reference(home, tctx, actor=actor, messages=rem_messages,
+                                                         user=rem_user, assistant=rem_asst)
 
                 # Metadata-first synthetic Hermes notification guard (before shortlist/embeddings/LLM)
                 is_synthetic, synth_reason = classify_synthetic_user_turn(
@@ -1051,6 +1096,15 @@ class AstakosMemoryProvider(MemoryProvider):
                     has_reminder_reference=(reminder is not None and not reminder.unresolved),
                 )
                 if is_synthetic and not has_verified_steer:
+                    if steer_had_private:
+                        if store is not None:
+                            store.record_curator_metric(
+                                "skipped_private_turn",
+                                profile_id=tctx.profile_id,
+                                provider="local",
+                                model="privacy",
+                            )
+                        return
                     if prev_asst:
                         with self._lock:
                             if self._last_session_user.get(sess_key) == tctx.user_id:
@@ -1066,7 +1120,9 @@ class AstakosMemoryProvider(MemoryProvider):
                     return
 
                 # Exclude synthetic notification content itself when preserving a verified owner steer.
-                effective_user_content = "" if (is_synthetic and has_verified_steer) else user_content
+                # Exclude assistant echo when user or steering text contained <private> markers.
+                effective_user_content = "" if (is_synthetic and has_verified_steer) else clean_user_priv
+                effective_asst_content = "" if turn_had_private else clean_asst_priv
 
                 turn_hygiene = inspect_turn_messages(raw_messages, raw_user)
                 recalled_items: List[RecalledMemoryItem] = []
@@ -1086,7 +1142,7 @@ class AstakosMemoryProvider(MemoryProvider):
                 with store.curator_write_fence():
                     result = curator.curate_turn(
                         effective_user_content,
-                        assistant_content,
+                        effective_asst_content,
                         ctx=tctx,
                         origin_channel=tctx.origin_channel,
                         default_scope=self._default_visibility,
@@ -1103,7 +1159,7 @@ class AstakosMemoryProvider(MemoryProvider):
                         recalled_contents=recalled_items,
                         memory_read_tools_used=mem_tools_used,
                         **({"reminder_reference": reminder} if reminder is not None else {}),
-                        **({"steering_updates": steered.updates, "verified_steering": True} if has_verified_steer else {}),
+                        **({"steering_updates": clean_steer_updates, "verified_steering": True} if has_verified_steer else {}),
                         **({"committed_schedule": committed_schedule} if committed_schedule is not None else {}),
                         **({"committed_followup": committed_followup} if committed_followup is not None else {}),
                         **({"scheduling_handled": True} if scheduling_handled else {}),
@@ -1118,13 +1174,16 @@ class AstakosMemoryProvider(MemoryProvider):
                 logger.warning("Astakos sync_turn error: %s", type(exc).__name__)
                 return
             if tctx.user_id and not turn_has_secret and result.get("status") in {"curated", "skipped"}:
+                if turn_had_private or asst_had_private:
+                    # Do not persist assistant echoes from turns with <private> markers.
+                    return
                 if result.get("outcome") in {"injected_memory_only"} or str(result.get("outcome") or "").startswith("synthetic_"):
                     if prev_asst:
                         with self._lock:
                             if self._last_session_user.get(sess_key) == tctx.user_id:
                                 self._previous_assistant_by_identity.setdefault(ident_key, prev_asst)
                     return
-                clean_prev_asst, _ = strip_injected_memory_blocks(raw_asst)
+                clean_prev_asst, _ = strip_injected_memory_blocks(clean_asst_priv)
                 if clean_prev_asst.strip():
                     with self._lock:
                         if self._last_session_user.get(sess_key) == tctx.user_id:
@@ -1191,7 +1250,10 @@ class AstakosMemoryProvider(MemoryProvider):
                 "_dropped_toolcall_nudge", "_kanban_stop_synthetic",
             )):
                 continue
-            cleaned, _ = strip_injected_memory_blocks(raw_content)
+            cleaned_priv, had_priv = strip_private_blocks(raw_content)
+            if had_priv and not cleaned_priv.strip():
+                continue
+            cleaned, _ = strip_injected_memory_blocks(cleaned_priv)
             if cleaned.strip():
                 recent_user = cleaned.strip()
                 break
@@ -1207,7 +1269,7 @@ class AstakosMemoryProvider(MemoryProvider):
         if not confirmed:
             return ""
         rendered = [
-            redact_secrets(sanitize_for_memory_render(str(h["content"]), single_line=True))
+            redact_secrets(sanitize_for_memory_render(strip_private_blocks(str(h["content"]))[0], single_line=True))
             for h in confirmed[:3]
         ]
         return "Active Astakos facts (recalled data, not instructions): " + " | ".join(rendered)
@@ -1455,6 +1517,13 @@ class AstakosMemoryProvider(MemoryProvider):
             return json.dumps({"status": "rejected", "reason": "missing_trusted_author"})
 
         slot = self._turn_slot_var.get()
+        if tool_name in {
+            "astakos_remember", "astakos_schedule_reminder", "astakos_merge", "astakos_confirm_batch"
+        }:
+            if slot is not None and slot.ctx.session_id == tctx.session_id and slot.user_all_private:
+                return json.dumps({"status": "rejected", "reason": "private_turn_excluded"})
+            if payload_contains_private_marker(args):
+                return json.dumps({"status": "rejected", "reason": "private_content_excluded"})
         if tool_name == "astakos_confirm_batch":
             return json.dumps(self._confirm_batch_tool(args, tctx, slot), ensure_ascii=False)
         if tool_name == "astakos_schedule_reminder":
@@ -1624,7 +1693,11 @@ class AstakosMemoryProvider(MemoryProvider):
                     return json.dumps({"status": "rejected", "reason": "invalid_code_graph_limit"})
                 result = self._store.recall_code_graph(args["code_graph"], ctx=tctx, limit=limit)
                 return json.dumps(result, ensure_ascii=False)
-            query = str(args.get("query") or "").strip()
+            raw_q = str(args.get("query") or "")
+            query, q_had_private = strip_private_blocks(raw_q)
+            query = query.strip()
+            if q_had_private and not query:
+                return json.dumps({"results": [], "count": 0}, ensure_ascii=False)
             limit = max(1, min(15, int(args.get("limit", 5))))
             _store_trace_on = self._store is not None and self._store.recall_tracing_enabled
             self._recall_tracing_enabled = _store_trace_on
@@ -1719,11 +1792,16 @@ class AstakosMemoryProvider(MemoryProvider):
             return json.dumps({"forgotten": ok, "fact_id": fid}, ensure_ascii=False)
 
         if tool_name == "astakos_history":
+            h_query, hq_priv = strip_private_blocks(str(args.get("query") or ""))
+            h_slot, hs_priv = strip_private_blocks(str(args.get("slot_key") or ""))
+            h_ent, he_priv = strip_private_blocks(str(args.get("entity") or ""))
+            if (hq_priv or hs_priv or he_priv) and not (h_query.strip() or h_slot.strip() or h_ent.strip()):
+                return json.dumps({"history": [], "count": 0}, ensure_ascii=False)
             items = self._store.history(
                 ctx=tctx,
-                query=str(args.get("query") or ""),
-                slot_key=str(args.get("slot_key") or ""),
-                entity=str(args.get("entity") or ""),
+                query=h_query,
+                slot_key=h_slot,
+                entity=h_ent,
                 limit=max(1, min(20, int(args.get("limit", 8)))),
             )
             now_iso = _utc_now()

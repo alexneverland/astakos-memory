@@ -274,6 +274,7 @@ Be explicit about what stays local and what leaves your machine:
 
 - **Runs 100% Locally**: SQLite WAL storage, FTS5 indexing, `AccessContext` filtering, ONNX MPNet embedding generation (`local_files_only: true`), vector scoring, precision/channel gates, and audit logs.
 - **External LLM Egress During Write Curation**: Whenever `AstakosCurator` runs on a non-skipped turn, redacted user/assistant text and the authorized active shortlist are transmitted to your **configured LLM provider** (which may be a cloud API such as Codex, OpenAI, Anthropic, or OpenRouter).
+- **User-Controlled `<private>...</private>` Opt-Out**: Passages wrapped in `<private>...</private>` are excluded fail-closed from Astakos curation, embeddings, recall traces, persistent storage, and Bridge follow-up capture while preserving non-private content from the same message. This is **Astakos-specific privacy protection only** — it does **not** prevent the original message from reaching Hermes's main conversation model or being stored in Hermes session history.
 - **Mitigations & Honest Limits**: Regex scrubbing blocks recognized secrets before egress, and `allow_fallback: false` prevents unapproved provider switching on errors. However, regex filtering cannot detect every possible secret format, and this project has not undergone a formal third-party security certification. For sensitive air-gapped environments, point `curator_provider` at a local endpoint.
 
 See [docs/PRIVACY-AND-SECURITY.md](docs/PRIVACY-AND-SECURITY.md).

@@ -22,7 +22,7 @@ from .store import lifecycle_schedule_allowed
 from .reminder_context import (
     BRIDGE_PREFIX, ReminderReference, _safe_profile_file, resolve_reminder_reference,
 )
-from .text_norm import contains_secret
+from .text_norm import contains_private_marker, contains_secret, strip_private_blocks
 
 _CONFIRM = "Confirm all"
 _CANCEL = "Cancel"
@@ -373,14 +373,18 @@ def capture_batch_turn(home, ctx, actor, user, now=None):
         body = event.reply_to_text if isinstance(event.reply_to_text, str) else ""
         reply_id = str(event.reply_to_message_id)
         evidence = event.text if isinstance(event.text, str) else ""
+        clean_evidence, ev_priv = strip_private_blocks(evidence)
+        clean_user, u_priv = strip_private_blocks(user)
+        if (ev_priv and not clean_evidence.strip()) or (u_priv and not clean_user.strip()):
+            return BatchTurn(ReminderReference("", 0, "", unresolved=True), "", 0, user, actor)
         ref = resolve_reminder_reference(home, ctx, actor=actor, messages=None,
             user="", assistant="", now=now, _native_reply=(reply_id, body))
         if ref is None:
             return None  # An explicit unrelated native reply supersedes transcript adjacency.
-        if (not event.reply_to_is_own_message or not evidence.strip() or len(evidence) > 4000
+        if (not event.reply_to_is_own_message or not clean_evidence.strip() or len(evidence) > 4000
                 or contains_secret(evidence) or contains_secret(user)):
             ref = ReminderReference("", 0, "", unresolved=True)
-        return BatchTurn(ref, "", 0, user, actor, (_host_message_id(), reply_id, body), evidence)
+        return BatchTurn(ref, "", 0, user, actor, (_host_message_id(), reply_id, body), clean_evidence)
     viewer_event = _viewer_telegram_event(ctx, actor) if event is None else None
     rows = _rows(home, ctx)
     if rows is None or ((_host_message_id() or _viewer_turn_active()) and event is None and viewer_event is None):
@@ -394,9 +398,13 @@ def capture_batch_turn(home, ctx, actor, user, now=None):
     if not isinstance(user, str) or not user.strip() or len(user) > 4000 or contains_secret(user):
         return BatchTurn(ReminderReference("", 0, "", unresolved=True),
                          str(prev.get("message_uid") or ""), prev["id"], "", actor)
+    clean_user, user_had_private = strip_private_blocks(user)
+    if user_had_private and not clean_user.strip():
+        return BatchTurn(ReminderReference("", 0, "", unresolved=True),
+                         str(prev.get("message_uid") or ""), prev["id"], "", actor)
     ref = resolve_reminder_reference(home, ctx, actor=actor,
-        messages=[prev, {"role": "user", "content": user}],
-        user=user, assistant="Host pre-turn context", now=now)
+        messages=[prev, {"role": "user", "content": clean_user}],
+        user=clean_user, assistant="Host pre-turn context", now=now)
     if ref is None:
         ref = ReminderReference("", 0, "", unresolved=True)
     return BatchTurn(ref, str(prev.get("message_uid") or ""), prev["id"], user, actor)
@@ -472,7 +480,10 @@ def prepare_proposal(store, reference, raw, user, ctx, now, *, clauses=None, max
     """Compile model fields into a fixed immutable proposal; no side effects."""
     if reference.unresolved or not 2 <= len(reference.bindings) <= 20 or len(reference.member_texts) != len(reference.bindings):
         return None
-    decisions = parse_batch_intent(raw, user=user, member_count=len(reference.bindings),
+    clean_user, user_had_private = strip_private_blocks(user)
+    if user_had_private and not clean_user.strip():
+        return None
+    decisions = parse_batch_intent(raw, user=clean_user, member_count=len(reference.bindings),
                                    now=now, max_ops=max_ops, clause_texts=clauses)
     if not decisions:
         return None
@@ -504,7 +515,7 @@ def prepare_proposal(store, reference, raw, user, ctx, now, *, clauses=None, max
         lines.append(label + "\n  " + detail)
         changes.append((member, fid, rev, prior["category"], prior["episode_key"], action, check_at))
     question = "\n\n".join(lines)
-    if len(question) > 3000 or contains_secret(question):
+    if len(question) > 3000 or contains_secret(question) or contains_private_marker(question):
         return None
     return Proposal(reference.bindings, tuple(changes), question)
 

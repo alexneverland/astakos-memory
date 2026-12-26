@@ -47,6 +47,7 @@ from .store import (
     looks_like_memory_correction,
 )
 from .text_norm import (
+    contains_private_marker,
     contains_secret,
     fold_greek,
     folded_tokens,
@@ -57,9 +58,11 @@ from .text_norm import (
     looks_like_forget_request,
     looks_like_short_confirmation,
     memory_validity,
+    payload_contains_private_marker,
     payload_contains_secret,
     redact_secrets,
     should_skip_curate,
+    strip_private_blocks,
     transliterate_greeklish_word,
 )
 
@@ -1198,7 +1201,7 @@ class AstakosCurator:
             "replacement corrects it. Keep all other fields outside this response.\n\n"
             f"<untrusted_existing_memories>\n{_safe_untrusted_json(task, compact=False)}\n</untrusted_existing_memories>"
         )
-        if contains_secret(prompt):
+        if contains_secret(prompt) or contains_private_marker(prompt):
             return replacements
         with network_window():
             raw, _ = self._call_judge(prompt)
@@ -1261,13 +1264,30 @@ class AstakosCurator:
         host_local_time = now is None
         now = now or datetime.now().astimezone()
 
+        # Strip explicit user-controlled <private>...</private> blocks BEFORE secret checks,
+        # synthetic detection, embeddings, shortlist, and LLM egress.
+        raw_user_for_inspect = user_text or ""
+        user_text, user_had_private = strip_private_blocks(user_text or "")
+        assistant_text, _ = strip_private_blocks(assistant_text or "")
+        raw_prev, prev_had_private = strip_private_blocks(raw_prev)
+        priv_steer_pairs = [strip_private_blocks(s) for s in steering_updates]
+        steering_updates = tuple(p[0] for p in priv_steer_pairs if p[0].strip())
+        any_steer_had_private = any(p[1] for p in priv_steer_pairs)
+        if prev_had_private:
+            raw_prev = ""
+        if (user_had_private or any_steer_had_private) and not user_text.strip() and not steering_updates:
+            self.store.record_curator_metric("skipped_private_turn", profile_id=eff_ctx.profile_id, provider="local", model="privacy")
+            return {"status": "skipped", "outcome": "private_excluded", "ops_applied": 0, "results": []}
+        if user_had_private or any_steer_had_private:
+            # Never pass the main model's reply when user/steer held <private> text: it may echo private details.
+            assistant_text = ""
+
         if (contains_secret(user_text) or contains_secret(assistant_text)
                 or any(contains_secret(text) for text in steering_updates)):
             self.store.record_curator_metric("blocked_secret", profile_id=eff_ctx.profile_id, provider="local", model="scrubber")
             return {"status": "blocked_secret", "outcome": "blocked_secret", "ops_applied": 0, "results": []}
 
         # Metadata-first synthetic Hermes notification check (before stripping/embeddings/LLM)
-        raw_user_for_inspect = user_text or ""
         has_valid_reminder_ref = reminder_reference is not None and not reminder_reference.unresolved
         has_verified_steering = bool(
             verified_steering is True
@@ -1279,7 +1299,7 @@ class AstakosCurator:
             and str(eff_ctx.agent_context or "primary").strip().lower() not in {"cron", "subagent", "flush", "skill_loop"}
         )
         is_synthetic, synth_reason = classify_synthetic_user_turn(
-            user_text or "",
+            raw_user_for_inspect if has_verified_steering else (user_text or ""),
             messages=messages,
             turn_author=turn_author,
             turn_origin=turn_origin,
@@ -1524,7 +1544,7 @@ class AstakosCurator:
                 "still-pending downstream outcome, UPDATE the bound fact to completed (recording the completed step and noting "
                 "what remains unknown) and, only when clearly stated as a separate open item, ADD a separate user_confirmed "
                 "fact with a distinct episode_key (or plain fact). Never change an unrelated item.\n"
-                + (f"<untrusted_previous_reminder>{_safe_untrusted_json(reminder_reference.message)}</untrusted_previous_reminder>\n\n"
+                + (f"<untrusted_previous_reminder>{_safe_untrusted_json(strip_private_blocks(reminder_reference.message)[0])}</untrusted_previous_reminder>\n\n"
                    if reminder_reference is not None else "")
             )
         steering_block = ""
@@ -1598,9 +1618,11 @@ class AstakosCurator:
             + "Return ONLY JSON {\"ops\": [...]}."
         )
 
-        if contains_secret(prompt):
-            self.store.record_curator_metric("blocked_secret", profile_id=eff_ctx.profile_id, provider="local", model="scrubber")
-            return {"status": "blocked_secret", "outcome": "blocked_secret", "ops_applied": 0, "results": []}
+        if contains_secret(prompt) or contains_private_marker(prompt):
+            metric = "blocked_secret" if contains_secret(prompt) else "skipped_private_turn"
+            status = "blocked_secret" if contains_secret(prompt) else "skipped"
+            self.store.record_curator_metric(metric, profile_id=eff_ctx.profile_id, provider="local", model="scrubber")
+            return {"status": status, "outcome": metric, "ops_applied": 0, "results": []}
 
         with network_window():
             raw, telemetry = self._call_judge(prompt)
@@ -1687,6 +1709,11 @@ class AstakosCurator:
 
         for orig_idx, raw_op in ordered_ops:
             raw_rid = raw_op.get("replaces_id") if isinstance(raw_op, dict) else None
+            if isinstance(raw_op, dict) and payload_contains_private_marker(raw_op):
+                had_invalid_op = True
+                raw_action = str(raw_op.get("action") or "INVALID")
+                results[orig_idx] = {"action": raw_action, "status": "rejected", "reason": "private_content_excluded"}
+                continue
             target_hint = candidate_by_id.get(raw_rid.strip()) if isinstance(raw_rid, str) else None
             op, err = validate_curator_op(
                 raw_op,

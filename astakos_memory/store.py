@@ -36,6 +36,7 @@ from .embedder import Embedder
 from .followup import FOLLOWUP_COMPLETED, FOLLOWUP_RESOLVED, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
     build_phonetic_vocab_from_texts,
+    contains_private_marker,
     contains_secret,
     extract_comparison_signals,
     extract_strong_ids,
@@ -45,6 +46,7 @@ from .text_norm import (
     is_greeklish_query,
     memory_validity,
     normalize_greeklish_query,
+    payload_contains_private_marker,
     payload_contains_secret,
 )
 from .document import KEY as DOCUMENT_KEY, document_slot, document_slot_reserved, has_document, project_document, validate_code_query, validate_document
@@ -706,7 +708,7 @@ def _normalize_relationships(
         if not isinstance(item, dict):
             counts["rejected_shape"] += 1
             continue
-        if payload_contains_secret(item):
+        if payload_contains_secret(item) or payload_contains_private_marker(item):
             counts["rejected_secret"] += 1
             continue
         if set(item) - {
@@ -1444,7 +1446,7 @@ class AstakosStore:
         ts: Optional[str] = None,
     ) -> None:
         safe_reason = str(reason or "")[:200]
-        if contains_secret(safe_reason):
+        if contains_secret(safe_reason) or contains_private_marker(safe_reason):
             safe_reason = "redacted_reason"
         conn.execute(
             "INSERT INTO curator_log (ts, profile_id, session_id, action, target_id, slot_key, reason, source) "
@@ -1700,6 +1702,11 @@ class AstakosStore:
             return {"status": "rejected", "reason": "reserved_learned_lesson"}
         if "migration_batch_id" in struct_val and source != "migration":
             return {"status": "rejected", "reason": "reserved_migration_provenance"}
+        if contains_private_marker(clean) or contains_private_marker(domain) or payload_contains_private_marker({
+            "entity": entity, "attribute": attribute, "slot_key": slot_key, "struct": struct_val,
+            "aliases": list(aliases), "relationships": relationships,
+        }):
+            return {"status": "rejected", "reason": "private_content_excluded"}
         if contains_secret(clean) or payload_contains_secret({"entity": entity, "attribute": attribute, "slot_key": slot_key, "struct": struct_val, "aliases": list(aliases)}):
             self._write_tx(
                 "log_secret_add",
@@ -2046,6 +2053,8 @@ class AstakosStore:
             has_evidence = False
         if not has_evidence:
             return {"status": "rejected", "reason": "relationship_enrichment_requires_evidence"}
+        if payload_contains_private_marker(relationships) or payload_contains_private_marker(evidence):
+            return {"status": "rejected", "reason": "private_content_excluded"}
         now_iso = _utc_now(now)
 
         def write(conn):
@@ -2183,6 +2192,11 @@ class AstakosStore:
             verification_state = "uncertain"
         elif source == "tool" and is_reserved_lesson_write(attribute, slot_key):
             return {"status": "rejected", "reason": "reserved_learned_lesson"}
+        if contains_private_marker(clean) or contains_private_marker(domain) or payload_contains_private_marker({
+            "entity": entity, "attribute": attribute, "slot_key": slot_key, "struct": struct_val,
+            "aliases": list(aliases), "relationships": relationships,
+        }):
+            return {"status": "rejected", "reason": "private_content_excluded"}
         if contains_secret(clean) or payload_contains_secret({"entity": entity, "attribute": attribute, "slot_key": slot_key, "struct": struct_val, "aliases": list(aliases)}):
             self._write_tx(
                 "log_secret_upd",
@@ -2911,6 +2925,8 @@ class AstakosStore:
             clean = " ".join(str(item.get("content") or "").split())
             if not clean:
                 return {"status": "rejected", "reason": "empty_replacement_content"}
+            if contains_private_marker(clean) or payload_contains_private_marker(item):
+                return {"status": "rejected", "reason": "private_content_excluded"}
             if contains_secret(clean) or payload_contains_secret({k: v for k, v in item.items() if k != "relationships"}):
                 self._write_tx(
                     "log_secret_split",
@@ -3142,6 +3158,11 @@ class AstakosStore:
         clean = " ".join((content or "").split())
         if not clean:
             return {"status": "rejected", "reason": "empty_content"}
+        if contains_private_marker(clean) or payload_contains_private_marker({
+            "entity": entity, "attribute": attribute, "slot_key": slot_key, "domain": domain,
+            "aliases": aliases, "structured_value": structured_value, "relationships": relationships,
+        }):
+            return {"status": "rejected", "reason": "private_content_excluded"}
         if contains_secret(clean) or payload_contains_secret({
             "entity": entity, "attribute": attribute, "slot_key": slot_key, "domain": domain,
             "aliases": aliases, "structured_value": structured_value,
