@@ -78,6 +78,7 @@ class SqliteEmbeddingsCache:
         self.max_l2 = max(256, int(max_l2))
         self._lock = threading.Lock()
         self._l1: OrderedDict[str, Tuple[int, np.ndarray]] = OrderedDict()
+        self._l1_specs: set[Tuple[str, int]] = set()
         self._l1_hits = 0
         self._l2_hits = 0
         self._misses = 0
@@ -163,6 +164,7 @@ class SqliteEmbeddingsCache:
                         pass
                     with self._lock:
                         self._l1_put(key, dim, arr)
+                        self._l1_specs.add((str(model), int(dim)))
                         self._l2_hits += 1
                     return arr
         except Exception:
@@ -187,6 +189,7 @@ class SqliteEmbeddingsCache:
                 norm_vec = _l2_normalize(vec, expected_dim=dim)
                 key = self.make_key(model, dim, role, text)
                 self._l1_put(key, dim, norm_vec)
+                self._l1_specs.add((str(model), int(dim)))
                 rows.append((key, model, role, int(dim), norm_vec.tobytes(), now_iso, now_ts))
         if not rows:
             return
@@ -221,6 +224,7 @@ class SqliteEmbeddingsCache:
     def clear_l1(self) -> None:
         with self._lock:
             self._l1.clear()
+            self._l1_specs.clear()
 
     def checkpoint_wal(self) -> Dict[str, int]:
         if self._closed or not self.db_path.exists():
@@ -241,14 +245,38 @@ class SqliteEmbeddingsCache:
     def delete_texts(self, items: Sequence[Tuple[str, int, str]]) -> Dict[str, Any]:
         if self._closed or not items:
             return {"deleted_rows": 0, "l1_removed": 0, "wal_checkpoint": None}
+        specs: set[Tuple[str, int]] = set()
+        texts: List[str] = []
+        seen_texts: set[str] = set()
+        for model, dim, text in items:
+            specs.add((str(model), int(dim)))
+            clean_text = str(text)
+            if clean_text and clean_text not in seen_texts:
+                seen_texts.add(clean_text)
+                texts.append(clean_text)
+        with self._lock:
+            specs.update(self._l1_specs)
+        conn = None
+        if self.db_path.exists():
+            try:
+                conn = self._connect()
+                for row in conn.execute("SELECT DISTINCT model, dim FROM embeddings_cache").fetchall():
+                    specs.add((str(row[0]), int(row[1])))
+            except Exception:
+                pass
+            finally:
+                if conn is not None:
+                    conn.close()
+                    conn = None
         keys: List[str] = []
         seen: set[str] = set()
-        for model, dim, text in items:
-            for role in ("document", "query"):
-                key = self.make_key(str(model), int(dim), role, str(text))
-                if key not in seen:
-                    seen.add(key)
-                    keys.append(key)
+        for spec_model, spec_dim in specs:
+            for text in texts:
+                for role in ("document", "query"):
+                    key = self.make_key(spec_model, spec_dim, role, text)
+                    if key not in seen:
+                        seen.add(key)
+                        keys.append(key)
         l1_removed = 0
         with self._lock:
             for key in keys:
@@ -256,7 +284,6 @@ class SqliteEmbeddingsCache:
                     l1_removed += 1
         deleted_rows = 0
         if self.db_path.exists() and keys:
-            conn = None
             try:
                 conn = self._connect()
                 conn.execute("BEGIN IMMEDIATE")
@@ -284,6 +311,7 @@ class SqliteEmbeddingsCache:
             return {"cleared_rows": 0, "wal_checkpoint": None}
         with self._lock:
             self._l1.clear()
+            self._l1_specs.clear()
         cleared_rows = 0
         if self.db_path.exists():
             conn = None
@@ -333,6 +361,7 @@ class SqliteEmbeddingsCache:
         with self._lock:
             self._closed = True
             self._l1.clear()
+            self._l1_specs.clear()
 
 
 class FastEmbedMultilingualEmbedder:

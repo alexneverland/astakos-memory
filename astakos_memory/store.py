@@ -3997,13 +3997,13 @@ class AstakosStore:
         conn.execute(f"DELETE FROM facts WHERE id IN ({ph})", tuple(ids))
         conn.execute("INSERT INTO facts_fts(facts_fts) VALUES('optimize')")
 
-        # Only purge embedding cache keys whose exact (content, embed_model) is no longer
-        # referenced by any remaining fact row in astakos_memory.db.
+        # Only purge embedding cache keys whose exact content is no longer
+        # referenced by any remaining fact row in astakos_memory.db (across all models).
         unreferenced_embed_items: List[Tuple[str, int, str]] = []
         for model, dim, content in embed_candidates:
             still_used = conn.execute(
-                "SELECT 1 FROM facts WHERE content = ? AND embed_model = ? LIMIT 1",
-                (content, model),
+                "SELECT 1 FROM facts WHERE content = ? LIMIT 1",
+                (content,),
             ).fetchone()
             if still_used is None:
                 unreferenced_embed_items.append((model, dim, content))

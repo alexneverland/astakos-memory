@@ -521,36 +521,88 @@ class LifecycleRevocationErasureTests(unittest.TestCase):
         f = vec_store.add_fact("Helios runs on port 9090.", ctx=self.ctx_owner, visibility="user_private", now=self.now)
         fid = f["id"]
         with vec_store._lock:
-            self.assertIsNotNone(
-                vec_store._conn.execute("SELECT 1 FROM facts_vec WHERE fact_id = ?", (fid,)).fetchone(),
-                "expected row in facts_vec immediately after add_fact",
-            )
+            self.assertIn(fid, [r[0] for r in vec_store._conn.execute("SELECT fact_id FROM facts_vec").fetchall()])
+        hits_add, _ = vec_store.search_active("Helios 9090", ctx=self.ctx_owner, now=self.now)
+        self.assertIn(fid, [h["id"] for h in hits_add])
+
         self.assertEqual(vec_store.revoke_fact(fid, ctx=self.ctx_owner)["status"], "revoked")
         conn = sqlite3.connect(str(vec_db))
         try:
             backend = SqliteVecBackend()
             self.assertTrue(backend.is_available(conn))
-            self.assertIsNone(conn.execute("SELECT 1 FROM facts_vec WHERE fact_id = ?", (fid,)).fetchone())
+            self.assertNotIn(fid, [r[0] for r in conn.execute("SELECT fact_id FROM facts_vec").fetchall()])
         finally:
             conn.close()
+
         self.assertEqual(vec_store.restore_fact(fid, ctx=self.ctx_owner)["status"], "restored")
         with vec_store._lock:
-            all_ids = [r[0] for r in vec_store._conn.execute("SELECT fact_id FROM facts_vec").fetchall()]
-            hit_same_conn = vec_store._conn.execute("SELECT 1 FROM facts_vec WHERE fact_id = ?", (fid,)).fetchone()
+            same_conn_ids = [r[0] for r in vec_store._conn.execute("SELECT fact_id FROM facts_vec").fetchall()]
+            self.assertIn(fid, same_conn_ids)
         conn = sqlite3.connect(str(vec_db))
         try:
             backend = SqliteVecBackend()
             self.assertTrue(backend.is_available(conn))
-            hit_ext = conn.execute("SELECT 1 FROM facts_vec WHERE fact_id = ?", (fid,)).fetchone()
-            ext_all = [r[0] for r in conn.execute("SELECT fact_id FROM facts_vec").fetchall()]
-            self.assertIsNotNone(
-                hit_ext,
+            ext_ids = [r[0] for r in conn.execute("SELECT fact_id FROM facts_vec").fetchall()]
+            self.assertIn(
+                fid, ext_ids,
                 msg=f"facts_vec missing {fid} after restore (sqlite={sqlite3.sqlite_version}, "
                     f"sqlite_vec={getattr(sqlite_vec, '__version__', '?')}, "
-                    f"same_conn_hit={hit_same_conn}, same_conn_all={all_ids}, ext_all={ext_all})",
+                    f"same_conn_all={same_conn_ids}, ext_all={ext_ids})",
             )
         finally:
             conn.close()
+        hits_rest, _ = vec_store.search_active("Helios 9090", ctx=self.ctx_owner, now=self.now)
+        self.assertIn(fid, [h["id"] for h in hits_rest])
+
+        self.assertEqual(vec_store.erase_fact(fid, ctx=self.ctx_owner, explicit_confirm=True)["status"], "erased")
+        conn = sqlite3.connect(str(vec_db))
+        try:
+            backend = SqliteVecBackend()
+            self.assertTrue(backend.is_available(conn))
+            self.assertNotIn(fid, [r[0] for r in conn.execute("SELECT fact_id FROM facts_vec").fetchall()])
+        finally:
+            conn.close()
+
+    def test_erase_clears_historical_model_cache_entries(self) -> None:
+        hist_cache_db = self.data_dir / "hist_cache.db"
+        hist_mem_db = self.data_dir / "hist_mem.db"
+        target_text = "HistoricalModelErasureSentinel4412"
+        other_text = "UnrelatedHistoricalSurvivor5523"
+
+        emb_a = _CachedHashEmbedder(hist_cache_db, dim=128, model_name="model-a")
+        store_a = AstakosStore(hist_mem_db, emb_a, profile_id=self.profile_id)
+        fa = store_a.add_fact(target_text, ctx=self.ctx_owner, visibility="user_private", now=self.now)
+        f_keep = store_a.add_fact(other_text, ctx=self.ctx_owner, visibility="user_private", now=self.now)
+        store_a.close()
+        emb_a.close()
+
+        emb_b = _CachedHashEmbedder(hist_cache_db, dim=64, model_name="model-b")
+        store_b = AstakosStore(hist_mem_db, emb_b, profile_id=self.profile_id)
+        self.addCleanup(store_b.close)
+        self.addCleanup(emb_b.close)
+        self.assertEqual(store_b.reindex(), 2)
+
+        key_a = SqliteEmbeddingsCache.make_key("model-a", 128, "document", target_text)
+        key_b = SqliteEmbeddingsCache.make_key("model-b", 64, "document", target_text)
+        key_keep_b = SqliteEmbeddingsCache.make_key("model-b", 64, "document", other_text)
+        cache_conn = sqlite3.connect(str(hist_cache_db))
+        try:
+            self.assertIsNotNone(cache_conn.execute("SELECT 1 FROM embeddings_cache WHERE key = ?", (key_a,)).fetchone())
+            self.assertIsNotNone(cache_conn.execute("SELECT 1 FROM embeddings_cache WHERE key = ?", (key_b,)).fetchone())
+        finally:
+            cache_conn.close()
+
+        er = store_b.erase_fact(fa["id"], ctx=self.ctx_owner, explicit_confirm=True, now=self.now)
+        self.assertEqual(er["status"], "erased")
+        self.assertEqual(er["cache_cleanup"]["status"], "cleaned")
+        cache_conn = sqlite3.connect(str(hist_cache_db))
+        try:
+            self.assertIsNone(cache_conn.execute("SELECT 1 FROM embeddings_cache WHERE key = ?", (key_a,)).fetchone())
+            self.assertIsNone(cache_conn.execute("SELECT 1 FROM embeddings_cache WHERE key = ?", (key_b,)).fetchone())
+            self.assertIsNotNone(cache_conn.execute("SELECT 1 FROM embeddings_cache WHERE key = ?", (key_keep_b,)).fetchone())
+        finally:
+            cache_conn.close()
+        self.assertIn(f_keep["id"], [r["id"] for r in store_b.list_active(ctx=self.ctx_owner)])
 
     def test_unauthorized_restore_does_not_reembed_private_content(self) -> None:
         fact = self.store.add_fact(
