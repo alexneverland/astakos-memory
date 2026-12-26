@@ -1912,9 +1912,10 @@ class AstakosCurator:
                     for entry in replacements:
                         prior_type = str(entry.get("memory_type") or "fact").strip().lower()
                         memory_type, until = memory_validity(
-                            entry["content"], prior_type, entry.get("valid_until"), now=now,
+                            entry["content"], prior_type, entry.get("valid_until"),
+                            now=(replay_observed_at if replay_observed_at is not None else now),
                             source_text=user_text, relation_type=str(entry.get("relation_type") or ""),
-                            host_local_time=host_local_time,
+                            host_local_time=(False if replay_observed_at is not None else host_local_time),
                             preserve_fact_type=(
                                 entry.get("verification_state") == "user_confirmed"
                                 and is_tracked_followup_fact(prior_type, entry.get("relation_type"), entry.get("structured_value"))

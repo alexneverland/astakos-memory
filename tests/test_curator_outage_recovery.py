@@ -1035,6 +1035,105 @@ class TestCuratorOutageRecovery(unittest.TestCase):
         self.assertEqual(old_sv["reason"], "stale_delayed_replay_newer_fact_exists")
         p.shutdown()
 
+    def test_delayed_replay_slot_conflict_respects_session_and_channel_scope(self) -> None:
+        """Codex P2 #5062911263: match full scoped slot identity (visibility, session, channel)."""
+        t0 = self.clock.now
+        t1 = t0 + timedelta(minutes=5)
+        t_replay = t0 + timedelta(minutes=15)
+        p = self._make_provider(lambda _s, _u: '{"ops": []}')
+
+        ctx_sess_b = AccessContext(
+            profile_id=p._ctx.profile_id, user_id="owner-1", session_id="sess-b",
+            gateway_session_key="agent:main:local:dm:owner-1", origin_channel="desktop", verified_channel="desktop",
+        )
+        ctx_sess_a = AccessContext(
+            profile_id=p._ctx.profile_id, user_id="owner-1", session_id="sess-a",
+            gateway_session_key="agent:main:local:dm:owner-1", origin_channel="desktop", verified_channel="desktop",
+        )
+        # Newer session-private fact in sess-b on slot draft.status
+        self.assertEqual(
+            p._store.add_fact(
+                "Session B draft ready",
+                ctx=ctx_sess_b, slot_key="draft.status", visibility="session",
+                memory_type="fact", verification_state="user_confirmed", now=t1,
+            )["status"],
+            "added",
+        )
+        # Older delayed session-private fact in sess-a on same slot -> must coexist
+        self.assertEqual(
+            p._store.add_fact(
+                "Session A draft started",
+                ctx=ctx_sess_a, slot_key="draft.status", visibility="session",
+                memory_type="fact", verification_state="user_confirmed",
+                now=t_replay, replay_observed_at=t0,
+            )["status"],
+            "added",
+        )
+        # Same-scope newer fact in sess-b -> must still reject older replay
+        same_scope_rej = p._store.add_fact(
+            "Session B old draft",
+            ctx=ctx_sess_b, slot_key="draft.status", visibility="session",
+            memory_type="fact", verification_state="user_confirmed",
+            now=t_replay, replay_observed_at=t0,
+        )
+        self.assertEqual(same_scope_rej["status"], "rejected")
+        self.assertEqual(same_scope_rej["reason"], "stale_delayed_replay_slot")
+
+        # Distinct applicable_channel values must not collide either
+        ctx_tg = AccessContext(
+            profile_id=p._ctx.profile_id, user_id="owner-1", session_id="sess-1",
+            gateway_session_key="agent:main:telegram:dm:owner-1", origin_channel="telegram", verified_channel="telegram",
+        )
+        self.assertEqual(
+            p._store.add_fact(
+                "Telegram alert mode enabled",
+                ctx=ctx_tg, slot_key="ui.alert_mode", visibility="user_private",
+                applicable_channel="telegram", memory_type="fact",
+                verification_state="user_confirmed", now=t1,
+            )["status"],
+            "added",
+        )
+        self.assertEqual(
+            p._store.add_fact(
+                "Desktop alert mode quiet",
+                ctx=p._ctx, slot_key="ui.alert_mode", visibility="user_private",
+                applicable_channel="desktop", memory_type="fact",
+                verification_state="user_confirmed", now=t_replay, replay_observed_at=t0,
+            )["status"],
+            "added",
+        )
+        p.shutdown()
+
+    def test_delayed_replay_infers_relative_expiry_from_observed_at(self) -> None:
+        """Codex P2 #5062911267: relative expiry uses observation time, not recovery time."""
+        t_obs = datetime(2026, 12, 26, 10, 0, tzinfo=timezone.utc)
+        t_replay = datetime(2026, 12, 28, 10, 0, tzinfo=timezone.utc)
+        p = self._make_provider(lambda _s, _u: '{"ops": []}')
+
+        res = p._store.add_fact(
+            "I am at home today",
+            ctx=p._ctx, memory_type="temporary_state",
+            verification_state="user_confirmed",
+            now=t_replay, replay_observed_at=t_obs,
+        )
+        self.assertEqual(res["status"], "rejected")
+        self.assertEqual(res["reason"], "delayed_replay_expired_fact")
+        self.assertEqual(len(p._store.list_active(ctx=p._ctx, now=t_replay)), 0)
+
+        # Same observation replayed while still valid (same day) succeeds and keeps Dec 27 expiry
+        t_same_day = datetime(2026, 12, 26, 14, 0, tzinfo=timezone.utc)
+        ok_res = p._store.add_fact(
+            "I am at home today",
+            ctx=p._ctx, memory_type="temporary_state",
+            verification_state="user_confirmed",
+            now=t_same_day, replay_observed_at=t_obs,
+        )
+        self.assertEqual(ok_res["status"], "added")
+        active = p._store.list_active(ctx=p._ctx, now=t_same_day)
+        self.assertEqual(len(active), 1)
+        self.assertTrue(str(active[0]["valid_until"]).startswith("2026-12-27"))
+        p.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1765,14 +1765,23 @@ class AstakosStore:
         profile_id: str,
         owner_user_id: str,
         slot_key: str,
+        visibility: str,
+        session_id: str,
+        applicable_channel: Optional[str],
         replay_obs_dt: datetime,
     ) -> bool:
         if not slot_key:
             return False
+        norm_vis = normalize_visibility(visibility)
+        eff_sid = session_id if norm_vis == "session" else ""
+        eff_ch = (applicable_channel or "").strip().lower()
         rows = conn.execute(
             "SELECT id, observed_at, updated_at, valid_from, created_at FROM facts "
-            "WHERE profile_id = ? AND owner_user_id = ? AND slot_key = ?",
-            (profile_id, owner_user_id, slot_key),
+            "WHERE profile_id = ? AND owner_user_id = ? AND slot_key = ? "
+            "AND visibility = ? "
+            "AND (CASE WHEN visibility = 'session' THEN session_id ELSE '' END) = ? "
+            "AND COALESCE(applicable_channel, '') = ?",
+            (profile_id, owner_user_id, slot_key, norm_vis, eff_sid, eff_ch),
         ).fetchall()
         for r in rows:
             ts = self._fact_latest_ts(r, conn)
@@ -1928,7 +1937,10 @@ class AstakosStore:
         try:
             if document is None:
                 mtype, valid_until = memory_validity(
-                    clean, mtype, valid_until, now=now, relation_type=relation_type, host_local_time=host_local_time,
+                    clean, mtype, valid_until,
+                    now=(replay_observed_at if replay_observed_at is not None else now),
+                    relation_type=relation_type,
+                    host_local_time=(False if replay_observed_at is not None else host_local_time),
                     preserve_fact_type=verification_state == "user_confirmed" and is_tracked_followup_fact(mtype, relation_type, struct_val),
                     preserve_pending_lifecycle=verification_state == "user_confirmed" and is_pending_tracked_followup(mtype, relation_type, struct_val),
                 )
@@ -1990,6 +2002,9 @@ class AstakosStore:
                     profile_id=eff_ctx.profile_id,
                     owner_user_id=eff_owner,
                     slot_key=slot_key,
+                    visibility=vis,
+                    session_id=eff_sid,
+                    applicable_channel=app_ch,
                     replay_obs_dt=replay_obs_dt,
                 ):
                     return {"status": "rejected", "reason": "stale_delayed_replay_slot"}
@@ -2612,6 +2627,9 @@ class AstakosStore:
                     profile_id=eff_ctx.profile_id,
                     owner_user_id=str(target.get("owner_user_id") or eff_ctx.user_id),
                     slot_key=slot_key,
+                    visibility=normalize_visibility(target.get("visibility"), target.get("scope")),
+                    session_id=str(target.get("session_id") or ""),
+                    applicable_channel=target.get("applicable_channel"),
                     replay_obs_dt=replay_obs_dt,
                 ):
                     return {"status": "rejected", "reason": "stale_delayed_replay_slot"}
@@ -2731,8 +2749,10 @@ class AstakosStore:
                     eff_mtype, eff_until = "fact", None
                 else:
                     eff_mtype, eff_until = memory_validity(
-                        clean, eff_mtype, valid_until, now=now, relation_type=eff_relation,
-                        host_local_time=host_local_time,
+                        clean, eff_mtype, valid_until,
+                        now=(replay_observed_at if replay_observed_at is not None else now),
+                        relation_type=eff_relation,
+                        host_local_time=(False if replay_observed_at is not None else host_local_time),
                         preserve_fact_type=not old_episode and vstate == "user_confirmed"
                         and is_tracked_followup_fact(eff_mtype, eff_relation, eff_struct),
                         preserve_pending_lifecycle=not old_episode and vstate == "user_confirmed"
@@ -2775,6 +2795,8 @@ class AstakosStore:
                     eff_until = _earliest_expiry(eff_until, primary["valid_until"])
             except (ValueError, TypeError, OverflowError):
                 return {"status": "rejected", "reason": "invalid_valid_until"}
+            if replay_obs_dt is not None and eff_until is not None and not _expiry_is_current(eff_until, now_iso):
+                return {"status": "rejected", "reason": "delayed_replay_expired_fact"}
             if replay_obs_dt is not None and is_pending_tracked_followup(eff_mtype, eff_relation, eff_struct):
                 overdue, ov_reason = is_delayed_followup_overdue(
                     eff_struct,
@@ -3313,8 +3335,9 @@ class AstakosStore:
                 try:
                     child_type, child_until = memory_validity(
                         clean, requested_type, item.get("valid_until"),
-                        now=now, relation_type=str(item.get("relation_type", parent["relation_type"]) or ""),
-                        host_local_time=host_local_time,
+                        now=(replay_observed_at if replay_observed_at is not None else now),
+                        relation_type=str(item.get("relation_type", parent["relation_type"]) or ""),
+                        host_local_time=(False if replay_observed_at is not None else host_local_time),
                     )
                     term_limits.append((child_type, _earliest_expiry(child_until, parent["valid_until"]), child_vis, child_channel))
                 except (ValueError, TypeError, OverflowError):
