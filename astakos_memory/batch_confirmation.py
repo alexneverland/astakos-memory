@@ -384,7 +384,7 @@ def capture_batch_turn(home, ctx, actor, user, now=None):
         if (not event.reply_to_is_own_message or not clean_evidence.strip() or len(evidence) > 4000
                 or contains_secret(evidence) or contains_secret(user)):
             ref = ReminderReference("", 0, "", unresolved=True)
-        return BatchTurn(ref, "", 0, user, actor, (_host_message_id(), reply_id, body), clean_evidence)
+        return BatchTurn(ref, "", 0, user, actor, (_host_message_id(), reply_id, body), evidence)
     viewer_event = _viewer_telegram_event(ctx, actor) if event is None else None
     rows = _rows(home, ctx)
     if rows is None or ((_host_message_id() or _viewer_turn_active()) and event is None and viewer_event is None):
@@ -483,11 +483,21 @@ def prepare_proposal(store, reference, raw, user, ctx, now, *, clauses=None, max
     clean_user, user_had_private = strip_private_blocks(user)
     if user_had_private and not clean_user.strip():
         return None
+    clean_clauses = None
+    if clauses is not None:
+        clean_clauses = {}
+        for member, clause_text in clauses.items():
+            cleaned_c, c_priv = strip_private_blocks(clause_text)
+            if c_priv and not cleaned_c.strip():
+                continue
+            clean_clauses[member] = cleaned_c
+        if not clean_clauses:
+            return None
     decisions = parse_batch_intent(raw, user=clean_user, member_count=len(reference.bindings),
-                                   now=now, max_ops=max_ops, clause_texts=clauses)
+                                   now=now, max_ops=max_ops, clause_texts=clean_clauses)
     if not decisions:
         return None
-    if clauses is not None and set(decisions) != set(clauses):
+    if clean_clauses is not None and set(decisions) != set(clean_clauses):
         return None
     facts = verified_batch_facts(store, reference, ctx, now)
     if facts is None:

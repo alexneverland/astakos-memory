@@ -511,6 +511,71 @@ class PrivateExclusionTests(unittest.TestCase):
         res = capture_batch_turn(self.tmp, tg._turn_ctx(), "tg-actor", "<private>SyntheticPrivateBatch</private>")
         self.assertTrue(res is None or res.reference.unresolved)
 
+    def test_mixed_native_reply_preserves_identity_and_batch_clauses_sanitized(self) -> None:
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from astakos_memory.batch_confirmation import prepare_proposal, recheck_batch_turn
+        from astakos_memory.reminder_context import ReminderReference
+
+        tg = self._start_provider(
+            platform="telegram",
+            gsk="agent:main:telegram:dm:tg-actor",
+            actor="tg-actor",
+            session_id="s-tg-native",
+        )
+        ctx = tg._turn_ctx()
+        mixed_text = "<private>sensitive detail</private> Mark done"
+        event = SimpleNamespace(
+            reply_to_message_id="777",
+            reply_to_text="Reminder text",
+            reply_to_is_own_message=True,
+            text=mixed_text,
+        )
+        fake_ref = ReminderReference("f1", 1, "Reminder text")
+        with (
+            patch("astakos_memory.batch_confirmation.host_dm_matches", return_value=True),
+            patch("astakos_memory.batch_confirmation.owner_link_matches", return_value=True),
+            patch("astakos_memory.batch_confirmation._native_event", return_value=event),
+            patch("astakos_memory.batch_confirmation._host_message_id", return_value="888"),
+            patch("astakos_memory.batch_confirmation.resolve_reminder_reference", return_value=fake_ref),
+        ):
+            turn = capture_batch_turn(self.tmp, ctx, "tg-actor", mixed_text)
+        self.assertIsNotNone(turn)
+        self.assertEqual(turn.evidence, mixed_text)
+        self.assertFalse(turn.reference.unresolved)
+        uid = "a" * 32
+        with (
+            patch("astakos_memory.batch_confirmation.host_dm_matches", return_value=True),
+            patch("astakos_memory.batch_confirmation.owner_link_matches", return_value=True),
+            patch("astakos_memory.batch_confirmation._native_event", return_value=event),
+            patch("astakos_memory.batch_confirmation._host_message_id", return_value="888"),
+            patch("astakos_memory.batch_confirmation._rows", return_value=[{"platform_message_id": "888", "message_uid": uid}]),
+            patch("astakos_memory.batch_confirmation.resolve_reminder_reference", return_value=fake_ref),
+        ):
+            self.assertEqual(recheck_batch_turn(self.tmp, ctx, turn), uid)
+
+        # Direct prepare_proposal strips private markers from supplied numbered clauses
+        now = datetime.now(timezone.utc)
+        ref2 = ReminderReference("f1", 1, "batch", additional_facts=(("f2", 1),), member_texts=("item1", "item2"))
+        captured = {}
+        def _fake_parse(raw, *, user, member_count, now, max_ops, clause_texts):
+            captured["user"] = user
+            captured["clauses"] = clause_texts
+            return None
+        with patch("astakos_memory.batch_confirmation.parse_batch_intent", side_effect=_fake_parse):
+            prepare_proposal(
+                tg._store,
+                ref2,
+                json.dumps({"decisions": []}),
+                "#1: <private>complete equipment check</private>\n#2: cancel lights",
+                ctx,
+                now,
+                clauses={1: "<private>complete equipment check</private>", 2: "cancel lights"},
+            )
+        self.assertNotIn("equipment check", captured["user"])
+        self.assertNotIn(1, captured["clauses"])
+        self.assertEqual(captured["clauses"], {2: "cancel lights"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1302,7 +1302,10 @@ class AstakosMemoryProvider(MemoryProvider):
             raw = json.dumps(args, ensure_ascii=False, allow_nan=False)
         except (ValueError, TypeError, RecursionError):
             return rejected("invalid_batch_proposal")
-        user = slot.batch_correction if slot.batch_correction is not None else (turn.evidence or turn.user)
+        raw_batch_user = slot.batch_correction if slot.batch_correction is not None else (turn.evidence or turn.user)
+        user, batch_had_private = strip_private_blocks(raw_batch_user)
+        if batch_had_private and not user.strip():
+            return rejected("private_content_excluded")
         titles = {}
         for fid, rev in turn.reference.bindings:
             fact = self._store._active_fact_by_id(fid, ctx, now=now)
