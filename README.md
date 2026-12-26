@@ -6,7 +6,7 @@ Local retrieval. Structured facts. Memory that can evolve.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB.svg)](pyproject.toml)
-[![Status: Release Candidate](https://img.shields.io/badge/status-0.2.0--rc.6-orange.svg)](CHANGELOG.md)
+[![Status: Release Candidate](https://img.shields.io/badge/status-0.2.0--rc.7-orange.svg)](CHANGELOG.md)
 [![Hermes Plugin](https://img.shields.io/badge/Hermes_Agent-Community_Plugin-6f42c1.svg)](docs/INSTALLATION.md)
 
 A multilingual, privacy-aware long-term `MemoryProvider` plugin for **Hermes Agent**. Astakos Memory replaces raw conversation dumps with **curated atomic knowledge**, **temporal version chains**, **structured one-hop entity relationships**, and **local hybrid lexical + semantic retrieval** tuned for Greek, Greeklish, English, and mixed-language workflows.
@@ -21,7 +21,7 @@ Astakos Memory is also the knowledge layer for [Astakos Follow-up Bridge](https:
 
 Memory works independently; the Bridge is optional. Both projects are independent community pre-releases, not official Hermes Marketplace listings.
 
-- [Latest pre-release](https://github.com/alexneverland/astakos-memory/releases/tag/v0.2.0-rc.6)
+- [Latest pre-release](https://github.com/alexneverland/astakos-memory/releases/tag/v0.2.0-rc.7)
 - [Install and configure](docs/INSTALLATION.md)
 - [Privacy and security](docs/PRIVACY-AND-SECURITY.md)
 
@@ -159,6 +159,7 @@ First-turn memory injection runs **entirely locally** with zero LLM calls:
 
 - **Python**: `>=3.11, <3.15` (CI verified on Python 3.11–3.12)
 - **Hermes Agent**: External `MemoryProvider` contract (`plugins/memory`, `agent/memory_provider.py`, `agent/memory_manager.py`, `agent/auxiliary_client.py`); compatible with Hermes workspaces exposing `MemoryProvider` and `MemoryManager`.
+- **Paired Astakos Ecosystem**: Tested with Astakos Follow-up Bridge `v0.1.0-rc.4` and compatible with Astakos Memory Explorer `v1.0.0-rc.2` (Schema v3 unchanged, 9 tools unchanged).
 - **Dependencies**: `numpy>=1.26.0,<3`, `fastembed>=0.5.0,<1`; optional `sqlite-vec>=0.1.6`.
 - **Disk & RAM**: ~1.1 GB disk space for the cached `paraphrase-multilingual-mpnet-base-v2` ONNX model; ~600–900 MB RSS when ONNX Runtime loads the 768-dim encoder.
 - **Offline Usage**: Works completely offline on reads once the ONNX model is cached (`local_files_only: true`).
@@ -170,7 +171,7 @@ First-turn memory injection runs **entirely locally** with zero LLM calls:
 1. Start from the released source and follow the [installation prerequisites](docs/INSTALLATION.md). Use the actual Hermes Python environment; the standalone source installer copies plugin files but does not install dependencies.
 
    ```bash
-   git clone --branch v0.2.0-rc.6 https://github.com/alexneverland/astakos-memory.git
+   git clone --branch v0.2.0-rc.7 https://github.com/alexneverland/astakos-memory.git
    cd astakos-memory
    ```
 
