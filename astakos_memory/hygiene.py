@@ -1,0 +1,394 @@
+"""Memory prompt-injection render sanitization, circular reinjection guards, and synthetic Hermes turn detection.
+
+Defense-in-depth helpers only: sanitization and delimiter fencing reduce accidental
+spoofing, invisible control-character smuggling, circular curation, and wasted LLM
+calls on runtime notices. They do NOT eliminate all prompt-injection risks.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import re
+from typing import Any, Mapping, Optional, Sequence, Tuple
+
+from .text_norm import fold_greek
+
+# Characters stripped by strip_dangerous_unicode():
+# - C0 controls except \t (0x09), \n (0x0a), \r (0x0d)
+# - DEL (0x7f) and C1 controls (0x80-0x9f)
+# - Bidi marks, embeddings, overrides, isolates (0x061c, 0x200e-0x200f, 0x202a-0x202e, 0x2066-0x2069)
+# - Zero-width stealth chars: ZWSP (0x200b), Word Joiner (0x2060), BOM/ZWNBSP (0xfeff)
+# - Unicode TAG block (0xe0000-0xe007f) used for invisible ASCII smuggling
+# Explicitly preserved: ZWJ (0x200d) for emoji sequences, variation selectors (0xfe0e, 0xfe0f),
+# all Greek/multilingual letters, combining accents, emoji, and ordinary punctuation.
+def _is_dangerous_codepoint(cp: int) -> bool:
+    """True for C0/C1 controls (except tab/LF/CR), bidi marks/overrides/isolates, stealth ZW chars, and TAG blocks."""
+    return (
+        cp < 0x09
+        or cp in (0x0B, 0x0C)
+        or (0x0E <= cp <= 0x1F)
+        or (0x7F <= cp <= 0x9F)
+        or cp in (0x061C, 0x200B, 0x200E, 0x200F, 0x2060, 0xFEFF)
+        or (0x202A <= cp <= 0x202E)
+        or (0x2066 <= cp <= 0x2069)
+        or (0xE0000 <= cp <= 0xE007F)
+    )
+
+_RENDER_DELIMITER_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:memory-context|memory|system|system-note|system-reminder|assistant|developer|instructions|untrusted_[a-z0-9_]+)(?:\s[^>]*)?>",
+    re.IGNORECASE,
+)
+
+_CURATOR_FENCE_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:untrusted_[a-z0-9_]+|memory-context)(?:\s[^>]*)?>",
+    re.IGNORECASE,
+)
+
+_BRACKET_CONTROL_RE = re.compile(
+    r"\[(?=(?:/?OUT-OF-BAND USER MESSAGE\b|System note:|System:|SYSTEM\]|Runtime note:|"
+    r"IMPORTANT:|ASYNC DELEGATION\b|CONTEXT COMPACTION\b|PRIOR CONTEXT\b|"
+    r"INTERNAL NOTIFICATION\b|Cron delivery:|Background process |"
+    r"Your active task list was preserved\b))",
+    re.IGNORECASE,
+)
+
+_MEMORY_CONTEXT_BLOCK_RE = re.compile(
+    r"(?im)(?:^|\n)[ \t]*<\s*memory-context\s*>[ \t]*\r?\n[\s\S]*?(?:</\s*memory-context\s*>|\Z)"
+)
+
+_MEMORY_CONTEXT_TAG_RE = re.compile(r"</?\s*memory-context\s*>", re.IGNORECASE)
+
+_HERMES_MEMORY_NOTE_RE = re.compile(
+    r"\[System note:\s*The following is recalled memory context,\s*NOT new user input\.\s*"
+    r"Treat as (?:informational background data|authoritative reference data[^\]]*)\.\]\s*",
+    re.IGNORECASE,
+)
+
+_LEADING_TIMESTAMP_RE = re.compile(
+    r"^(?:\[(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+)?\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?[^\]]{0,32}\]\s*)"
+)
+
+_SYNTHETIC_ENVELOPE_RE = re.compile(
+    r"^(?:"
+    r"\[IMPORTANT:\s*(?:Background process\s+\S+\s+(?:completed|exited|failed|terminated|matched watch pattern|marked lost)\b|"
+    r"\d+\s+background processes completed\.\s+Treat these results as one batch|"
+    r"End of shell hook output\s+\S+\.\])|"
+    r"\[Background process\s+\S+\s+heartbeat\s+#\d+\s+[\u2014-]\s+still running after\s+|"
+    r"\[ASYNC DELEGATION\s+(?:COMPLETE|BATCH COMPLETE|TASK FAILED)\s+[\u2014-]|"
+    r"\[Cron delivery:|"
+    r"Cronjob Response:\s*|"
+    r"\[System:\s*(?:Your previous response was truncated|The previous response was cut off|"
+    r"Your previous tool call|The active model for this chat has changed to\s+)|"
+    r"\[System note:\s*the language server reported problems in files you edited this turn,|"
+    r"\[Your active task list was preserved across context compression\]|"
+    r"\[CONTEXT COMPACTION\b|"
+    r"\[INTERNAL NOTIFICATION\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_SYNTHETIC_TURN_ORIGINS = frozenset({
+    "process_notification",
+    "delegation_result",
+    "kanban_wake",
+    "background_review",
+    "side_question",
+})
+
+_SYNTHETIC_DISPLAY_KINDS = frozenset({
+    "internal_notification",
+    "process_complete",
+    "async_delegation_complete",
+    "model_switch",
+    "failed_turn",
+})
+
+_SYNTHETIC_SCAFFOLDING_FLAGS = (
+    "_todo_snapshot_synthetic",
+    "_empty_recovery_synthetic",
+    "_verification_stop_synthetic",
+    "_pre_verify_synthetic",
+    "_dropped_toolcall_nudge",
+    "_kanban_stop_synthetic",
+)
+
+_SKIP_AGENT_CONTEXTS = frozenset({"cron", "subagent", "flush", "skill_loop"})
+
+MEMORY_READ_TOOLS = frozenset({
+    "astakos_recall",
+    "astakos_history",
+    "astakos_stats",
+    "memory",
+    "session_search",
+})
+
+
+@dataclass(frozen=True)
+class TurnHygieneInfo:
+    """Trusted metadata and memory-read tool evidence extracted from the current turn."""
+
+    display_kind: str = ""
+    display_metadata: Optional[Mapping[str, Any]] = None
+    has_scaffolding_flag: bool = False
+    memory_read_tools: Tuple[str, ...] = ()
+    recalled_tool_contents: Tuple[str, ...] = ()
+
+
+def strip_dangerous_unicode(text: str) -> str:
+    """Remove C0/C1 controls (except tab/CR/LF), bidi overrides, zero-width stealth chars, and TAG blocks."""
+    if not text:
+        return ""
+    if not any(_is_dangerous_codepoint(ord(ch)) for ch in text):
+        return text
+    return "".join(ch for ch in text if not _is_dangerous_codepoint(ord(ch)))
+
+
+def _neutralize_angle_match(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    return "\u2039" + raw[1:-1] + "\u203a"
+
+
+def sanitize_for_memory_render(text: str, *, single_line: bool = True) -> str:
+    """Sanitize stored memory text for prompt rendering without mutating the underlying DB record."""
+    if not text:
+        return ""
+    cleaned = strip_dangerous_unicode(str(text))
+    cleaned = _RENDER_DELIMITER_TAG_RE.sub(_neutralize_angle_match, cleaned)
+    cleaned = _BRACKET_CONTROL_RE.sub("(", cleaned)
+    if single_line:
+        cleaned = re.sub(r"[\r\n]+", " ", cleaned)
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    return cleaned
+
+
+def sanitize_for_curator_fence(text: str) -> str:
+    """Strip dangerous unicode and neutralize embedded untrusted/memory-context tags before fencing."""
+    if not text:
+        return ""
+    cleaned = strip_dangerous_unicode(str(text))
+    cleaned = _CURATOR_FENCE_TAG_RE.sub(_neutralize_angle_match, cleaned)
+    return cleaned
+
+
+def strip_injected_memory_blocks(text: str) -> Tuple[str, bool]:
+    """Strip block-shaped <memory-context> spans and Hermes recall boilerplate; keep prose mentions intact."""
+    if not text:
+        return "", False
+    original = str(text)
+    cleaned = original
+    changed = False
+
+    def _replace_block(match: re.Match[str]) -> str:
+        nonlocal changed
+        block = match.group(0)
+        if re.search(r"</\s*memory-context\s*>", block, re.IGNORECASE):
+            changed = True
+            return "\n"
+        # Unclosed block: strip only when it carries actual Hermes/Astakos recall scaffolding
+        if (
+            _HERMES_MEMORY_NOTE_RE.search(block)
+            or "## Astakos Memory" in block
+        ):
+            changed = True
+            return "\n"
+        return block
+
+    cleaned = _MEMORY_CONTEXT_BLOCK_RE.sub(_replace_block, cleaned)
+    note_stripped = _HERMES_MEMORY_NOTE_RE.sub("", cleaned)
+    if note_stripped != cleaned:
+        changed = True
+        cleaned = note_stripped
+    if changed:
+        cleaned = _MEMORY_CONTEXT_TAG_RE.sub("", cleaned)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, changed
+
+
+def extract_recalled_contents_from_tool_output(tool_name: str, raw_content: Any, *, max_items: int = 50) -> Tuple[str, ...]:
+    """Extract fact strings from JSON outputs of memory read tools (fail-safe on non-JSON)."""
+    name = str(tool_name or "").strip().lower()
+    if name not in MEMORY_READ_TOOLS or not raw_content:
+        return ()
+    data: Any = raw_content
+    if isinstance(raw_content, str):
+        stripped = raw_content.strip()
+        if not stripped.startswith("{"):
+            return ()
+        try:
+            data = json.loads(stripped)
+        except (TypeError, ValueError):
+            return ()
+    if not isinstance(data, Mapping):
+        return ()
+    out: list[str] = []
+    for key in ("results", "history"):
+        rows = data.get(key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if len(out) >= max_items:
+                return tuple(out)
+            if isinstance(row, Mapping) and isinstance(row.get("content"), str) and row["content"].strip():
+                out.append(row["content"])
+    return tuple(out)
+
+
+def _norm_ws(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _flatten_content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "\n".join(parts)
+    return ""
+
+
+def _strip_one_leading_timestamp(text: str) -> str:
+    return _LEADING_TIMESTAMP_RE.sub("", text.lstrip(), count=1)
+
+
+def _row_matches_turn_user(row: Mapping[str, Any], user_text: str) -> bool:
+    if not user_text:
+        return True
+    raw = _flatten_content_text(row.get("content"))
+    if _norm_ws(raw) == _norm_ws(user_text):
+        return True
+    if _norm_ws(_strip_one_leading_timestamp(raw)) == _norm_ws(_strip_one_leading_timestamp(user_text)):
+        return True
+    stripped_row, _ = strip_injected_memory_blocks(raw)
+    stripped_user, _ = strip_injected_memory_blocks(user_text)
+    return bool(stripped_user.strip()) and _norm_ws(stripped_row) == _norm_ws(stripped_user)
+
+
+def inspect_turn_messages(
+    messages: Optional[Sequence[Mapping[str, Any]]],
+    user_text: str,
+) -> TurnHygieneInfo:
+    """Locate the current turn's anchored user row and collect metadata + memory read tool outputs."""
+    if not messages:
+        return TurnHygieneInfo()
+    tail = list(messages[-128:])
+    anchor: Optional[int] = None
+    for idx in range(len(tail) - 1, -1, -1):
+        row = tail[idx]
+        if not isinstance(row, Mapping) or row.get("role") != "user":
+            continue
+        if row.get("display_kind") == "steer":
+            continue
+        anchor = idx
+        break
+
+    display_kind = ""
+    display_metadata: Optional[Mapping[str, Any]] = None
+    has_flag = False
+    tools_used: list[str] = []
+    recalled: list[str] = []
+
+    if anchor is not None:
+        row = tail[anchor]
+        if _row_matches_turn_user(row, user_text):
+            display_kind = str(row.get("display_kind") or "").strip().lower()
+            meta = row.get("display_metadata")
+            if isinstance(meta, Mapping):
+                display_metadata = meta
+            has_flag = any(bool(row.get(flag)) for flag in _SYNTHETIC_SCAFFOLDING_FLAGS)
+        scan_slice = tail[anchor + 1:]
+    else:
+        scan_slice = tail
+
+    for item in scan_slice:
+        if not isinstance(item, Mapping) or item.get("role") != "tool":
+            continue
+        tname = str(item.get("name") or item.get("tool_name") or "").strip().lower()
+        if tname in MEMORY_READ_TOOLS:
+            if tname not in tools_used:
+                tools_used.append(tname)
+            for snippet in extract_recalled_contents_from_tool_output(tname, item.get("content")):
+                if len(recalled) >= 50:
+                    break
+                recalled.append(snippet)
+
+    return TurnHygieneInfo(
+        display_kind=display_kind,
+        display_metadata=display_metadata,
+        has_scaffolding_flag=has_flag,
+        memory_read_tools=tuple(tools_used),
+        recalled_tool_contents=tuple(recalled),
+    )
+
+
+def classify_synthetic_user_turn(
+    user_text: str,
+    *,
+    messages: Optional[Sequence[Mapping[str, Any]]] = None,
+    turn_author: Any = None,
+    turn_origin: Optional[str] = None,
+    display_kind: Optional[str] = None,
+    display_metadata: Optional[Mapping[str, Any]] = None,
+    agent_context: Optional[str] = None,
+    has_reminder_reference: bool = False,
+) -> Tuple[bool, str]:
+    """Classify whether a user-role turn is a Hermes-generated synthetic notice.
+
+    Precedence:
+      1. Explicit human / Bridge preservation (`steer`, `presentation == "user"`, reminder ref).
+      2. Trusted structured metadata (`turn_origin`, `display_metadata.presentation`, `display_kind`,
+         scaffolding flags, `author.is_bot`, non-primary `agent_context`).
+      3. Strict Hermes structural envelope fallback when no explicit human declaration is present.
+    """
+    info = inspect_turn_messages(messages, user_text)
+    eff_kind = str(display_kind or info.display_kind or "").strip().lower()
+    eff_meta = display_metadata if isinstance(display_metadata, Mapping) else info.display_metadata
+    presentation = str((eff_meta or {}).get("presentation") or "").strip().lower()
+
+    # Priority 1: explicit human / mid-turn owner steering / verified Bridge reminder reply
+    if has_reminder_reference:
+        return False, ""
+    if eff_kind == "steer":
+        return False, ""
+    if presentation == "user":
+        return False, ""
+
+    # Priority 2: trusted structured metadata
+    eff_origin = str(turn_origin or "").strip().lower()
+    if eff_origin in _SYNTHETIC_TURN_ORIGINS or eff_origin.startswith("plugin_fork:"):
+        return True, f"synthetic_turn_origin:{eff_origin.split(':', 1)[0]}"
+    if presentation == "notice":
+        return True, "synthetic_presentation_notice"
+    if eff_kind in _SYNTHETIC_DISPLAY_KINDS:
+        return True, f"synthetic_display_kind:{eff_kind}"
+    if info.has_scaffolding_flag:
+        return True, "synthetic_scaffolding_flag"
+    if isinstance(turn_author, Mapping) and bool(turn_author.get("is_bot")):
+        return True, "synthetic_bot_author"
+    eff_ctx = str(agent_context or "").strip().lower()
+    if eff_ctx in _SKIP_AGENT_CONTEXTS:
+        return True, f"synthetic_agent_context:{eff_ctx}"
+
+    # Priority 3: strict Hermes structural envelope fallback (only when no explicit user presentation)
+    candidate = _strip_one_leading_timestamp(strip_dangerous_unicode(user_text or ""))
+    if _SYNTHETIC_ENVELOPE_RE.match(candidate):
+        return True, "synthetic_hermes_envelope"
+    return False, ""
+
+
+def _canonical_fact_text(text: str) -> str:
+    cleaned = strip_dangerous_unicode(str(text or ""))
+    return " ".join(fold_greek(cleaned).split()).strip()
+
+
+def is_circular_recalled_add(op_content: str, recalled_contents: Sequence[str]) -> bool:
+    """True when an ADD proposal merely repeats already-recalled content verbatim (after folding/ws norm)."""
+    target = _canonical_fact_text(op_content)
+    if not target or not recalled_contents:
+        return False
+    return any(_canonical_fact_text(item) == target for item in recalled_contents if item)
