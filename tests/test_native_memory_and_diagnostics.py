@@ -534,6 +534,32 @@ class TestNativeMemoryAndDiagnostics(unittest.TestCase):
         p.on_memory_write("add", "memory", "Telegram only retired note", metadata=self._fg_meta())
         self.assertIn("Telegram only retired note", [f["content"] for f in p._store.list_active(ctx=p._ctx)])
 
+    def test_native_mirror_replace_deduplicates_against_existing_active_mirror(self) -> None:
+        p = self._make_provider()
+        p.on_turn_start(1, "Manage notes", session_id="sess-1", author_id="owner-1", platform="desktop")
+        p.on_memory_write("add", "memory", "Native Entry A", metadata=self._fg_meta())
+        p.on_memory_write("add", "memory", "Native Entry B", metadata=self._fg_meta())
+        self.assertEqual(len(p._store.list_active(ctx=p._ctx)), 2)
+
+        # Replacing A with already-mirrored B must revoke A rather than duplicate B
+        p.on_memory_write(
+            "replace",
+            "memory",
+            "Native Entry B",
+            metadata=self._fg_meta(previous_content="Native Entry A"),
+        )
+        active = p._store.list_active(ctx=p._ctx)
+        self.assertEqual([f["content"] for f in active], ["Native Entry B"])
+
+        # Removing B must leave zero active copies
+        p.on_memory_write(
+            "remove",
+            "memory",
+            "",
+            metadata=self._fg_meta(previous_content="Native Entry B"),
+        )
+        self.assertEqual(p._store.list_active(ctx=p._ctx), [])
+
 
 if __name__ == "__main__":
     unittest.main()

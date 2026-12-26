@@ -1959,6 +1959,27 @@ class AstakosMemoryProvider(MemoryProvider):
                     ):
                         store.record_native_mirror_event("skipped_dedup_or_revoked", target=tgt, scope_version=scope_ver)
                         return
+                    existing_new = store.find_native_mirrored_fact(
+                        tctx,
+                        provenance_ref=new_ref,
+                        visibility=vis,
+                        session_id=tctx.session_id,
+                    )
+                    if existing_new is not None and existing_new["id"] != old["id"]:
+                        rev = store.revoke_fact(
+                            old["id"],
+                            ctx=tctx,
+                            expected_revision=old["revision"],
+                            reason="hermes_native_memory_replace_dedup",
+                            source=NATIVE_MEMORY_PROVENANCE_SOURCE,
+                            now=self._now(),
+                        )
+                        if rev.get("status") == "revoked":
+                            store.record_native_mirror_event("replaced", target=tgt, scope_version=scope_ver)
+                            _mark_recalled_in_slot(new_text)
+                        else:
+                            store.record_native_mirror_event("skipped_dedup_or_revoked", target=tgt, scope_version=scope_ver)
+                        return
                     res = store.update_fact(
                         new_text,
                         ctx=tctx,
