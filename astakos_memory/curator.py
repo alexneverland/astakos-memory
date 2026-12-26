@@ -322,9 +322,13 @@ def _select_relevant_pending_followups(
     return selected
 
 
-def _safe_untrusted_json(obj: Any) -> str:
+def _safe_untrusted_json(obj: Any, *, compact: bool = True) -> str:
     """Serialize untrusted prompt data as JSON while neutralizing XML/tag delimiter characters and dangerous unicode."""
-    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    raw = (
+        json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        if compact
+        else json.dumps(obj, ensure_ascii=False)
+    )
     return strip_dangerous_unicode(raw).replace("<", "\\u003c").replace(">", "\\u003e")
 
 
@@ -1190,8 +1194,10 @@ class AstakosCurator:
             "Each object must contain only a structured_value object, empty if needed. "
             "Assign each key in parent_fields to exactly one replacement. Copy its value unless the "
             "replacement corrects it. Keep all other fields outside this response.\n\n"
-            f"<untrusted_existing_memories>\n{json.dumps(task, ensure_ascii=False)}\n</untrusted_existing_memories>"
+            f"<untrusted_existing_memories>\n{_safe_untrusted_json(task, compact=False)}\n</untrusted_existing_memories>"
         )
+        if contains_secret(prompt):
+            return replacements
         raw, _ = self._call_judge(prompt)
         assignments, _ = _parse_ops_json(raw) if raw is not None else (None, "")
         if (
@@ -1226,6 +1232,7 @@ class AstakosCurator:
         previous_assistant_text: str = "",
         reminder_reference: Optional[ReminderReference] = None,
         steering_updates: tuple[str, ...] = (),
+        verified_steering: bool = False,
         committed_schedule: Optional[tuple[str, int]] = None,
         committed_followup: Optional[tuple[str, int]] = None,
         scheduling_handled: bool = False,
@@ -1256,7 +1263,17 @@ class AstakosCurator:
             return {"status": "blocked_secret", "outcome": "blocked_secret", "ops_applied": 0, "results": []}
 
         # Metadata-first synthetic Hermes notification check (before stripping/embeddings/LLM)
+        raw_user_for_inspect = user_text or ""
         has_valid_reminder_ref = reminder_reference is not None and not reminder_reference.unresolved
+        has_verified_steering = bool(
+            verified_steering is True
+            and steering_updates
+            and any(str(s).strip() for s in steering_updates)
+            and eff_ctx.is_primary_context
+            and bool(eff_ctx.user_id)
+            and eff_ctx.verified_channel == "telegram"
+            and str(eff_ctx.agent_context or "primary").strip().lower() not in {"cron", "subagent", "flush", "skill_loop"}
+        )
         is_synthetic, synth_reason = classify_synthetic_user_turn(
             user_text or "",
             messages=messages,
@@ -1268,22 +1285,27 @@ class AstakosCurator:
             has_reminder_reference=has_valid_reminder_ref,
         )
         if is_synthetic:
-            self.store.record_curator_metric("skipped_synthetic_turn", profile_id=eff_ctx.profile_id, provider="local", model="filter")
-            return {"status": "skipped", "outcome": synth_reason, "ops_applied": 0, "results": []}
+            if not has_verified_steering:
+                self.store.record_curator_metric("skipped_synthetic_turn", profile_id=eff_ctx.profile_id, provider="local", model="filter")
+                return {"status": "skipped", "outcome": synth_reason, "ops_applied": 0, "results": []}
+            # Preserve only verified owner steering; exclude the synthetic notification itself.
+            user_text = ""
 
         # Strip injected <memory-context> blocks from user, assistant, prev assistant, and steers
         cleaned_user, user_had_injected = strip_injected_memory_blocks(user_text or "")
         cleaned_asst, asst_had_injected = strip_injected_memory_blocks(assistant_text or "")
         raw_prev, prev_had_injected = strip_injected_memory_blocks(raw_prev)
-        cleaned_steers = tuple(strip_injected_memory_blocks(s)[0] for s in steering_updates)
-        if user_had_injected and not cleaned_user.strip() and not any(s.strip() for s in cleaned_steers):
+        steer_pairs = [strip_injected_memory_blocks(s) for s in steering_updates]
+        cleaned_steers = tuple(p[0] for p in steer_pairs)
+        any_steer_had_injected = any(p[1] for p in steer_pairs)
+        if (user_had_injected or any_steer_had_injected) and not cleaned_user.strip() and not any(s.strip() for s in cleaned_steers):
             self.store.record_curator_metric("skipped_injected_memory", profile_id=eff_ctx.profile_id, provider="local", model="filter")
             return {"status": "skipped", "outcome": "injected_memory_only", "ops_applied": 0, "results": []}
         user_text = cleaned_user
         assistant_text = cleaned_asst
         steering_updates = cleaned_steers
 
-        turn_info = inspect_turn_messages(messages, user_text)
+        turn_info = inspect_turn_messages(messages, raw_user_for_inspect)
         eff_recalled_items: List[RecalledMemoryItem] = []
         for raw_rec in recalled_contents:
             if isinstance(raw_rec, RecalledMemoryItem):
@@ -1298,7 +1320,7 @@ class AstakosCurator:
                 eff_mem_tools.append(tn)
         had_recall_signal = bool(eff_recalled_items or eff_mem_tools or user_had_injected or asst_had_injected or prev_had_injected)
 
-        effective_user = "\n".join((user_text, *steering_updates)) if steering_updates else user_text
+        effective_user = "\n".join(p for p in (user_text, *steering_updates) if p.strip()) if steering_updates else user_text
 
         # Screen COMPLETE previous_assistant_text BEFORE truncation, retrieval embeddings, or LLM egress
         if raw_prev and contains_secret(raw_prev):
@@ -1464,9 +1486,9 @@ class AstakosCurator:
                 "omitted_pending_count": len(omitted_pending),
             })
 
-        safe_user = sanitize_for_curator_fence(redact_secrets(user_text or ""))[: self.config.max_user_chars]
-        safe_asst = sanitize_for_curator_fence(redact_secrets(assistant_text or ""))[: self.config.max_assistant_chars]
-        safe_prev = sanitize_for_curator_fence(redact_secrets(raw_prev))[:600]
+        safe_user = redact_secrets(sanitize_for_curator_fence(user_text or ""))[: self.config.max_user_chars]
+        safe_asst = redact_secrets(sanitize_for_curator_fence(assistant_text or ""))[: self.config.max_assistant_chars]
+        safe_prev = redact_secrets(sanitize_for_curator_fence(raw_prev))[:600]
         now_iso = now.isoformat(timespec="minutes")
         def_vis = default_scope if default_scope in VISIBILITIES else "global"
 
@@ -1571,6 +1593,10 @@ class AstakosCurator:
             + f"<untrusted_assistant_reply>\n{safe_asst}\n</untrusted_assistant_reply>\n\n"
             + "Return ONLY JSON {\"ops\": [...]}."
         )
+
+        if contains_secret(prompt):
+            self.store.record_curator_metric("blocked_secret", profile_id=eff_ctx.profile_id, provider="local", model="scrubber")
+            return {"status": "blocked_secret", "outcome": "blocked_secret", "ops_applied": 0, "results": []}
 
         raw, telemetry = self._call_judge(prompt)
         if raw is None:
@@ -1687,7 +1713,12 @@ class AstakosCurator:
 
             action = op["action"]
             owner_edge_evidence: Any = (
-                (safe_user, *(redact_secrets(u)[: self.config.max_user_chars] for u in steering_updates))
+                tuple(
+                    part for part in (
+                        safe_user,
+                        *(redact_secrets(sanitize_for_curator_fence(u))[: self.config.max_user_chars] for u in steering_updates),
+                    ) if part
+                )
                 if eff_ctx.user_id and eff_ctx.is_primary_context
                 else ""
             )
@@ -2057,7 +2088,7 @@ class AstakosCurator:
                     confidence = default_conf
                 add_ch = _resolve_curated_add_channel(
                     app_ch,
-                    user_text=user_text,
+                    user_text=(user_text or effective_user),
                     content=op["content"],
                     verified_channel=eff_ctx.verified_channel,
                 )

@@ -274,11 +274,38 @@ def extract_strong_ids(text: str) -> Set[str]:
     return out
 
 
+def _is_dangerous_codepoint(cp: int) -> bool:
+    """True for C0/C1 controls (except tab/LF/CR), bidi marks/overrides/isolates, stealth ZW chars, and TAG blocks."""
+    return (
+        cp < 0x09
+        or cp in (0x0B, 0x0C)
+        or (0x0E <= cp <= 0x1F)
+        or (0x7F <= cp <= 0x9F)
+        or cp in (0x061C, 0x200B, 0x200E, 0x200F, 0x2060, 0xFEFF)
+        or (0x202A <= cp <= 0x202E)
+        or (0x2066 <= cp <= 0x2069)
+        or (0xE0000 <= cp <= 0xE007F)
+    )
+
+
+def strip_dangerous_unicode(text: str) -> str:
+    """Remove C0/C1 controls (except tab/CR/LF), bidi overrides, zero-width stealth chars, and TAG blocks."""
+    if not text:
+        return ""
+    if not any(_is_dangerous_codepoint(ord(ch)) for ch in text):
+        return text
+    return "".join(ch for ch in text if not _is_dangerous_codepoint(ord(ch)))
+
+
 def detect_secret_kinds(text: str) -> List[str]:
-    """Return list of matched secret pattern kinds (checks raw and Greek-folded forms)."""
+    """Return list of matched secret pattern kinds (checks raw, Unicode-normalized, and Greek-folded forms)."""
     s = text or ""
-    folded = fold_greek(s)
-    return [name for name, pat in _SECRET_PATTERNS if pat.search(s) or pat.search(folded)]
+    cleaned = strip_dangerous_unicode(s)
+    folded = fold_greek(cleaned)
+    return [
+        name for name, pat in _SECRET_PATTERNS
+        if pat.search(s) or (cleaned != s and pat.search(cleaned)) or pat.search(folded)
+    ]
 
 
 def contains_secret(text: str) -> bool:
@@ -287,10 +314,15 @@ def contains_secret(text: str) -> bool:
 
 
 def redact_secrets(text: str) -> str:
-    """Redact recognized secrets from text before outbound logging or LLM prompts."""
+    """Redact recognized secrets from text before outbound logging or LLM prompts (also after Unicode stripping)."""
     out = text or ""
     for _, pat in _SECRET_PATTERNS:
         out = pat.sub("[REDACTED_SECRET]", out)
+    cleaned = strip_dangerous_unicode(out)
+    if cleaned != out and any(pat.search(cleaned) for _, pat in _SECRET_PATTERNS):
+        out = cleaned
+        for _, pat in _SECRET_PATTERNS:
+            out = pat.sub("[REDACTED_SECRET]", out)
     return out
 
 

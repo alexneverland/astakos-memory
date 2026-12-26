@@ -14,28 +14,10 @@ from typing import Any, Mapping, Optional, Sequence, Tuple, Union
 
 from .authz import normalize_visibility
 from .store import _expiry_is_current, _is_episode, _structured_equal
-from .text_norm import fold_greek
+from .text_norm import _is_dangerous_codepoint, fold_greek, strip_dangerous_unicode
 
-# Characters stripped by strip_dangerous_unicode():
-# - C0 controls except \t (0x09), \n (0x0a), \r (0x0d)
-# - DEL (0x7f) and C1 controls (0x80-0x9f)
-# - Bidi marks, embeddings, overrides, isolates (0x061c, 0x200e-0x200f, 0x202a-0x202e, 0x2066-0x2069)
-# - Zero-width stealth chars: ZWSP (0x200b), Word Joiner (0x2060), BOM/ZWNBSP (0xfeff)
-# - Unicode TAG block (0xe0000-0xe007f) used for invisible ASCII smuggling
-# Explicitly preserved: ZWJ (0x200d) for emoji sequences, variation selectors (0xfe0e, 0xfe0f),
-# all Greek/multilingual letters, combining accents, emoji, and ordinary punctuation.
-def _is_dangerous_codepoint(cp: int) -> bool:
-    """True for C0/C1 controls (except tab/LF/CR), bidi marks/overrides/isolates, stealth ZW chars, and TAG blocks."""
-    return (
-        cp < 0x09
-        or cp in (0x0B, 0x0C)
-        or (0x0E <= cp <= 0x1F)
-        or (0x7F <= cp <= 0x9F)
-        or cp in (0x061C, 0x200B, 0x200E, 0x200F, 0x2060, 0xFEFF)
-        or (0x202A <= cp <= 0x202E)
-        or (0x2066 <= cp <= 0x2069)
-        or (0xE0000 <= cp <= 0xE007F)
-    )
+# Dangerous Unicode stripping is defined canonically in text_norm.py so secret
+# screening and sanitization always observe the same normalized text.
 
 _RENDER_DELIMITER_TAG_RE = re.compile(
     r"<\s*/?\s*(?:memory-context|memory|system|system-note|system-reminder|assistant|developer|instructions|untrusted_[a-z0-9_]+)(?:\s[^>]*)?>",
@@ -172,15 +154,6 @@ class TurnHygieneInfo:
     memory_read_tools: Tuple[str, ...] = ()
     recalled_tool_contents: Tuple[str, ...] = ()
     recalled_tool_items: Tuple[RecalledMemoryItem, ...] = ()
-
-
-def strip_dangerous_unicode(text: str) -> str:
-    """Remove C0/C1 controls (except tab/CR/LF), bidi overrides, zero-width stealth chars, and TAG blocks."""
-    if not text:
-        return ""
-    if not any(_is_dangerous_codepoint(ord(ch)) for ch in text):
-        return text
-    return "".join(ch for ch in text if not _is_dangerous_codepoint(ord(ch)))
 
 
 def _neutralize_angle_match(match: re.Match[str]) -> str:
