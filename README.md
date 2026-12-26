@@ -159,7 +159,7 @@ First-turn memory injection runs **entirely locally** with zero LLM calls:
 
 - **Python**: `>=3.11, <3.15` (CI verified on Python 3.11–3.12)
 - **Hermes Agent**: External `MemoryProvider` contract (`plugins/memory`, `agent/memory_provider.py`, `agent/memory_manager.py`, `agent/auxiliary_client.py`); compatible with Hermes workspaces exposing `MemoryProvider` and `MemoryManager`.
-- **Paired Astakos Ecosystem**: Tested with Astakos Follow-up Bridge `v0.1.0-rc.4` and compatible with Astakos Memory Explorer `v1.0.0-rc.2` (Schema v3 unchanged, 9 tools unchanged).
+- **Paired Astakos Ecosystem**: Tested with Astakos Follow-up Bridge `v0.1.0-rc.4` and compatible with Astakos Memory Explorer `v1.0.0-rc.2` (Schema v3 unchanged).
 - **Dependencies**: `numpy>=1.26.0,<3`, `fastembed>=0.5.0,<1`; optional `sqlite-vec>=0.1.6`.
 - **Disk & RAM**: ~1.1 GB disk space for the cached `paraphrase-multilingual-mpnet-base-v2` ONNX model; ~600–900 MB RSS when ONNX Runtime loads the 768-dim encoder.
 - **Offline Usage**: Works completely offline on reads once the ONNX model is cached (`local_files_only: true`).
@@ -217,19 +217,22 @@ See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for full details.
 
 ## Memory Tools
 
-Beta.10 exposes nine runtime tool schemas through the MemoryProvider:
+Astakos Memory exposes twelve runtime tool schemas through the MemoryProvider:
 
 | Tool | Purpose |
 | --- | --- |
 | `astakos_schedule_reminder` | Commit one explicitly requested tracked owner-task reminder or reschedule during the current verified turn. Returns a durable fact ID, revision and requested time; paired Bridge confirmation is separate and may use native tool discovery. Standalone countdowns/alarms remain native Hermes actions. |
 | `astakos_remember` | Store or update an authorized atomic fact. Pass `replaces_id` and optionally `expected_revision` for a targeted correction; `structured_value` supports nested JSON patches without discarding omitted fields. |
 | `astakos_recall` | Explicit top-K active fact search respecting caller visibility and owner rules. |
-| `astakos_forget` | Soft-mark a specific authorized fact as `forgotten` with audit trail (`forget_reason`). |
+| `astakos_forget` | Terminally soft-mark a specific authorized fact as `forgotten` (non-restorable) with audit trail (`forget_reason`). |
+| `astakos_revoke` | Reversibly revoke an active authorized fact (blocks recall and Bridge delivery; eligible for `astakos_restore`). |
+| `astakos_restore` | Restore a reversibly revoked fact with authorization, monotonic revision bump, and canonical slot-conflict protection (never restores forgotten or erased facts). |
+| `astakos_erase` | Permanently erase an authorized fact from Astakos Memory (`confirm=true` required), leaving only a content-free audit tombstone (does not alter backups or Hermes session history). |
 | `astakos_history` | Inspect active, `superseded`, and `archived` timeline chains for a slot, entity, or query. |
 | `astakos_merge` | Consolidate compatible active facts into one canonical record with compatibility checks. |
 | `astakos_archive_stale` | Scoped archival of low-importance, stale, non-recalled facts (`dry_run` supported). |
 | `astakos_confirm_batch` | Propose lifecycle changes for a verified grouped Bridge reminder and apply them atomically only after the native host confirmation. |
-| `astakos_stats` | Scoped diagnostics: fact counts by status, relationship count, and curator telemetry. |
+| `astakos_stats` | Scoped diagnostics: fact counts by status, relationship count, `secure_delete`, `pending_cleanup`, and curator telemetry. |
 
 See [docs/MEMORY-TOOLS.md](docs/MEMORY-TOOLS.md) for parameters and examples, and [reminder context](docs/REMINDER-CONTEXT.md) for authorization, host compatibility and timing limits. Beta.10 includes explicit scheduling and batch confirmation; use the paired Bridge dev12 for the integrated reminder workflow. A committed reminder or approved batch does not guarantee delivery or exact notification time.
 

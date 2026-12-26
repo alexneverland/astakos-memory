@@ -208,12 +208,42 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
     ),
     _schema(
         "astakos_forget",
-        "Soft-forget an authorized active memory by ID (preserves audit trail).",
+        "Terminally soft-forget an authorized memory by ID (non-restorable; preserves audit trail). Use astakos_revoke for reversible revocation.",
         {
             "fact_id": _prop("Fact ID to forget."),
             "reason": _prop("Optional short reason."),
         },
         ("fact_id",),
+    ),
+    _schema(
+        "astakos_revoke",
+        "Reversibly revoke an active authorized memory by ID (blocks recall and Bridge delivery; eligible for astakos_restore).",
+        {
+            "fact_id": _prop("Active fact ID to revoke."),
+            "expected_revision": _prop("Optional positive revision guard.", "integer", minimum=1),
+            "reason": _prop("Optional short reason."),
+        },
+        ("fact_id",),
+    ),
+    _schema(
+        "astakos_restore",
+        "Restore a reversibly revoked authorized memory by ID (never restores forgotten or erased facts; rejects canonical slot conflicts).",
+        {
+            "fact_id": _prop("Revoked fact ID to restore."),
+            "expected_revision": _prop("Optional positive revision guard.", "integer", minimum=1),
+            "reason": _prop("Optional short reason."),
+        },
+        ("fact_id",),
+    ),
+    _schema(
+        "astakos_erase",
+        "Permanently and irreversibly erase an authorized memory from Astakos Memory (requires confirm=true). Leaves a content-free audit tombstone. Does NOT delete, rewrite, or rotate backups or Hermes session transcripts.",
+        {
+            "fact_id": _prop("Fact ID to erase permanently."),
+            "confirm": _prop("Must be boolean true to confirm irreversible erasure.", "boolean"),
+            "expected_revision": _prop("Optional positive revision guard.", "integer", minimum=1),
+        },
+        ("fact_id", "confirm"),
     ),
     _schema(
         "astakos_history",
@@ -1515,7 +1545,8 @@ class AstakosMemoryProvider(MemoryProvider):
             )
 
         if self._linked_owners and not tctx.user_id and tool_name in {
-            "astakos_remember", "astakos_forget", "astakos_merge", "astakos_archive_stale"
+            "astakos_remember", "astakos_forget", "astakos_revoke", "astakos_restore",
+            "astakos_erase", "astakos_merge", "astakos_archive_stale",
         }:
             return json.dumps({"status": "rejected", "reason": "missing_trusted_author"})
 
@@ -1532,7 +1563,8 @@ class AstakosMemoryProvider(MemoryProvider):
         if tool_name == "astakos_schedule_reminder":
             return json.dumps(self._schedule_reminder_tool(args, tctx, slot), ensure_ascii=False)
         if (slot is not None and not turn_allows_ordinary_write(slot.batch_turn) and tool_name in {
-            "astakos_remember", "astakos_forget", "astakos_merge", "astakos_archive_stale"
+            "astakos_remember", "astakos_forget", "astakos_revoke", "astakos_restore",
+            "astakos_erase", "astakos_merge", "astakos_archive_stale",
         }):
             return json.dumps({"status": "rejected", "reason": "batch_requires_confirmation"})
 
@@ -1793,6 +1825,38 @@ class AstakosMemoryProvider(MemoryProvider):
             with self._write_lock:
                 ok = self._store.forget_fact(fid, ctx=tctx, reason=reason, source="tool")
             return json.dumps({"forgotten": ok, "fact_id": fid}, ensure_ascii=False)
+
+        if tool_name in {"astakos_revoke", "astakos_restore", "astakos_erase"}:
+            fid = str(args.get("fact_id") or "").strip() if isinstance(args.get("fact_id"), str) else ""
+            exp_rev = args.get("expected_revision")
+            if exp_rev is not None and (type(exp_rev) is not int or exp_rev < 1):
+                return json.dumps({"status": "rejected", "reason": "invalid_expected_revision"}, ensure_ascii=False)
+            with self._write_lock:
+                if tool_name == "astakos_revoke":
+                    res = self._store.revoke_fact(
+                        fid,
+                        ctx=tctx,
+                        expected_revision=exp_rev,
+                        reason=str(args.get("reason") or "explicit_revoke"),
+                        source="tool",
+                    )
+                elif tool_name == "astakos_restore":
+                    res = self._store.restore_fact(
+                        fid,
+                        ctx=tctx,
+                        expected_revision=exp_rev,
+                        reason=str(args.get("reason") or "explicit_restore"),
+                        source="tool",
+                    )
+                else:
+                    res = self._store.erase_fact(
+                        fid,
+                        ctx=tctx,
+                        explicit_confirm=(args.get("confirm") is True),
+                        expected_revision=exp_rev,
+                        source="tool",
+                    )
+            return json.dumps(res, ensure_ascii=False)
 
         if tool_name == "astakos_history":
             h_query, hq_priv = strip_private_blocks(str(args.get("query") or ""))

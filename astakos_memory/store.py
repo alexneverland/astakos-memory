@@ -881,10 +881,14 @@ class AstakosStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.create_function("expiry_is_current", 2, _expiry_is_current, deterministic=True)
         self._conn.create_function("interval_is_current", 3, _interval_is_current, deterministic=True)
+        self._secure_delete_enabled = False
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
             self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute("PRAGMA secure_delete=ON")
+            sd_row = self._conn.execute("PRAGMA secure_delete").fetchone()
+            self._secure_delete_enabled = bool(sd_row and int(sd_row[0]) != 0)
             self._init_schema()
             self._init_recall_tracing_boundary(
                 requested_enabled=recall_tracing_enabled,
@@ -901,6 +905,10 @@ class AstakosStore:
                 pass
             if isinstance(self.vector_backend, SqliteVecBackend):
                 self._write_tx("init_vec", lambda c: self.vector_backend.ensure_schema(c, self.embedder.dim, self.embedder.model_name))
+        try:
+            self.recover_pending_cleanup()
+        except Exception:
+            pass
 
     def _ctx(self, session_id: str = "", *, user_id: str = "", origin_channel: str = "") -> AccessContext:
         return AccessContext(
@@ -1124,6 +1132,9 @@ class AstakosStore:
             )
             conn.execute("INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', ?)", (str(prev_version),))
             conn.execute("INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('mutation_seq', '0')")
+            conn.execute("INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('lifecycle_schema_version', '1')")
+            conn.execute("INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('embed_cache_cleanup_target_seq', '0')")
+            conn.execute("INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('embed_cache_cleanup_done_seq', '0')")
 
             conn.execute(
                 """
@@ -1428,6 +1439,37 @@ class AstakosStore:
                     ops_applied INTEGER NOT NULL DEFAULT 0
                 )
                 """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fact_revocations (
+                    fact_id              TEXT PRIMARY KEY,
+                    revocation_id        TEXT NOT NULL,
+                    profile_id           TEXT NOT NULL,
+                    previous_status      TEXT NOT NULL,
+                    previous_valid_until TEXT,
+                    revoked_at           TEXT NOT NULL,
+                    revoked_by           TEXT NOT NULL DEFAULT '',
+                    reason               TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_fact_revocations_profile ON fact_revocations(profile_id, revoked_at)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS revoked_relationships (
+                    revocation_id        TEXT NOT NULL,
+                    fact_id              TEXT NOT NULL,
+                    relationship_id      TEXT NOT NULL,
+                    previous_valid_until TEXT,
+                    PRIMARY KEY (revocation_id, relationship_id)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_revoked_rels_fact ON revoked_relationships(fact_id)"
             )
 
         self._write_tx("init_schema", _migrate)
@@ -3420,6 +3462,128 @@ class AstakosStore:
 
         return self._write_tx("merge_facts", _tx)
 
+    @staticmethod
+    def _sanitize_lifecycle_reason(reason: Any, *, default: str) -> str:
+        safe = str(reason or default)[:200]
+        if contains_secret(safe) or contains_private_marker(safe):
+            return "redacted_reason"
+        return safe
+
+    @staticmethod
+    def _cleanup_seqs_on_conn(conn: sqlite3.Connection) -> Tuple[int, int]:
+        rows = dict(
+            conn.execute(
+                "SELECT key, value FROM schema_meta WHERE key IN "
+                "('embed_cache_cleanup_target_seq', 'embed_cache_cleanup_done_seq')"
+            ).fetchall()
+        )
+        try:
+            target = int(rows.get("embed_cache_cleanup_target_seq") or 0)
+        except (TypeError, ValueError):
+            target = 0
+        try:
+            done = int(rows.get("embed_cache_cleanup_done_seq") or 0)
+        except (TypeError, ValueError):
+            done = 0
+        return target, done
+
+    def _checkpoint_wal(self, mode: str = "TRUNCATE") -> Dict[str, int]:
+        if mode not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            raise ValueError(f"Unsupported WAL checkpoint mode: {mode!r}")
+        with self._lock:
+            self._ensure_open()
+            try:
+                row = self._conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+                if row is None:
+                    return {"busy": 0, "log": 0, "checkpointed": 0}
+                return {"busy": int(row[0]), "log": int(row[1]), "checkpointed": int(row[2])}
+            except sqlite3.OperationalError:
+                return {"busy": 1, "log": 0, "checkpointed": 0}
+
+    def _deactivate_fact_on_conn(
+        self,
+        conn: sqlite3.Connection,
+        fact: Dict[str, Any],
+        *,
+        eff_ctx: AccessContext,
+        target_status: str,
+        record_revocation: bool,
+        log_action: str,
+        reason: str,
+        source: str,
+        now_iso: str,
+    ) -> Dict[str, Any]:
+        fact_id = str(fact["id"])
+        safe_reason = self._sanitize_lifecycle_reason(reason, default=f"explicit_{target_status}")
+        all_rel_rows = conn.execute(
+            "SELECT id, status, valid_until FROM entity_relationships WHERE source_fact_id = ?",
+            (fact_id,),
+        ).fetchall()
+        all_rel_ids = [str(r["id"]) for r in all_rel_rows if r["id"]]
+        active_rel_rows = [r for r in all_rel_rows if r["status"] == "active"]
+        rev_id: Optional[str] = None
+        next_rev = int(fact.get("revision") or 1)
+        if record_revocation:
+            rev_id = uuid4().hex
+            previous_until = fact.get("valid_until")
+            next_rev += 1
+            eff_until = _earliest_expiry(previous_until, now_iso)
+            conn.execute(
+                """
+                INSERT INTO fact_revocations (
+                    fact_id, revocation_id, profile_id, previous_status,
+                    previous_valid_until, revoked_at, revoked_by, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    fact_id, rev_id, eff_ctx.profile_id, str(fact.get("status") or "active"),
+                    previous_until, now_iso, eff_ctx.user_id, safe_reason,
+                ),
+            )
+            for rr in active_rel_rows:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO revoked_relationships (
+                        revocation_id, fact_id, relationship_id, previous_valid_until
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (rev_id, fact_id, str(rr["id"]), rr["valid_until"]),
+                )
+            conn.execute(
+                "UPDATE facts SET status = ?, valid_until = ?, revision = ?, updated_at = ? WHERE id = ?",
+                (target_status, eff_until, next_rev, now_iso, fact_id),
+            )
+        else:
+            # Terminal forget: clear any prior reversible revocation metadata and
+            # promote revoked relationships to forgotten so restoration stays forbidden.
+            conn.execute("DELETE FROM revoked_relationships WHERE fact_id = ?", (fact_id,))
+            conn.execute("DELETE FROM fact_revocations WHERE fact_id = ?", (fact_id,))
+            conn.execute(
+                "UPDATE facts SET status = 'forgotten', valid_until = COALESCE(valid_until, ?), updated_at = ? WHERE id = ?",
+                (now_iso, now_iso, fact_id),
+            )
+            conn.execute(
+                "UPDATE entity_relationships SET status = 'forgotten', valid_until = "
+                "CASE WHEN expiry_is_current(valid_until, ?) THEN ? ELSE valid_until END, updated_at = ? "
+                "WHERE source_fact_id = ? AND status = 'revoked'",
+                (now_iso, now_iso, now_iso, fact_id),
+            )
+        self._retire_relationships_for_sources(conn, [fact_id], new_status=target_status, now_iso=now_iso)
+        scrub_recall_traces_on_conn(conn, eff_ctx.profile_id, [fact_id], all_rel_ids)
+        if isinstance(self.vector_backend, SqliteVecBackend):
+            self.vector_backend.sync_delete(conn, [fact_id])
+        self._log(
+            conn, log_action,
+            profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id,
+            target_id=fact_id, slot_key=fact.get("slot_key"),
+            reason=safe_reason, source=source, ts=now_iso,
+        )
+        return {
+            "revocation_id": rev_id,
+            "revision": next_rev,
+            "retired_relationships": len(active_rel_rows),
+        }
+
     def forget_fact(
         self,
         fact_id: str,
@@ -3433,8 +3597,6 @@ class AstakosStore:
         eff_ctx = ctx or self._ctx(session_id=session_id)
         now_iso = _utc_now(now)
 
-        retired_rel_ids: List[str] = []
-
         def _tx(conn: sqlite3.Connection) -> bool:
             row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
             if not row or row["status"] == "forgotten":
@@ -3443,23 +3605,267 @@ class AstakosStore:
             ok, _ = can_read_fact(eff_ctx, fact)
             if not ok or not _source_channel_allowed(eff_ctx, fact["applicable_channel"]):
                 return False
-            rel_rows = conn.execute(
-                "SELECT id FROM entity_relationships WHERE source_fact_id = ?",
-                (fact_id,),
-            ).fetchall()
-            retired_rel_ids.extend(str(r["id"]) for r in rel_rows if r["id"])
-            conn.execute(
-                "UPDATE facts SET status = 'forgotten', valid_until = COALESCE(valid_until, ?), updated_at = ? WHERE id = ?",
-                (now_iso, now_iso, fact_id),
+            self._deactivate_fact_on_conn(
+                conn, fact,
+                eff_ctx=eff_ctx,
+                target_status="forgotten",
+                record_revocation=False,
+                log_action="FORGET",
+                reason=reason,
+                source=source,
+                now_iso=now_iso,
             )
-            self._retire_relationships_for_sources(conn, [fact_id], new_status="forgotten", now_iso=now_iso)
-            scrub_recall_traces_on_conn(conn, eff_ctx.profile_id, [fact_id], retired_rel_ids)
-            if isinstance(self.vector_backend, SqliteVecBackend):
-                self.vector_backend.sync_delete(conn, [fact_id])
-            self._log(conn, "FORGET", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=fact_id, slot_key=row["slot_key"], reason=reason, source=source, ts=now_iso)
             return True
 
-        return bool(self._write_tx("forget_fact", _tx))
+        ok = bool(self._write_tx("forget_fact", _tx))
+        if ok:
+            self._numpy_backend.invalidate()
+        return ok
+
+    def revoke_fact(
+        self,
+        fact_id: str,
+        *,
+        ctx: Optional[AccessContext] = None,
+        session_id: str = "",
+        expected_revision: Optional[int] = None,
+        reason: str = "explicit_revoke",
+        source: str = "tool",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Reversibly revoke an active authorized fact while blocking recall and Bridge delivery."""
+        clean_id = str(fact_id or "").strip() if isinstance(fact_id, str) else ""
+        if not clean_id:
+            return {"status": "rejected", "reason": "invalid_fact_id"}
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
+            return {"status": "rejected", "reason": "invalid_expected_revision"}
+        eff_ctx = ctx or self._ctx(session_id=session_id)
+        now_iso = _utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute("SELECT * FROM facts WHERE id = ?", (clean_id,)).fetchone()
+            if not row:
+                return {"status": "rejected", "reason": "not_found"}
+            fact = self._row_to_dict(row)
+            ok_m, m_reason = can_mutate_target(eff_ctx, fact)
+            if not ok_m:
+                return {"status": "rejected", "reason": m_reason}
+            if not _source_channel_allowed(eff_ctx, fact["applicable_channel"]):
+                return {"status": "rejected", "reason": "source_channel_denied"}
+            if fact["status"] != "active":
+                return {"status": "rejected", "reason": f"fact_not_revocable:{fact['status']}"}
+            if expected_revision is not None and int(fact.get("revision") or 1) != expected_revision:
+                return {"status": "rejected", "reason": "stale_revision"}
+            meta = self._deactivate_fact_on_conn(
+                conn, fact,
+                eff_ctx=eff_ctx,
+                target_status="revoked",
+                record_revocation=True,
+                log_action="REVOKE",
+                reason=reason,
+                source=source,
+                now_iso=now_iso,
+            )
+            return {
+                "status": "revoked",
+                "id": clean_id,
+                "revocation_id": meta["revocation_id"],
+                "revision": meta["revision"],
+                "retired_relationships": meta["retired_relationships"],
+            }
+
+        res = self._write_tx("revoke_fact", _tx)
+        if res.get("status") == "revoked":
+            self._numpy_backend.invalidate()
+        return res
+
+    def restore_fact(
+        self,
+        fact_id: str,
+        *,
+        ctx: Optional[AccessContext] = None,
+        session_id: str = "",
+        expected_revision: Optional[int] = None,
+        reason: str = "explicit_restore",
+        source: str = "tool",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Restore a reversibly revoked fact with authz, monotonic revision, and slot-conflict safety."""
+        clean_id = str(fact_id or "").strip() if isinstance(fact_id, str) else ""
+        if not clean_id:
+            return {"status": "rejected", "reason": "invalid_fact_id"}
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
+            return {"status": "rejected", "reason": "invalid_expected_revision"}
+        eff_ctx = ctx or self._ctx(session_id=session_id)
+        now_iso = _utc_now(now)
+        safe_reason = self._sanitize_lifecycle_reason(reason, default="explicit_restore")
+
+        # Compute fresh embedding outside write lock ONLY when revoked row lacks a valid matching vector.
+        fresh_vec_bytes: Optional[bytes] = None
+        fresh_emb_model: Optional[str] = None
+        need_reembed_text: Optional[str] = None
+        with self._lock:
+            self._ensure_open()
+            pre_row = self._conn.execute(
+                "SELECT status, content, embedding, embed_model FROM facts WHERE id = ?",
+                (clean_id,),
+            ).fetchone()
+            if pre_row is not None and pre_row["status"] == "revoked":
+                blob = pre_row["embedding"]
+                if (
+                    blob is None
+                    or len(blob) != self.embedder.dim * 4
+                    or str(pre_row["embed_model"] or "") != self.embedder.model_name
+                ):
+                    need_reembed_text = str(pre_row["content"] or "")
+        if need_reembed_text:
+            fresh_vec_bytes, fresh_emb_model = self._embed_text(need_reembed_text)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute("SELECT * FROM facts WHERE id = ?", (clean_id,)).fetchone()
+            if not row:
+                return {"status": "rejected", "reason": "not_found_or_erased"}
+            fact = self._row_to_dict(row)
+            ok_m, m_reason = can_mutate_target(eff_ctx, fact)
+            if not ok_m:
+                return {"status": "rejected", "reason": m_reason}
+            if not _source_channel_allowed(eff_ctx, fact["applicable_channel"]):
+                return {"status": "rejected", "reason": "source_channel_denied"}
+            if fact["status"] == "forgotten":
+                return {"status": "rejected", "reason": "forgotten_fact_not_restorable"}
+            if fact["status"] != "revoked":
+                return {"status": "rejected", "reason": f"fact_not_revoked:{fact['status']}"}
+            if expected_revision is not None and int(fact.get("revision") or 1) != expected_revision:
+                return {"status": "rejected", "reason": "stale_revision"}
+            rev_row = conn.execute(
+                "SELECT * FROM fact_revocations WHERE fact_id = ? AND profile_id = ?",
+                (clean_id, eff_ctx.profile_id),
+            ).fetchone()
+            if rev_row is None or str(rev_row["previous_status"] or "") != "active":
+                return {"status": "rejected", "reason": "revocation_record_missing"}
+
+            slot_key = str(fact.get("slot_key") or "").strip()
+            mtype = str(fact.get("memory_type") or "fact").strip().lower()
+            rtype = str(fact.get("relation_type") or "").strip().lower()
+            if slot_key and mtype not in _MULTI_VALUE_TYPES and rtype not in _EPISODIC_RELATION_TYPES:
+                vis = normalize_visibility(fact.get("visibility"), fact.get("scope"))
+                sid_k = str(fact.get("session_id") or "") if vis == "session" else ""
+                ch_k = str(fact.get("applicable_channel") or "")
+                conflict = conn.execute(
+                    """
+                    SELECT id FROM facts
+                    WHERE status = 'active'
+                      AND id != ?
+                      AND profile_id = ?
+                      AND visibility = ?
+                      AND (CASE WHEN visibility = 'session' THEN session_id ELSE '' END) = ?
+                      AND owner_user_id = ?
+                      AND COALESCE(applicable_channel, '') = ?
+                      AND slot_key = ?
+                      AND memory_type NOT IN ('event', 'preference', 'temporary_state', 'relationship')
+                      AND relation_type NOT IN ('follow_up', 'state_update', 'temporary_state')
+                    LIMIT 1
+                    """,
+                    (clean_id, eff_ctx.profile_id, vis, sid_k, str(fact.get("owner_user_id") or ""), ch_k, slot_key),
+                ).fetchone()
+                if conflict is not None:
+                    return {
+                        "status": "rejected",
+                        "reason": "canonical_slot_conflict",
+                        "conflicting_fact_id": str(conflict["id"]),
+                    }
+
+            existing_blob = row["embedding"]
+            existing_model = str(row["embed_model"] or "")
+            if (
+                existing_blob is not None
+                and len(existing_blob) == self.embedder.dim * 4
+                and existing_model == self.embedder.model_name
+            ):
+                vec_bytes: Optional[bytes] = bytes(existing_blob)
+                emb_model: str = existing_model
+            elif fresh_vec_bytes is not None and fresh_emb_model is not None:
+                vec_bytes = fresh_vec_bytes
+                emb_model = fresh_emb_model
+            else:
+                return {"status": "rejected", "reason": "embedding_refresh_required"}
+
+            next_rev = int(fact.get("revision") or 1) + 1
+            prev_until = rev_row["previous_valid_until"]
+            rev_id = str(rev_row["revocation_id"])
+            try:
+                conn.execute(
+                    "UPDATE facts SET status = 'active', valid_until = ?, revision = ?, updated_at = ?, "
+                    "embedding = ?, embed_model = ? WHERE id = ?",
+                    (prev_until, next_rev, now_iso, vec_bytes, emb_model, clean_id),
+                )
+            except sqlite3.IntegrityError:
+                return {"status": "rejected", "reason": "canonical_slot_conflict"}
+
+            rel_rows = conn.execute(
+                "SELECT relationship_id, previous_valid_until FROM revoked_relationships "
+                "WHERE revocation_id = ? AND fact_id = ?",
+                (rev_id, clean_id),
+            ).fetchall()
+            restored_rels = 0
+            for rr in rel_rows:
+                cur = conn.execute(
+                    "UPDATE entity_relationships SET status = 'active', valid_until = ?, updated_at = ? "
+                    "WHERE id = ? AND source_fact_id = ? AND profile_id = ? AND status = 'revoked'",
+                    (rr["previous_valid_until"], now_iso, rr["relationship_id"], clean_id, eff_ctx.profile_id),
+                )
+                restored_rels += max(0, int(cur.rowcount or 0))
+            if restored_rels:
+                self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, {"restored": restored_rels})
+            conn.execute("DELETE FROM revoked_relationships WHERE fact_id = ?", (clean_id,))
+            conn.execute("DELETE FROM fact_revocations WHERE fact_id = ?", (clean_id,))
+            if isinstance(self.vector_backend, SqliteVecBackend) and vec_bytes is not None and len(vec_bytes) == self.embedder.dim * 4:
+                self.vector_backend.sync_upsert(conn, clean_id, vec_bytes, self.embedder.dim, emb_model)
+            self._log(
+                conn, "RESTORE",
+                profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id,
+                target_id=clean_id, slot_key=slot_key,
+                reason=safe_reason, source=source, ts=now_iso,
+            )
+            return {
+                "status": "restored",
+                "id": clean_id,
+                "revision": next_rev,
+                "restored_relationships": restored_rels,
+                "valid_until": prev_until,
+            }
+
+        res = self._write_tx("restore_fact", _tx)
+        if res.get("status") == "restored":
+            self._numpy_backend.invalidate()
+        return res
+
+    def list_revoked(
+        self,
+        *,
+        ctx: Optional[AccessContext] = None,
+        session_id: str = "",
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """List authorized reversibly revoked facts eligible for owner review/restoration."""
+        eff_ctx = ctx or self._ctx(session_id=session_id)
+        safe_limit = max(1, min(200, int(limit)))
+        clause, params = sql_retrieval_filter(eff_ctx, alias="f")
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                f"""
+                SELECT f.*, r.revocation_id, r.revoked_at, r.previous_valid_until, r.reason AS revocation_reason
+                FROM facts f
+                JOIN fact_revocations r ON r.fact_id = f.id AND r.profile_id = f.profile_id
+                WHERE f.status = 'revoked'
+                  AND {clause}
+                ORDER BY r.revoked_at DESC
+                LIMIT ?
+                """,
+                (*params, safe_limit),
+            ).fetchall()
+        return [self._row_to_dict(r) for r in rows]
 
     def archive_stale_facts(
         self,
@@ -3521,6 +3927,215 @@ class AstakosStore:
 
         return self._write_tx("archive_stale_facts", _tx)
 
+    def _hard_delete_facts_on_conn(
+        self,
+        conn: sqlite3.Connection,
+        rows: Sequence[sqlite3.Row],
+        *,
+        eff_ctx: AccessContext,
+        now_iso: str,
+        log_action: str,
+        source: str,
+        log_target_id: Optional[str],
+        log_reason: str,
+    ) -> Tuple[int, List[str], List[Tuple[str, int, str]]]:
+        """Unified permanent hard-delete engine with content-free audit tombstone and cleanup seq."""
+        ids = [str(r["id"]) for r in rows]
+        ph = ",".join("?" for _ in ids)
+        rel_rows = conn.execute(
+            f"SELECT id, subject_entity_id, object_entity_id FROM entity_relationships WHERE source_fact_id IN ({ph})",
+            tuple(ids),
+        ).fetchall()
+        rel_ids = [str(r["id"]) for r in rel_rows if r["id"]]
+
+        candidate_eids: Set[str] = set()
+        embed_candidates: List[Tuple[str, int, str]] = []
+        seen_embed: Set[Tuple[str, int, str]] = set()
+        for r in rows:
+            eid = str(r["entity_id"] or "")
+            if eid:
+                candidate_eids.add(eid)
+            model = str(r["embed_model"] or "") or self.embedder.model_name
+            blob = r["embedding"]
+            dim = (len(blob) // 4) if (blob and len(blob) % 4 == 0) else self.embedder.dim
+            content = str(r["content"] or "")
+            if content:
+                key = (model, int(dim), content)
+                if key not in seen_embed:
+                    seen_embed.add(key)
+                    embed_candidates.append(key)
+        alias_eids = conn.execute(
+            f"SELECT DISTINCT entity_id FROM fact_entity_aliases WHERE fact_id IN ({ph})",
+            tuple(ids),
+        ).fetchall()
+        for ar in alias_eids:
+            if ar["entity_id"]:
+                candidate_eids.add(str(ar["entity_id"]))
+        for rr in rel_rows:
+            if rr["subject_entity_id"]:
+                candidate_eids.add(str(rr["subject_entity_id"]))
+            if rr["object_entity_id"]:
+                candidate_eids.add(str(rr["object_entity_id"]))
+
+        conn.execute(f"DELETE FROM revoked_relationships WHERE fact_id IN ({ph})", tuple(ids))
+        conn.execute(f"DELETE FROM fact_revocations WHERE fact_id IN ({ph})", tuple(ids))
+        conn.execute(f"DELETE FROM entity_relationships WHERE source_fact_id IN ({ph})", tuple(ids))
+        conn.execute(f"DELETE FROM fact_entity_aliases WHERE fact_id IN ({ph})", tuple(ids))
+        conn.execute(f"DELETE FROM facts WHERE id IN ({ph})", tuple(ids))
+        conn.execute("INSERT INTO facts_fts(facts_fts) VALUES('optimize')")
+
+        # Only purge embedding cache keys whose exact (content, embed_model) is no longer
+        # referenced by any remaining fact row in astakos_memory.db.
+        unreferenced_embed_items: List[Tuple[str, int, str]] = []
+        for model, dim, content in embed_candidates:
+            still_used = conn.execute(
+                "SELECT 1 FROM facts WHERE content = ? AND embed_model = ? LIMIT 1",
+                (content, model),
+            ).fetchone()
+            if still_used is None:
+                unreferenced_embed_items.append((model, dim, content))
+
+        for eid in candidate_eids:
+            if not eid:
+                continue
+            ref_fact = conn.execute(
+                "SELECT 1 FROM facts WHERE profile_id = ? AND entity_id = ? LIMIT 1",
+                (eff_ctx.profile_id, eid),
+            ).fetchone()
+            if ref_fact is not None:
+                continue
+            ref_alias = conn.execute(
+                "SELECT 1 FROM fact_entity_aliases WHERE profile_id = ? AND entity_id = ? LIMIT 1",
+                (eff_ctx.profile_id, eid),
+            ).fetchone()
+            if ref_alias is not None:
+                continue
+            ref_rel = conn.execute(
+                "SELECT 1 FROM entity_relationships WHERE profile_id = ? "
+                "AND (subject_entity_id = ? OR object_entity_id = ?) LIMIT 1",
+                (eff_ctx.profile_id, eid, eid),
+            ).fetchone()
+            if ref_rel is None:
+                conn.execute(
+                    "DELETE FROM entities WHERE profile_id = ? AND entity_id = ?",
+                    (eff_ctx.profile_id, eid),
+                )
+
+        scrub_recall_traces_on_conn(conn, eff_ctx.profile_id, ids, rel_ids)
+        if isinstance(self.vector_backend, SqliteVecBackend):
+            self.vector_backend.sync_delete(conn, ids)
+
+        # Preserve (id, action, target_id, ts) intact so Bridge cursor/anchor tamper checks
+        # continue to work; scrub mutable metadata fields that could leak slots or reasons.
+        conn.execute(
+            f"UPDATE curator_log SET slot_key = NULL, reason = 'erased', session_id = '' "
+            f"WHERE profile_id = ? AND target_id IN ({ph})",
+            (eff_ctx.profile_id, *ids),
+        )
+        # Content-free audit tombstone: zero original text, zero private excerpts, zero content-derived hashes.
+        self._log(
+            conn, log_action,
+            profile_id=eff_ctx.profile_id, session_id="",
+            target_id=log_target_id, slot_key=None,
+            reason=log_reason, source=source, ts=now_iso,
+        )
+        conn.execute(
+            "UPDATE schema_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) "
+            "WHERE key = 'embed_cache_cleanup_target_seq'"
+        )
+        target_seq, _ = self._cleanup_seqs_on_conn(conn)
+        return target_seq, rel_ids, unreferenced_embed_items
+
+    def _run_post_erase_cleanup(
+        self,
+        target_seq: int,
+        unreferenced_embed_items: Sequence[Tuple[str, int, str]],
+    ) -> Tuple[Dict[str, Any], Dict[str, int]]:
+        self._numpy_backend.invalidate()
+        if self._fault_hook is not None:
+            self._fault_hook("post_erase_cache_cleanup")
+        invalidate_fn = getattr(self.embedder, "invalidate_texts", None)
+        cache_rep: Dict[str, Any] = {"status": "skipped", "deleted_rows": 0, "l1_removed": 0}
+        cleanup_ok = True
+        if callable(invalidate_fn) and unreferenced_embed_items:
+            try:
+                raw_rep = invalidate_fn(list(unreferenced_embed_items))
+                cache_rep = {"status": "cleaned", **(raw_rep if isinstance(raw_rep, dict) else {})}
+            except Exception as exc:
+                cleanup_ok = False
+                cache_rep = {"status": "pending_retry", "error": type(exc).__name__}
+        if cleanup_ok:
+            def _mark_done(conn: sqlite3.Connection) -> None:
+                conn.execute(
+                    "UPDATE schema_meta SET value = CAST(MAX(CAST(value AS INTEGER), ?) AS TEXT) "
+                    "WHERE key = 'embed_cache_cleanup_done_seq'",
+                    (int(target_seq),),
+                )
+            self._write_tx("mark_cleanup_done", _mark_done)
+        wal_rep = self._checkpoint_wal(mode="TRUNCATE")
+        return cache_rep, wal_rep
+
+    def erase_fact(
+        self,
+        fact_id: str,
+        *,
+        ctx: Optional[AccessContext] = None,
+        session_id: str = "",
+        explicit_confirm: bool = False,
+        expected_revision: Optional[int] = None,
+        source: str = "tool",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Permanently erase an authorized fact from Astakos Memory (does not alter backups or Hermes history)."""
+        if explicit_confirm is not True:
+            return {"status": "rejected", "reason": "explicit_confirm_required"}
+        clean_id = str(fact_id or "").strip() if isinstance(fact_id, str) else ""
+        if not clean_id:
+            return {"status": "rejected", "reason": "invalid_fact_id"}
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
+            return {"status": "rejected", "reason": "invalid_expected_revision"}
+        eff_ctx = ctx or self._ctx(session_id=session_id)
+        now_iso = _utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute("SELECT * FROM facts WHERE id = ?", (clean_id,)).fetchone()
+            if not row:
+                return {"status": "rejected", "reason": "not_found"}
+            fact = self._row_to_dict(row)
+            ok_m, m_reason = can_mutate_target(eff_ctx, fact)
+            if not ok_m:
+                return {"status": "rejected", "reason": m_reason}
+            if not _source_channel_allowed(eff_ctx, fact["applicable_channel"]):
+                return {"status": "rejected", "reason": "source_channel_denied"}
+            if expected_revision is not None and int(fact.get("revision") or 1) != expected_revision:
+                return {"status": "rejected", "reason": "stale_revision"}
+            target_seq, rel_ids, unref = self._hard_delete_facts_on_conn(
+                conn, [row],
+                eff_ctx=eff_ctx,
+                now_iso=now_iso,
+                log_action="ERASE",
+                source=source,
+                log_target_id=clean_id,
+                log_reason="erased",
+            )
+            return {
+                "status": "erased",
+                "id": clean_id,
+                "erased_relationships": len(rel_ids),
+                "_target_seq": target_seq,
+                "_unref": unref,
+            }
+
+        res = self._write_tx("erase_fact", _tx)
+        if res.get("status") != "erased":
+            return res
+        target_seq = int(res.pop("_target_seq"))
+        unref = res.pop("_unref")
+        cache_rep, wal_rep = self._run_post_erase_cleanup(target_seq, unref)
+        res["cache_cleanup"] = cache_rep
+        res["wal_checkpoint"] = wal_rep
+        return res
+
     def purge_forgotten_facts(
         self,
         *,
@@ -3531,54 +4146,125 @@ class AstakosStore:
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """Controlled permanent deletion ONLY for authorized forgotten facts past grace period."""
-        if not explicit_confirm:
+        if explicit_confirm is not True:
             return {"status": "rejected", "reason": "explicit_confirm_required", "purged_count": 0}
         eff_ctx = ctx or self._ctx()
         ref_dt = now or datetime.now(timezone.utc)
         if ref_dt.tzinfo is None:
             ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+        now_iso = ref_dt.isoformat()
         cutoff = (ref_dt - timedelta(days=int(older_than_days))).isoformat()
         profile_wide = bool(allow_profile_wide and eff_ctx.is_profile_admin)
-
-        purged_ids: List[str] = []
-        purged_rel_ids: List[str] = []
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
             if profile_wide:
                 rows = conn.execute(
-                    "SELECT id FROM facts WHERE profile_id = ? AND status = 'forgotten' AND updated_at < ?",
+                    "SELECT * FROM facts WHERE profile_id = ? AND status = 'forgotten' AND updated_at < ?",
                     (eff_ctx.profile_id, cutoff),
                 ).fetchall()
             else:
                 clause, params = sql_retrieval_filter(eff_ctx, alias="")
                 rows = conn.execute(
-                    f"SELECT id FROM facts WHERE {clause} AND status = 'forgotten' AND updated_at < ?",
+                    f"SELECT * FROM facts WHERE {clause} AND status = 'forgotten' AND updated_at < ?",
                     (*params, cutoff),
                 ).fetchall()
-            ids = [r["id"] for r in rows]
-            if ids:
-                ph = ",".join("?" for _ in ids)
-                rel_rows = conn.execute(
-                    f"SELECT id FROM entity_relationships WHERE source_fact_id IN ({ph})",
-                    tuple(ids),
-                ).fetchall()
-                purged_ids.extend(ids)
-                purged_rel_ids.extend(str(r["id"]) for r in rel_rows if r["id"])
-                conn.execute(f"DELETE FROM entity_relationships WHERE source_fact_id IN ({ph})", tuple(ids))
-                conn.execute(f"DELETE FROM fact_entity_aliases WHERE fact_id IN ({ph})", tuple(ids))
-                conn.execute(f"DELETE FROM facts WHERE id IN ({ph})", tuple(ids))
-                scrub_recall_traces_on_conn(conn, eff_ctx.profile_id, ids, purged_rel_ids)
-                if isinstance(self.vector_backend, SqliteVecBackend):
-                    self.vector_backend.sync_delete(conn, ids)
-                self._log(conn, "PURGE_FORGOTTEN", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, reason=f"count={len(ids)}", source="maintenance")
-            return {"status": "purged", "purged_count": len(ids), "profile_wide": profile_wide}
+            if not rows:
+                return {"status": "purged", "purged_count": 0, "profile_wide": profile_wide}
+            target_seq, _rel_ids, unref = self._hard_delete_facts_on_conn(
+                conn, rows,
+                eff_ctx=eff_ctx,
+                now_iso=now_iso,
+                log_action="PURGE_FORGOTTEN",
+                source="maintenance",
+                log_target_id=None,
+                log_reason=f"count={len(rows)}",
+            )
+            return {
+                "status": "purged",
+                "purged_count": len(rows),
+                "profile_wide": profile_wide,
+                "_target_seq": target_seq,
+                "_unref": unref,
+            }
 
-        return self._write_tx("purge_forgotten_facts", _tx)
+        res = self._write_tx("purge_forgotten_facts", _tx)
+        if "_target_seq" not in res:
+            return res
+        target_seq = int(res.pop("_target_seq"))
+        unref = res.pop("_unref")
+        cache_rep, wal_rep = self._run_post_erase_cleanup(target_seq, unref)
+        res["cache_cleanup"] = cache_rep
+        res["wal_checkpoint"] = wal_rep
+        return res
+
+    def recover_pending_cleanup(self) -> Dict[str, Any]:
+        """Idempotently finish interrupted cross-DB embedding cache cleanup without storing content hashes."""
+        with self._lock:
+            self._ensure_open()
+            target_seq, done_seq = self._cleanup_seqs_on_conn(self._conn)
+        if target_seq <= done_seq:
+            return {"status": "clean", "target_seq": target_seq, "done_seq": done_seq}
+        self._numpy_backend.invalidate()
+        cache_rep: Dict[str, Any] = {"status": "skipped", "cleared_rows": 0}
+        clear_fn = getattr(self.embedder, "clear_cache", None)
+        if callable(clear_fn):
+            try:
+                raw_rep = clear_fn()
+                cache_rep = {"status": "cleared", **(raw_rep if isinstance(raw_rep, dict) else {})}
+            except Exception as exc:
+                return {
+                    "status": "pending_retry",
+                    "target_seq": target_seq,
+                    "done_seq": done_seq,
+                    "error": type(exc).__name__,
+                }
+        def _mark_done(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE schema_meta SET value = CAST(MAX(CAST(value AS INTEGER), ?) AS TEXT) "
+                "WHERE key = 'embed_cache_cleanup_done_seq'",
+                (int(target_seq),),
+            )
+        self._write_tx("recover_cleanup_done", _mark_done)
+        wal_rep = self._checkpoint_wal(mode="TRUNCATE")
+        return {
+            "status": "recovered",
+            "target_seq": target_seq,
+            "done_seq": target_seq,
+            "cache_cleanup": cache_rep,
+            "wal_checkpoint": wal_rep,
+        }
+
+    def compact_storage(self, *, vacuum: bool = False, rebuild_fts: bool = True) -> Dict[str, Any]:
+        """Explicit maintenance: finish pending cleanup, rebuild FTS5, truncate WAL, optionally VACUUM."""
+        cleanup = self.recover_pending_cleanup()
+        fts_status = "skipped"
+        if rebuild_fts:
+            self._write_tx("rebuild_fts", lambda c: c.execute("INSERT INTO facts_fts(facts_fts) VALUES('rebuild')"))
+            fts_status = "rebuilt"
+        wal_before = self._checkpoint_wal(mode="TRUNCATE")
+        vacuum_status = "skipped"
+        wal_after = wal_before
+        if vacuum:
+            with self._lock:
+                self._ensure_open()
+                try:
+                    self._conn.execute("VACUUM")
+                    vacuum_status = "completed"
+                except sqlite3.OperationalError:
+                    vacuum_status = "skipped_busy"
+            if vacuum_status == "completed":
+                wal_after = self._checkpoint_wal(mode="TRUNCATE")
+        return {
+            "cleanup": cleanup,
+            "fts_status": fts_status,
+            "vacuum_status": vacuum_status,
+            "wal_checkpoint": wal_after,
+        }
 
     def reindex(self) -> int:
         with self._lock:
             self._ensure_open()
-            rows = self._conn.execute("SELECT id, content FROM facts WHERE status != 'forgotten'").fetchall()
+            rows = self._conn.execute("SELECT id, content FROM facts WHERE status NOT IN ('forgotten', 'revoked')").fetchall()
         if not rows:
             return 0
         vecs = self.embedder.embed_documents([r["content"] for r in rows])
@@ -4403,11 +5089,14 @@ class AstakosStore:
                 (eff_ctx.profile_id,),
             ).fetchall())
             qc = self._conn.execute("PRAGMA quick_check").fetchone()[0]
+            target_seq, done_seq = self._cleanup_seqs_on_conn(self._conn)
         return {
             "profile_id_hash": canonical_entity_id(eff_ctx.profile_id)[:16],
             "schema_version": SCHEMA_VERSION,
             "vector_backend": self.vector_backend.backend_name,
             "sqlite_quick_check": str(qc),
+            "secure_delete": bool(self._secure_delete_enabled),
+            "pending_cleanup": bool(target_seq > done_seq),
             "fact_counts_by_status": status_counts,
             "active_facts_by_type": type_counts,
             "entity_count": ent_count,

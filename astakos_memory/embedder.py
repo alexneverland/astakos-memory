@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional, Protocol, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
 
@@ -25,6 +25,16 @@ class Embedder(Protocol):
 
     def embed_query(self, text: str) -> np.ndarray: ...
     def embed_documents(self, texts: Iterable[str]) -> List[np.ndarray]: ...
+    def invalidate_texts(self, items: Sequence[Tuple[str, int, str]]) -> Dict[str, Any]:
+        if self._cache is None:
+            return {"deleted_rows": 0, "l1_removed": 0, "wal_checkpoint": None}
+        return self._cache.delete_texts(items)
+
+    def clear_cache(self) -> Dict[str, Any]:
+        if self._cache is None:
+            return {"cleared_rows": 0, "wal_checkpoint": None}
+        return self._cache.clear_all()
+
     def cache_stats(self) -> Dict[str, Any]: ...
     def close(self) -> None: ...
 
@@ -78,6 +88,7 @@ class SqliteEmbeddingsCache:
         conn = sqlite3.connect(str(self.db_path), timeout=10, isolation_level=None, check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA secure_delete=ON")
         return conn
 
     def _init_db(self) -> None:
@@ -210,6 +221,90 @@ class SqliteEmbeddingsCache:
     def clear_l1(self) -> None:
         with self._lock:
             self._l1.clear()
+
+    def checkpoint_wal(self) -> Dict[str, int]:
+        if self._closed or not self.db_path.exists():
+            return {"busy": 0, "log": 0, "checkpointed": 0}
+        conn = None
+        try:
+            conn = self._connect()
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if row is None:
+                return {"busy": 0, "log": 0, "checkpointed": 0}
+            return {"busy": int(row[0]), "log": int(row[1]), "checkpointed": int(row[2])}
+        except Exception:
+            return {"busy": 1, "log": 0, "checkpointed": 0}
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def delete_texts(self, items: Sequence[Tuple[str, int, str]]) -> Dict[str, Any]:
+        if self._closed or not items:
+            return {"deleted_rows": 0, "l1_removed": 0, "wal_checkpoint": None}
+        keys: List[str] = []
+        seen: set[str] = set()
+        for model, dim, text in items:
+            for role in ("document", "query"):
+                key = self.make_key(str(model), int(dim), role, str(text))
+                if key not in seen:
+                    seen.add(key)
+                    keys.append(key)
+        l1_removed = 0
+        with self._lock:
+            for key in keys:
+                if self._l1.pop(key, None) is not None:
+                    l1_removed += 1
+        deleted_rows = 0
+        if self.db_path.exists() and keys:
+            conn = None
+            try:
+                conn = self._connect()
+                conn.execute("BEGIN IMMEDIATE")
+                for i in range(0, len(keys), 200):
+                    chunk = keys[i : i + 200]
+                    ph = ",".join("?" for _ in chunk)
+                    cur = conn.execute(f"DELETE FROM embeddings_cache WHERE key IN ({ph})", tuple(chunk))
+                    deleted_rows += max(0, int(cur.rowcount or 0))
+                conn.execute("COMMIT")
+            except Exception:
+                if conn is not None:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                raise
+            finally:
+                if conn is not None:
+                    conn.close()
+        wal_report = self.checkpoint_wal()
+        return {"deleted_rows": deleted_rows, "l1_removed": l1_removed, "wal_checkpoint": wal_report}
+
+    def clear_all(self) -> Dict[str, Any]:
+        if self._closed:
+            return {"cleared_rows": 0, "wal_checkpoint": None}
+        with self._lock:
+            self._l1.clear()
+        cleared_rows = 0
+        if self.db_path.exists():
+            conn = None
+            try:
+                conn = self._connect()
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute("DELETE FROM embeddings_cache")
+                cleared_rows = max(0, int(cur.rowcount or 0))
+                conn.execute("COMMIT")
+            except Exception:
+                if conn is not None:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                raise
+            finally:
+                if conn is not None:
+                    conn.close()
+        wal_report = self.checkpoint_wal()
+        return {"cleared_rows": cleared_rows, "wal_checkpoint": wal_report}
 
     def stats(self) -> Dict[str, Any]:
         l2_rows = 0
@@ -345,6 +440,16 @@ class FastEmbedMultilingualEmbedder:
 
         return [v for v in out if v is not None]
 
+    def invalidate_texts(self, items: Sequence[Tuple[str, int, str]]) -> Dict[str, Any]:
+        if self._cache is None:
+            return {"deleted_rows": 0, "l1_removed": 0, "wal_checkpoint": None}
+        return self._cache.delete_texts(items)
+
+    def clear_cache(self) -> Dict[str, Any]:
+        if self._cache is None:
+            return {"cleared_rows": 0, "wal_checkpoint": None}
+        return self._cache.clear_all()
+
     def cache_stats(self) -> Dict[str, Any]:
         base = {
             "model_name": self.model_name,
@@ -391,6 +496,16 @@ class HashEmbedder:
 
     def embed_documents(self, texts: Iterable[str]) -> List[np.ndarray]:
         return [self._embed_one(t) for t in texts]
+
+    def invalidate_texts(self, items: Sequence[Tuple[str, int, str]]) -> Dict[str, Any]:
+        if self._cache is None:
+            return {"deleted_rows": 0, "l1_removed": 0, "wal_checkpoint": None}
+        return self._cache.delete_texts(items)
+
+    def clear_cache(self) -> Dict[str, Any]:
+        if self._cache is None:
+            return {"cleared_rows": 0, "wal_checkpoint": None}
+        return self._cache.clear_all()
 
     def cache_stats(self) -> Dict[str, Any]:
         return {"model_name": self.model_name, "dim": self.dim, "shared_runtime_loaded": True}
