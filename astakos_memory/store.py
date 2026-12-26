@@ -82,6 +82,28 @@ from .recovery import (
 from .vector_backend import NumpyExactCosineBackend, SqliteVecBackend, VectorSearchBackend
 
 SCHEMA_VERSION = 3
+NATIVE_MEMORY_PROVENANCE_SOURCE = "hermes_native_memory"
+_SAFE_SCOPE_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_NATIVE_MIRROR_COUNTER_KEYS = (
+    "added",
+    "replaced",
+    "removed",
+    "skipped_origin",
+    "skipped_authz",
+    "skipped_privacy",
+    "skipped_dedup_or_revoked",
+    "skipped_unmatched",
+)
+
+
+def native_memory_provenance_ref(target: str, content: str) -> str:
+    """Stable opaque provenance key derived from target and folded text (zero raw prose)."""
+    clean_t = str(target or "memory").strip().lower()
+    if clean_t not in {"memory", "user"}:
+        clean_t = "memory"
+    clean_c = " ".join(str(content or "").split())
+    digest = hashlib.sha256(fold_greek(clean_c).encode("utf-8")).hexdigest()[:16]
+    return f"native:{clean_t}:{digest}"
 
 MEMORY_TYPES = frozenset(
     {"fact", "preference", "decision", "event", "procedure", "relationship", "temporary_state"}
@@ -5203,6 +5225,132 @@ class AstakosStore:
             return int(cur.rowcount or 0)
 
         return int(self._write_tx("release_recovery_leases", _tx))
+
+    def find_native_mirrored_fact(
+        self,
+        ctx: AccessContext,
+        *,
+        provenance_ref: str,
+        visibility: str,
+        session_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Locate an active, authorized fact previously mirrored from Hermes native memory."""
+        if not provenance_ref:
+            return None
+        norm_vis = normalize_visibility(visibility)
+        eff_sid = session_id if norm_vis == "session" else ""
+        clause, params = sql_retrieval_filter(ctx, alias="")
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                f"SELECT * FROM facts WHERE status = 'active' "
+                f"AND provenance_source = ? AND provenance_ref = ? "
+                f"AND visibility = ? AND (CASE WHEN visibility = 'session' THEN session_id ELSE '' END) = ? "
+                f"AND COALESCE(applicable_channel, '') = '' AND owner_user_id = ? "
+                f"AND {clause} ORDER BY updated_at DESC LIMIT 1",
+                (
+                    NATIVE_MEMORY_PROVENANCE_SOURCE,
+                    provenance_ref,
+                    norm_vis,
+                    eff_sid,
+                    str(ctx.user_id or ""),
+                    *params,
+                ),
+            ).fetchone()
+        return self._row_to_dict(row) if row is not None else None
+
+    def has_deactivated_native_fact(
+        self,
+        ctx: AccessContext,
+        *,
+        provenance_refs: Sequence[str],
+        content_folded: str,
+        visibility: str,
+        session_id: str,
+    ) -> bool:
+        """Return True if an authorized revoked/forgotten fact blocks resurrecting a native write."""
+        norm_vis = normalize_visibility(visibility)
+        eff_sid = session_id if norm_vis == "session" else ""
+        refs = [str(r) for r in provenance_refs if r]
+        with self._lock:
+            self._ensure_open()
+            if refs:
+                ph = ",".join("?" for _ in refs)
+                row = self._conn.execute(
+                    f"SELECT 1 FROM facts WHERE profile_id = ? AND owner_user_id = ? "
+                    f"AND status IN ('revoked', 'forgotten') "
+                    f"AND provenance_source = ? AND provenance_ref IN ({ph}) "
+                    f"AND visibility = ? AND (CASE WHEN visibility = 'session' THEN session_id ELSE '' END) = ? "
+                    f"LIMIT 1",
+                    (
+                        ctx.profile_id,
+                        str(ctx.user_id or ""),
+                        NATIVE_MEMORY_PROVENANCE_SOURCE,
+                        *refs,
+                        norm_vis,
+                        eff_sid,
+                    ),
+                ).fetchone()
+                if row is not None:
+                    return True
+            if content_folded:
+                row2 = self._conn.execute(
+                    "SELECT 1 FROM facts WHERE profile_id = ? AND owner_user_id = ? "
+                    "AND status IN ('revoked', 'forgotten') "
+                    "AND content_folded = ? "
+                    "AND visibility = ? AND (CASE WHEN visibility = 'session' THEN session_id ELSE '' END) = ? "
+                    "LIMIT 1",
+                    (
+                        ctx.profile_id,
+                        str(ctx.user_id or ""),
+                        content_folded,
+                        norm_vis,
+                        eff_sid,
+                    ),
+                ).fetchone()
+                if row2 is not None:
+                    return True
+        return False
+
+    def record_native_mirror_event(
+        self,
+        event_key: str,
+        *,
+        target: str = "",
+        scope_version: str = "",
+    ) -> None:
+        """Atomically record a zero-PII native-memory mirror counter and optional opaque scope version."""
+        clean_key = str(event_key or "").strip().lower()
+        if clean_key not in _NATIVE_MIRROR_COUNTER_KEYS:
+            return
+        clean_tgt = str(target or "").strip().lower()
+        clean_ver = str(scope_version or "").strip()
+        valid_ver = clean_ver if (clean_tgt in {"memory", "user"} and _SAFE_SCOPE_VERSION_RE.fullmatch(clean_ver)) else ""
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            self._meta_inc(conn, f"native_mirror_{clean_key}", 1)
+            if valid_ver:
+                conn.execute(
+                    "INSERT INTO schema_meta(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (f"native_mirror_scope_{clean_tgt}", valid_ver),
+                )
+
+        self._write_tx("record_curator_metric", _tx)
+
+    def get_native_mirror_stats(self) -> Dict[str, Any]:
+        """Read-only zero-PII counters and opaque scope versions for native-memory mirroring."""
+        with self._lock:
+            self._ensure_open()
+            counters = {
+                key: self._meta_int(self._conn, f"native_mirror_{key}", 0)
+                for key in _NATIVE_MIRROR_COUNTER_KEYS
+            }
+            scope_versions = {
+                tgt: self._meta_str(self._conn, f"native_mirror_scope_{tgt}", "")
+                for tgt in ("memory", "user")
+            }
+        return {"counters": counters, "scope_versions": scope_versions}
 
     def recover_pending_cleanup(self) -> Dict[str, Any]:
         """Idempotently finish interrupted cross-DB embedding cache cleanup without storing content hashes."""

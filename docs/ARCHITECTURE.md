@@ -16,6 +16,7 @@ Astakos Memory separates **write-side curation** (LLM-assisted extraction + dete
 | [`astakos_memory/text_norm.py`](../astakos_memory/text_norm.py) | NFKD Greek folding (`ς -> σ`), conservative inflection stemmer, token-level Greeklish normalization preserving technical tokens, trivial-turn prefilter, canonical `strip_dangerous_unicode()`, fail-closed `<private>...</private>` exclusion (`strip_private_blocks`), and defense-in-depth secret scrubber. |
 | [`astakos_memory/embedder.py`](../astakos_memory/embedder.py) | Thread-safe local ONNX pool (`paraphrase-multilingual-mpnet-base-v2`, 768-dim) with bounded in-memory L1 cache and SQLite L2 embedding cache. |
 | [`astakos_memory/vector_backend.py`](../astakos_memory/vector_backend.py) | `VectorSearchBackend` abstraction (`NumpyExactCosineBackend` default, `SqliteVecBackend` optional). |
+| [`astakos_memory/diagnostics.py`](../astakos_memory/diagnostics.py) | Read-only, zero-PII unified ecosystem diagnostics reusing `store.get_diagnostics()` across Memory, Bridge, Explorer, embeddings, native memory mirroring, and configuration health (plus standalone CLI). |
 | [`astakos_memory/recovery.py`](../astakos_memory/recovery.py) | Bounded, privacy-screened outage recovery queue helpers (`curator_recovery_queue`, `recovery_seen_turns`), exponential backoff, compact payload screening, and overdue delayed-followup checks. |
 | [`astakos_memory/migration.py`](../astakos_memory/migration.py) | Portable CLI for read-only dry-run audit, conservative migration apply, idempotency, and batch rollback. |
 
@@ -195,3 +196,19 @@ When the pinned curator provider fails transiently (`quota_exhausted`, `timeout`
 - **No retry storms**: Exponential backoff (`quota_exhausted`: 5 min base, capped 60 min; `timeout` / `provider_unavailable`: 1 min base, capped 30 min) persists in `schema_meta`. While cooldown is active, eligible turns enqueue with zero LLM calls. Non-transient failures (`auth_rejected`, `invalid_json`) are never enqueued.
 - **Chronological & Bridge follow-up safety**: Every replayed write carries `replay_observed_at`. Older delayed turns never overwrite newer canonical slots or unslotted conflicting facts, never resurrect revoked/forgotten/erased records, preserve `observed_at` while keeping `created_at` / `updated_at` / `valid_from` monotonic, respect `scheduling_handled` / `followup_handled`, and reject overdue pending `followup_v1` reminders or already-resolved episodes.
 - **Diagnostics**: `get_diagnostics()` / `astakos_stats` exposes zero-PII `curator_recovery` counts (`pending`, `in_flight`, `recovered`, `expired`, `rejected`, `backoff_active`, `consecutive_failures`, limits) scoped to the caller unless `is_profile_admin=True`.
+
+## Hermes Native Memory Integration & Unified Diagnostics (Phase 1.5)
+
+### One-Way Native Memory Mirroring (`on_memory_write`)
+Astakos implements Hermes's official `MemoryProvider.on_memory_write(action, target, content, metadata)` hook to mirror **foreground `assistant_tool` built-in `memory` tool writes** (`add`, `patch`→`replace`, `replace`, `remove`, including batched `operations[]`) one-way into Astakos Memory with **zero LLM calls** and **zero writes back to `MEMORY.md` / `USER.md`**.
+
+- Mirrored rows carry `provenance_source = 'hermes_native_memory'`, opaque `provenance_ref = 'native:<target>:<sha256>'`, `verification_state = 'assistant_inferred'`, `visibility = 'user_private'` (or `'session'` when ownerless), and `applicable_channel = None`.
+- Authoritative `metadata["previous_content"]` is required for `replace` and `remove` (never guessing from `old_text`). `remove` reversibly revokes only active mirrored native rows; `user_confirmed` Astakos facts are never overwritten or revoked.
+- Mirrored items are recorded in the active turn slot (`recalled_tool_items` + `memory` tool marker) so `sync_turn()` does not circularly duplicate the entry on the same turn.
+- Verified **Hermes SDK gaps** (documented honestly without core patches, monkey patches, or file watchers):
+  1. `agent/background_review.py:build_memory_write_metadata()` omits caller identity (`user_id`, `author_id`, `author_is_bot`, `gateway_session_key`, `verified_channel`). In linked-owner mode, `on_memory_write()` relies on the active `_TurnSlot` and fails closed when absent.
+  2. Out-of-band native writes (`/memory approve` via `apply_memory_pending`, `/memory` slash commands, `agent/learning_mutations.py`, and manual edits to `MEMORY.md`/`USER.md`) do not invoke `on_memory_write()`.
+  3. No official SDK API exists to suppress native `MEMORY.md`/`USER.md` prompt snapshots or propagate Astakos revocations/erasures back to native files.
+
+### Unified Read-Only Ecosystem Diagnostics
+`astakos_stats` and `python -m astakos_memory.diagnostics --hermes-home <path>` reuse `AstakosStore.get_diagnostics()` and append a read-only `ecosystem` report covering installed/loaded versions (Memory, Bridge, Explorer, Python/Hermes), database integrity and schema compatibility (Memory v3, Bridge v6, Explorer contracts), embedding backend availability (without downloading/loading ONNX), curator recovery queue/backoff, native mirror counters/scope versions, configuration health, `overall_status` (`healthy` / `degraded` / `incompatible`), and actionable warning codes. No automatic repairs, no background polling, zero PII/credentials.
