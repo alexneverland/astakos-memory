@@ -863,6 +863,121 @@ class TestCuratorOutageRecovery(unittest.TestCase):
         self.assertEqual(len(p._store.list_active(ctx=p._ctx)), 0)
         p.shutdown()
 
+    def test_queued_sequence_add_update_forget_replays_in_chronological_order(self) -> None:
+        """Codex P1 #5062863831: replay persistence time must not shadow logical evidence time."""
+        t0 = self.clock.now
+        t1 = t0 + timedelta(minutes=1)
+        t2 = t0 + timedelta(minutes=2)
+        t_replay = t0 + timedelta(hours=2)
+        state = {"mode": "fail"}
+
+        def llm(_sys: str, usr: str) -> str:
+            if state["mode"] == "fail":
+                raise RuntimeError("503 unavailable")
+            umsg = self._user_msg(usr)
+            if "dark theme" in umsg:
+                return json.dumps({"ops": [{
+                    "action": "ADD",
+                    "content": "Owner prefers dark theme",
+                    "slot_key": "ui.theme",
+                    "memory_type": "fact",
+                    "verification_state": "user_confirmed",
+                }]})
+            if "light theme" in umsg:
+                existing_id = ""
+                if "<untrusted_existing_memories>" in usr:
+                    s = usr.find("[{")
+                    e = usr.find("</untrusted_existing_memories>")
+                    if s >= 0 and e > s:
+                        parsed = json.loads(usr[s:e].strip())
+                        for item in parsed:
+                            if item.get("slot_key") == "ui.theme":
+                                existing_id = item["id"]
+                return json.dumps({"ops": [{
+                    "action": "UPDATE",
+                    "replaces_id": existing_id,
+                    "content": "Owner prefers light theme",
+                    "slot_key": "ui.theme",
+                    "memory_type": "fact",
+                    "verification_state": "user_confirmed",
+                }]})
+            if "forget theme" in umsg:
+                existing_id = ""
+                if "<untrusted_existing_memories>" in usr:
+                    s = usr.find("[{")
+                    e = usr.find("</untrusted_existing_memories>")
+                    if s >= 0 and e > s:
+                        parsed = json.loads(usr[s:e].strip())
+                        for item in parsed:
+                            if item.get("slot_key") == "ui.theme":
+                                existing_id = item["id"]
+                return json.dumps({"ops": [{
+                    "action": "UPDATE",
+                    "replaces_id": existing_id,
+                    "content": "Owner prefers solarized theme",
+                    "slot_key": "ui.theme",
+                    "memory_type": "fact",
+                    "verification_state": "user_confirmed",
+                }]})
+            return '{"ops": []}'
+
+        p = self._make_provider(llm)
+        self._run_turn(p, 1, "I prefer dark theme")
+        self.clock.now = t1
+        self._run_turn(p, 2, "Actually I switched to light theme")
+        self.clock.now = t2
+        self._run_turn(p, 3, "Actually forget theme and use solarized theme")
+        self.assertEqual(len(self._queue_rows()), 3)
+
+        # Replay all 3 at t_replay (+2h): 10:00 ADD, 10:01 UPDATE, 10:02 UPDATE must all succeed!
+        self.clock.now = t_replay
+        state["mode"] = "ok"
+        res = p.recover_pending_turns(max_items=5, now=t_replay)
+        self.assertEqual(res["recovered"], 3)
+        self.assertEqual(res["rejected"], 0)
+        active = p._store.list_active(ctx=p._ctx)
+        self.assertEqual([f["content"] for f in active], ["Owner prefers solarized theme"])
+        self.assertEqual(active[0]["observed_at"], t2.isoformat())
+        self.assertEqual(active[0]["revision"], 3)
+
+        # Now prove a LIVE revoke at t_replay + 5m clears replay chronology and blocks an older delayed update
+        t_live_revoke = t_replay + timedelta(minutes=5)
+        f_sol = active[0]
+        self.assertEqual(p._store.revoke_fact(f_sol["id"], ctx=p._ctx, now=t_live_revoke)["status"], "revoked")
+        upd_old = p._store.update_fact(
+            "Old delayed override",
+            ctx=p._ctx, replaces_id=f_sol["id"],
+            memory_type="fact", verification_state="user_confirmed",
+            now=t_live_revoke + timedelta(minutes=1),
+            replay_observed_at=t2 + timedelta(minutes=1),
+        )
+        self.assertEqual(upd_old["status"], "rejected")
+
+        # Also prove sequential replay of queued 10:00 ADD followed by 10:01 FORGET works
+        f_tmp = p._store.add_fact(
+            "Temporary note to forget",
+            ctx=p._ctx, slot_key="tmp.note", memory_type="fact",
+            verification_state="user_confirmed", now=t_replay + timedelta(minutes=10),
+            replay_observed_at=t0,
+        )
+        self.assertEqual(f_tmp["status"], "added")
+        self.assertTrue(p._store.forget_fact(
+            f_tmp["id"], ctx=p._ctx, now=t_replay + timedelta(minutes=10),
+            replay_observed_at=t1,
+        ))
+        # While a stale 09:59 forget on a 10:00 fact stays rejected
+        f_keep = p._store.add_fact(
+            "Keep this note",
+            ctx=p._ctx, slot_key="tmp.keep", memory_type="fact",
+            verification_state="user_confirmed", now=t_replay + timedelta(minutes=10),
+            replay_observed_at=t0,
+        )
+        self.assertFalse(p._store.forget_fact(
+            f_keep["id"], ctx=p._ctx, now=t_replay + timedelta(minutes=10),
+            replay_observed_at=t0 - timedelta(minutes=1),
+        ))
+        p.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

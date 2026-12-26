@@ -188,7 +188,7 @@ of existing memories.
 
 ## Bounded Curator Outage Recovery (Phase 1.4)
 
-When the pinned curator provider fails transiently (`quota_exhausted`, `timeout`, or `provider_unavailable`) with strict `allow_fallback=False`, Astakos Memory preserves eligible turns in a bounded, durable recovery queue inside `astakos_memory.db` (`curator_recovery_queue` and content-free `recovery_seen_turns`), keeping `schema_meta.schema_version = '3'` with zero companion changes required for Bridge or Explorer.
+When the pinned curator provider fails transiently (`quota_exhausted`, `timeout`, or `provider_unavailable`) with strict `allow_fallback=False`, Astakos Memory preserves eligible turns in a bounded, durable recovery queue inside `astakos_memory.db` (`curator_recovery_queue`, content-free `recovery_seen_turns`, and `fact_replay_chronology`), keeping `schema_meta.schema_version = '3'` with zero companion changes required for Bridge or Explorer.
 
 - **No daemon, zero normal-path overhead**: Replay is piggybacked on existing `sync_turn()` calls after a healthy curator probe succeeds (and available explicitly via `recover_pending_turns()`). Normal healthy turns perform the exact same single LLM call.
 - **Justified defaults** (configurable and clamped): `max_items = 64` (1–256, buffers multi-day personal outages without unbounded history), `ttl_hours = 72` (1–168, spans quota resets without retaining stale turns), `max_attempts = 5` (1–10, paired with exponential backoff), `max_replay_per_turn = 2` (1–8, avoids stalling live turns), and `lease_seconds = 120` (matches curator timeout for crash-safe reclamation).

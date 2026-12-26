@@ -1692,7 +1692,53 @@ class AstakosStore:
             AstakosStore._record_relationship_counts(conn, profile_id, now_iso, {new_status: count})
 
     @staticmethod
-    def _fact_latest_ts(row: Any) -> Optional[datetime]:
+    def _set_fact_chronology(
+        conn: sqlite3.Connection,
+        fact_ids: Sequence[str],
+        replay_obs_iso: Optional[str],
+    ) -> None:
+        clean_ids = [str(fid) for fid in fact_ids if fid]
+        if not clean_ids:
+            return
+        if replay_obs_iso is not None:
+            for fid in clean_ids:
+                row = conn.execute(
+                    "SELECT evidence_at FROM fact_replay_chronology WHERE fact_id = ?",
+                    (fid,),
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO fact_replay_chronology(fact_id, evidence_at) VALUES (?, ?)",
+                        (fid, replay_obs_iso),
+                    )
+                else:
+                    prev_dt = parse_iso_utc(row[0])
+                    new_dt = parse_iso_utc(replay_obs_iso)
+                    if prev_dt is None or (new_dt is not None and new_dt > prev_dt):
+                        conn.execute(
+                            "UPDATE fact_replay_chronology SET evidence_at = ? WHERE fact_id = ?",
+                            (replay_obs_iso, fid),
+                        )
+        else:
+            ph = ",".join("?" for _ in clean_ids)
+            conn.execute(f"DELETE FROM fact_replay_chronology WHERE fact_id IN ({ph})", tuple(clean_ids))
+
+    @staticmethod
+    def _fact_latest_ts(row: Any, conn: Optional[sqlite3.Connection] = None) -> Optional[datetime]:
+        if conn is not None:
+            try:
+                fid = row["id"]
+            except (KeyError, IndexError, TypeError):
+                fid = None
+            if fid:
+                chron = conn.execute(
+                    "SELECT evidence_at FROM fact_replay_chronology WHERE fact_id = ?",
+                    (str(fid),),
+                ).fetchone()
+                if chron is not None:
+                    cdt = parse_iso_utc(chron[0])
+                    if cdt is not None:
+                        return cdt
         latest: Optional[datetime] = None
         for col in ("observed_at", "updated_at", "valid_from", "created_at"):
             try:
@@ -1724,12 +1770,12 @@ class AstakosStore:
         if not slot_key:
             return False
         rows = conn.execute(
-            "SELECT observed_at, updated_at, valid_from, created_at FROM facts "
+            "SELECT id, observed_at, updated_at, valid_from, created_at FROM facts "
             "WHERE profile_id = ? AND owner_user_id = ? AND slot_key = ?",
             (profile_id, owner_user_id, slot_key),
         ).fetchall()
         for r in rows:
-            ts = self._fact_latest_ts(r)
+            ts = self._fact_latest_ts(r, conn)
             if ts is not None and ts > replay_obs_dt:
                 return True
         return False
@@ -1745,7 +1791,7 @@ class AstakosStore:
         replay_obs_dt: datetime,
     ) -> bool:
         rows = conn.execute(
-            "SELECT status, memory_type, relation_type, structured_value_json, "
+            "SELECT id, status, memory_type, relation_type, structured_value_json, "
             "observed_at, updated_at, valid_from, created_at "
             "FROM facts WHERE profile_id = ? AND owner_user_id = ? "
             "AND structured_value_json LIKE '%\"followup_v1\"%'",
@@ -1765,7 +1811,7 @@ class AstakosStore:
                 return True
             if canonical_status(proj.get("status")) in FOLLOWUP_RESOLVED:
                 return True
-            ts = self._fact_latest_ts(r)
+            ts = self._fact_latest_ts(r, conn)
             if ts is not None and ts > replay_obs_dt:
                 return True
         return False
@@ -1958,7 +2004,7 @@ class AstakosStore:
                 ).fetchall()
                 for dr in delta_rows:
                     d_dict = self._row_to_dict(dr)
-                    d_ts = self._fact_latest_ts(dr)
+                    d_ts = self._fact_latest_ts(dr, conn)
                     if d_ts is None or d_ts <= replay_obs_dt:
                         continue
                     same_emb = str(d_dict.get("embed_model") or "") == emb_model
@@ -2048,6 +2094,7 @@ class AstakosStore:
                             "UPDATE facts SET memory_type = ?, valid_until = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
                             (mtype if mtype in {"temporary_state", "event"} else old["memory_type"], valid_until, now_iso, old["id"]),
                         )
+                        self._set_fact_chronology(conn, [old["id"]], obs_iso if replay_obs_dt is not None else None)
                         conn.execute(
                             "UPDATE entity_relationships SET valid_until = ?, updated_at = ? WHERE source_fact_id = ? AND status = 'active' AND expiry_is_current(valid_until, ?)",
                             (valid_until, now_iso, old["id"], valid_until),
@@ -2136,6 +2183,8 @@ class AstakosStore:
             )
             if isinstance(self.vector_backend, SqliteVecBackend):
                 self.vector_backend.sync_upsert(conn, fid, vec_bytes, self.embedder.dim, emb_model)
+            if replay_obs_dt is not None:
+                self._set_fact_chronology(conn, [fid], obs_iso)
             self._log(conn, "ADD", profile_id=eff_ctx.profile_id, session_id=eff_sid, target_id=fid, slot_key=slot_key, reason=mtype, source=source, ts=now_iso)
             return {"status": "added", "id": fid, "revision": 1}
 
@@ -2279,7 +2328,7 @@ class AstakosStore:
             if fact["revision"] != expected_revision:
                 return {"status": "rejected", "reason": "stale_revision"}
             if replay_obs_dt is not None:
-                t_ts = self._fact_latest_ts(row)
+                t_ts = self._fact_latest_ts(row, conn)
                 if t_ts is not None and t_ts > replay_obs_dt:
                     return {"status": "rejected", "reason": "stale_delayed_replay"}
             counts = Counter()
@@ -2555,7 +2604,7 @@ class AstakosStore:
                 if expected_revision is not None and int(t.get("revision") or 1) != int(expected_revision):
                     return {"status": "rejected", "reason": "stale_revision", "expected": expected_revision, "actual": t.get("revision")}
                 if replay_obs_dt is not None:
-                    t_ts = self._fact_latest_ts(t)
+                    t_ts = self._fact_latest_ts(t, conn)
                     if t_ts is not None and t_ts > replay_obs_dt:
                         return {"status": "rejected", "reason": "stale_delayed_replay"}
                 if vstate == "assistant_inferred" and t.get("verification_state") == "user_confirmed":
@@ -2841,6 +2890,9 @@ class AstakosStore:
             if isinstance(self.vector_backend, SqliteVecBackend):
                 self.vector_backend.sync_delete(conn, superseded_ids)
                 self.vector_backend.sync_upsert(conn, new_id, vec_bytes, self.embedder.dim, emb_model)
+            self._set_fact_chronology(
+                conn, [*superseded_ids, new_id], obs_iso if replay_obs_dt is not None else None
+            )
             self._log(conn, "UPDATE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=new_id, slot_key=eff_slot, reason=f"superseded={','.join(superseded_ids)}", source=source, ts=now_iso)
             return {"status": "updated", "id": new_id, "revision": next_rev, "superseded_ids": superseded_ids}
 
@@ -3066,6 +3118,7 @@ class AstakosStore:
                     (new_id, json.dumps([new_id]), now_iso, now_iso, now_iso, primary["id"]),
                 )
                 self._retire_relationships_for_sources(conn, superseded_ids, new_status="superseded", now_iso=now_iso)
+                self._set_fact_chronology(conn, [*superseded_ids, new_id], None)
 
                 conn.execute(
                     """
@@ -3197,7 +3250,7 @@ class AstakosStore:
             if expected_revision is not None and int(parent.get("revision") or 1) != int(expected_revision):
                 return {"status": "rejected", "reason": "stale_revision"}
             if replay_obs_dt is not None:
-                p_ts = self._fact_latest_ts(prow)
+                p_ts = self._fact_latest_ts(prow, conn)
                 if p_ts is not None and p_ts > replay_obs_dt:
                     return {"status": "rejected", "reason": "stale_delayed_replay"}
 
@@ -3371,6 +3424,9 @@ class AstakosStore:
 
             if isinstance(self.vector_backend, SqliteVecBackend):
                 self.vector_backend.sync_delete(conn, [replaces_id])
+            self._set_fact_chronology(
+                conn, [replaces_id, *new_ids], obs_iso if replay_obs_dt is not None else None
+            )
             self._log(conn, "SPLIT_UPDATE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=replaces_id, slot_key=parent.get("slot_key"), reason=f"replaced_by={','.join(new_ids)}", source=source, ts=now_iso)
             return {"status": "split_updated", "replaces_id": replaces_id, "new_ids": new_ids, "revision": next_rev}
 
@@ -3456,7 +3512,7 @@ class AstakosStore:
                 if s["status"] != "active":
                     return {"status": "rejected", "reason": f"inactive_source_in_merge:{s['status']}"}
                 if replay_obs_dt is not None:
-                    s_ts = self._fact_latest_ts(s)
+                    s_ts = self._fact_latest_ts(s, conn)
                     if s_ts is not None and s_ts > replay_obs_dt:
                         return {"status": "rejected", "reason": "stale_delayed_replay"}
 
@@ -3669,6 +3725,9 @@ class AstakosStore:
             if isinstance(self.vector_backend, SqliteVecBackend):
                 self.vector_backend.sync_delete(conn, valid_ids)
                 self.vector_backend.sync_upsert(conn, new_id, vec_bytes, self.embedder.dim, emb_model)
+            self._set_fact_chronology(
+                conn, [*valid_ids, new_id], obs_iso if replay_obs_dt is not None else None
+            )
             self._log(conn, "MERGE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=new_id, slot_key=eff_slot, reason=f"merged={','.join(valid_ids)}", source=source, ts=now_iso)
             return {"status": "merged", "id": new_id, "merged_ids": valid_ids, "revision": next_rev}
 
@@ -3782,6 +3841,7 @@ class AstakosStore:
             )
         self._retire_relationships_for_sources(conn, [fact_id], new_status=target_status, now_iso=now_iso)
         scrub_recall_traces_on_conn(conn, eff_ctx.profile_id, [fact_id], all_rel_ids)
+        self._set_fact_chronology(conn, [fact_id], None)
         if isinstance(self.vector_backend, SqliteVecBackend):
             self.vector_backend.sync_delete(conn, [fact_id])
         self._log(
@@ -3816,7 +3876,7 @@ class AstakosStore:
             if not row or row["status"] == "forgotten":
                 return False
             if replay_obs_dt is not None:
-                r_ts = self._fact_latest_ts(row)
+                r_ts = self._fact_latest_ts(row, conn)
                 if r_ts is not None and r_ts > replay_obs_dt:
                     return False
             fact = self._row_to_dict(row)
@@ -3833,6 +3893,8 @@ class AstakosStore:
                 source=source,
                 now_iso=now_iso,
             )
+            if replay_obs_dt is not None:
+                self._set_fact_chronology(conn, [fact_id], replay_obs_dt.isoformat())
             return True
 
         ok = bool(self._write_tx("forget_fact", _tx))
@@ -4064,6 +4126,7 @@ class AstakosStore:
                 self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, {"restored": restored_rels})
             conn.execute("DELETE FROM revoked_relationships WHERE fact_id = ?", (clean_id,))
             conn.execute("DELETE FROM fact_revocations WHERE fact_id = ?", (clean_id,))
+            self._set_fact_chronology(conn, [clean_id], None)
             if isinstance(self.vector_backend, SqliteVecBackend) and vec_bytes is not None and len(vec_bytes) == self.embedder.dim * 4:
                 self.vector_backend.sync_upsert(conn, clean_id, vec_bytes, self.embedder.dim, emb_model)
             self._log(
@@ -4170,6 +4233,7 @@ class AstakosStore:
                     conn.execute("UPDATE facts SET status = 'archived', updated_at = ? WHERE id = ?", (now_iso, r["id"]))
                     self._log(conn, "ARCHIVE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=r["id"], slot_key=r["slot_key"], reason=f"stale>{older_than_days}d,imp={r['importance']:.2f},recalls=0", source="maintenance", ts=now_iso)
                 self._retire_relationships_for_sources(conn, ids, new_status="archived", now_iso=now_iso)
+                self._set_fact_chronology(conn, ids, None)
                 if isinstance(self.vector_backend, SqliteVecBackend):
                     self.vector_backend.sync_delete(conn, ids)
             return {"archived_count": len(ids), "archived_ids": ids, "dry_run": dry_run, "profile_wide": profile_wide}
@@ -4228,6 +4292,7 @@ class AstakosStore:
 
         conn.execute(f"DELETE FROM revoked_relationships WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_revocations WHERE fact_id IN ({ph})", tuple(ids))
+        conn.execute(f"DELETE FROM fact_replay_chronology WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM entity_relationships WHERE source_fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_entity_aliases WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM facts WHERE id IN ({ph})", tuple(ids))

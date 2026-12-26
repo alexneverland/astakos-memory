@@ -587,3 +587,11 @@ def init_recovery_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS fact_replay_chronology (
+            fact_id     TEXT PRIMARY KEY,
+            evidence_at TEXT NOT NULL
+        )
+        """
+    )
