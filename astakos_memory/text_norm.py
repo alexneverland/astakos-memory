@@ -297,6 +297,72 @@ def strip_dangerous_unicode(text: str) -> str:
     return "".join(ch for ch in text if not _is_dangerous_codepoint(ord(ch)))
 
 
+_PRIVATE_TAG_RE = re.compile(
+    r"<\s*(/)?\s*private(?=(?:\s|/|>|\Z))[^>]*(?:>|\Z)",
+    re.IGNORECASE,
+)
+
+
+def strip_private_blocks(text: str) -> Tuple[str, bool]:
+    """Strip user-controlled <private>...</private> blocks fail-closed.
+
+    Handles nested blocks, unclosed openers (discarded to end of string), unclosed
+    malformed tags, self-closing tags, attributes, case-insensitivity, stray/orphan
+    closers (discarding preceding text), and Unicode-obfuscated tag names.
+    Astakos-specific privacy protection only: does not affect Hermes main-model egress
+    or Hermes session transcripts.
+    """
+    if not text:
+        return "", False
+    original = str(text)
+    normalized = strip_dangerous_unicode(original)
+    if not _PRIVATE_TAG_RE.search(normalized):
+        return original, False
+    out: List[str] = []
+    depth = 0
+    pos = 0
+    for match in _PRIVATE_TAG_RE.finditer(normalized):
+        if depth == 0 and match.start() > pos:
+            out.append(normalized[pos:match.start()])
+        raw_tag = match.group(0)
+        is_close = bool(match.group(1))
+        is_self_close = (not is_close) and raw_tag.rstrip().endswith("/>")
+        if is_close:
+            if depth > 0:
+                depth -= 1
+            else:
+                # Fail-closed on stray/orphan closing tag (e.g., typo in opening tag).
+                out.clear()
+        elif not is_self_close:
+            depth += 1
+        pos = match.end()
+    if depth == 0 and pos < len(normalized):
+        out.append(normalized[pos:])
+    cleaned = "".join(out)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]*\r?\n[ \t]*", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, True
+
+
+def contains_private_marker(text: str) -> bool:
+    """True when text contains any <private> opening, closing, self-closing, or malformed marker."""
+    if not text:
+        return False
+    return bool(_PRIVATE_TAG_RE.search(strip_dangerous_unicode(str(text))))
+
+
+def payload_contains_private_marker(obj: Any) -> bool:
+    """Recursively check whether any string key or value contains a <private> marker."""
+    if isinstance(obj, str):
+        return contains_private_marker(obj)
+    if isinstance(obj, dict):
+        return any(payload_contains_private_marker(k) or payload_contains_private_marker(v) for k, v in obj.items())
+    if isinstance(obj, (list, tuple, set)):
+        return any(payload_contains_private_marker(x) for x in obj)
+    return False
+
+
 def detect_secret_kinds(text: str) -> List[str]:
     """Return list of matched secret pattern kinds (checks raw, Unicode-normalized, and Greek-folded forms)."""
     s = text or ""

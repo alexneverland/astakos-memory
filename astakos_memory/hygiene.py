@@ -14,7 +14,14 @@ from typing import Any, Mapping, Optional, Sequence, Tuple, Union
 
 from .authz import normalize_visibility
 from .store import _expiry_is_current, _is_episode, _structured_equal
-from .text_norm import _is_dangerous_codepoint, fold_greek, strip_dangerous_unicode
+from .text_norm import (
+    _is_dangerous_codepoint,
+    contains_private_marker,
+    fold_greek,
+    payload_contains_private_marker,
+    strip_dangerous_unicode,
+    strip_private_blocks,
+)
 
 # Dangerous Unicode stripping is defined canonically in text_norm.py so secret
 # screening and sanitization always observe the same normalized text.

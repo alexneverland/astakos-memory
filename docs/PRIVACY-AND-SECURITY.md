@@ -37,6 +37,15 @@ When `allow_fallback: false`:
 - `text_norm.contains_secret()` blocks API keys (`sk-`, `AIza`, `ghp_`, `xox`, `AKIA`), OAuth/Bearer/Basic headers, JWTs, SSH/WireGuard private keys, credential URLs, and common `.env`/password patterns prior to persistence, logs, caches, or LLM transmission.
 - *Limitations*: Render sanitization, delimiter fencing, and structural envelope matching are **defense-in-depth** measures and **do not eliminate all prompt-injection risks**. Determined adversarial text inside trusted user inputs or unlabelled legacy runtime messages may still influence downstream model behavior. Regex secret scrubbing is heuristic and cannot identify unknown custom token formats.
 
+## User-Controlled `<private>...</private>` Content Exclusion (Phase 1.3A)
+
+Users can mark sensitive passages with `<private>...</private>` tags to exclude them from Astakos Memory:
+
+- **Fail-closed parsing (`text_norm.strip_private_blocks`)**: Handles nested blocks, case-insensitive tags with attributes, self-closing `<private/>`, unclosed openers or malformed `<private...` tags (discarded to end of string), stray/orphan `</private>` closers (discarding preceding text), and Unicode-obfuscated tag names (normalized via `strip_dangerous_unicode()` first). Similar unrelated tags (e.g., `<privateers>`) are preserved.
+- **Excluded before every Astakos stage**: `<private>` content is stripped before curator LLM egress, embedding generation and `embeddings_cache.db`, fact extraction, relationship evidence, `curator_log` reasons, recall traces, `on_pre_compress()`, `prefetch()`, `astakos_recall`/`astakos_history`, verified steering, and Bridge follow-up batch capture. Non-private Greek, Greeklish, and English content in the same message is preserved.
+- **Echo and explicit-write protection**: On mixed turns containing `<private>` markers in user input or verified steering, the main assistant reply is withheld from curation and `_previous_assistant_by_identity` so model echoes cannot re-enter Astakos Memory. On purely private turns, explicit write tools (`astakos_remember`, `astakos_schedule_reminder`, `astakos_merge`, `astakos_confirm_batch`) fail closed with `private_turn_excluded`. Direct store/tool payloads containing `<private>` markers fail closed with `private_content_excluded`.
+- **Important Scope Limitation**: `<private>...</private>` is **Astakos-specific privacy protection only**. It does **not** prevent the original message from reaching Hermes's main conversation model, tool calls outside Astakos, or being stored in Hermes session transcripts/history.
+
 ## Grouped reminder confirmation
 
 Grouped turns deny ordinary Memory writes and share their mutation verdict with
