@@ -7,6 +7,9 @@ provides_tools:
   - astakos_schedule_reminder
   - astakos_recall
   - astakos_forget
+  - astakos_revoke
+  - astakos_restore
+  - astakos_erase
   - astakos_history
   - astakos_merge
   - astakos_archive_stale

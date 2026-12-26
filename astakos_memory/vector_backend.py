@@ -140,6 +140,12 @@ class SqliteVecBackend:
             import sqlite_vec  # type: ignore
 
             self._vec_mod = sqlite_vec
+            try:
+                conn.execute("SELECT vec_version()").fetchone()
+                self._available = True
+                return True
+            except sqlite3.OperationalError:
+                pass
             conn.enable_load_extension(True)
             try:
                 sqlite_vec.load(conn)

@@ -99,7 +99,7 @@ class FollowupCompletionSafeguardsTests(unittest.TestCase):
         self.assertFalse(hasattr(p, "_clarification_prefetch_block"))
         names = [s["name"] for s in p.get_tool_schemas()]
         self.assertNotIn("astakos_clarify_followup", names)
-        self.assertEqual(len(names), 9)
+        self.assertEqual(len(names), 12)
         self.assertNotIn("astakos_clarify_followup", p.system_prompt_block())
 
         with tempfile.TemporaryDirectory() as td:

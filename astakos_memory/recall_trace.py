@@ -1227,7 +1227,7 @@ def _fetch_live_ids(
             chunk = fl[i : i + 200]
             ph = ",".join("?" for _ in chunk)
             rows = conn.execute(
-                f"SELECT id FROM facts WHERE profile_id = ? AND status != 'forgotten' AND id IN ({ph})",
+                f"SELECT id FROM facts WHERE profile_id = ? AND status NOT IN ('forgotten', 'revoked') AND id IN ({ph})",
                 (profile_id, *chunk),
             ).fetchall()
             live_fids.update(str(r[0]) for r in rows)
@@ -1237,7 +1237,7 @@ def _fetch_live_ids(
             chunk = rl[i : i + 200]
             ph = ",".join("?" for _ in chunk)
             rows = conn.execute(
-                f"SELECT id FROM entity_relationships WHERE profile_id = ? AND status != 'forgotten' AND id IN ({ph})",
+                f"SELECT id FROM entity_relationships WHERE profile_id = ? AND status NOT IN ('forgotten', 'revoked') AND id IN ({ph})",
                 (profile_id, *chunk),
             ).fetchall()
             live_rids.update(str(r[0]) for r in rows)
