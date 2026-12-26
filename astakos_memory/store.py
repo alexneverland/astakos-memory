@@ -5265,48 +5265,33 @@ class AstakosStore:
         *,
         provenance_refs: Sequence[str],
         content_folded: str,
-        visibility: str,
-        session_id: str,
+        visibility: str = "",
+        session_id: str = "",
     ) -> bool:
         """Return True if an authorized revoked/forgotten fact blocks resurrecting a native write."""
-        norm_vis = normalize_visibility(visibility)
-        eff_sid = session_id if norm_vis == "session" else ""
+        del visibility, session_id
         refs = [str(r) for r in provenance_refs if r]
+        clause, params = sql_retrieval_filter(ctx, alias="")
         with self._lock:
             self._ensure_open()
             if refs:
                 ph = ",".join("?" for _ in refs)
                 row = self._conn.execute(
-                    f"SELECT 1 FROM facts WHERE profile_id = ? AND owner_user_id = ? "
+                    f"SELECT 1 FROM facts WHERE ({clause}) "
                     f"AND status IN ('revoked', 'forgotten') "
                     f"AND provenance_source = ? AND provenance_ref IN ({ph}) "
-                    f"AND visibility = ? AND (CASE WHEN visibility = 'session' THEN session_id ELSE '' END) = ? "
                     f"LIMIT 1",
-                    (
-                        ctx.profile_id,
-                        str(ctx.user_id or ""),
-                        NATIVE_MEMORY_PROVENANCE_SOURCE,
-                        *refs,
-                        norm_vis,
-                        eff_sid,
-                    ),
+                    (*params, NATIVE_MEMORY_PROVENANCE_SOURCE, *refs),
                 ).fetchone()
                 if row is not None:
                     return True
             if content_folded:
                 row2 = self._conn.execute(
-                    "SELECT 1 FROM facts WHERE profile_id = ? AND owner_user_id = ? "
-                    "AND status IN ('revoked', 'forgotten') "
-                    "AND content_folded = ? "
-                    "AND visibility = ? AND (CASE WHEN visibility = 'session' THEN session_id ELSE '' END) = ? "
-                    "LIMIT 1",
-                    (
-                        ctx.profile_id,
-                        str(ctx.user_id or ""),
-                        content_folded,
-                        norm_vis,
-                        eff_sid,
-                    ),
+                    f"SELECT 1 FROM facts WHERE ({clause}) "
+                    f"AND status IN ('revoked', 'forgotten') "
+                    f"AND content_folded = ? "
+                    f"LIMIT 1",
+                    (*params, content_folded),
                 ).fetchone()
                 if row2 is not None:
                     return True

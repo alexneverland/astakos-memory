@@ -1820,6 +1820,9 @@ class AstakosMemoryProvider(MemoryProvider):
             )[0]:
                 store.record_native_mirror_event("skipped_origin", target=tgt, scope_version=scope_ver)
                 return
+            if not turn_allows_ordinary_write(slot.batch_turn):
+                store.record_native_mirror_event("skipped_authz", target=tgt, scope_version=scope_ver)
+                return
             tctx = self._turn_ctx(session_id=slot.ctx.session_id)
         else:
             if linked_owners or base_ctx.is_multiplexed:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -457,6 +458,81 @@ class TestNativeMemoryAndDiagnostics(unittest.TestCase):
         self.assertEqual(diag["ecosystem"]["configuration_health"]["curator_provider"], "[REDACTED]")
         self.assertFalse(diag["ecosystem"]["configuration_health"]["native_memory_mirror_enabled"])
         self.assertNotIn("sk-proj-1234567890abcdefghijklmnop", json.dumps(diag))
+
+    def test_native_mirror_respects_grouped_turn_write_fence(self) -> None:
+        from astakos_memory.batch_confirmation import BatchTurn
+        from astakos_memory.reminder_context import ReminderReference
+
+        p = self._make_provider()
+        p.on_turn_start(1, "Reply to grouped reminder", session_id="sess-1", author_id="owner-1", platform="desktop")
+        slot = p._turn_slot_var.get()
+        self.assertIsNotNone(slot)
+        slot.batch_turn = BatchTurn(
+            reference=ReminderReference(
+                fact_id="f-1",
+                revision=1,
+                message="grouped reminder",
+                additional_facts=(("f-2", 1),),
+            ),
+            assistant_uid="u-1",
+            assistant_id=1,
+            user="done",
+            actor="owner-1",
+        )
+        p.on_memory_write("add", "memory", "Should be blocked by grouped fence", metadata=self._fg_meta())
+        self.assertEqual(len(p._store.list_active(ctx=p._ctx)), 0)
+        self.assertEqual(p._store.get_native_mirror_stats()["counters"]["skipped_authz"], 1)
+
+    def test_native_mirror_non_resurrection_cross_visibility_and_isolation(self) -> None:
+        p = self._make_provider()
+        p.on_turn_start(1, "Normal turn", session_id="sess-1", author_id="owner-1", platform="desktop")
+        # 1. Owner's global fact is forgotten -> native mirror into user_private must NOT resurrect it
+        gf = p._store.add_fact(
+            "Do not resurrect global note",
+            ctx=p._ctx,
+            visibility="global",
+            memory_type="fact",
+            verification_state="user_confirmed",
+            now=datetime.now(timezone.utc),
+        )
+        self.assertEqual(gf["status"], "added")
+        p._store.forget_fact(gf["id"], ctx=p._ctx, reason="owner_forget")
+        p.on_memory_write("add", "memory", "Do not resurrect global note", metadata=self._fg_meta())
+        self.assertEqual(len(p._store.list_active(ctx=p._ctx)), 0)
+
+        # 2. Foreign user's deactivated private fact must NOT block owner's native mirror
+        other_ctx = p._ctx.with_turn(user_id="other-user", session_id="other-sess")
+        of = p._store.add_fact(
+            "Shared phrasing note",
+            ctx=other_ctx,
+            visibility="user_private",
+            memory_type="fact",
+            verification_state="user_confirmed",
+            now=datetime.now(timezone.utc),
+        )
+        p._store.forget_fact(of["id"], ctx=other_ctx, reason="other_forget")
+        p.on_memory_write("add", "memory", "Shared phrasing note", metadata=self._fg_meta())
+        self.assertEqual([f["content"] for f in p._store.list_active(ctx=p._ctx)], ["Shared phrasing note"])
+
+        # 3. Deactivated foreign-channel fact must NOT block owner's desktop mirror
+        tg_ctx = replace(
+            p._ctx,
+            origin_channel="telegram",
+            verified_channel="telegram",
+            gateway_session_key="agent:main:telegram:dm:owner-1",
+        )
+        tf = p._store.add_fact(
+            "Telegram only retired note",
+            ctx=tg_ctx,
+            visibility="user_private",
+            applicable_channel="telegram",
+            memory_type="fact",
+            verification_state="user_confirmed",
+            now=datetime.now(timezone.utc),
+        )
+        p._store.forget_fact(tf["id"], ctx=tg_ctx, reason="tg_forget")
+        p.on_memory_write("add", "memory", "Telegram only retired note", metadata=self._fg_meta())
+        self.assertIn("Telegram only retired note", [f["content"] for f in p._store.list_active(ctx=p._ctx)])
 
 
 if __name__ == "__main__":
