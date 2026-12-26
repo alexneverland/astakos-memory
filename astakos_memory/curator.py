@@ -24,6 +24,7 @@ from .hygiene import (
     strip_injected_memory_blocks,
 )
 from .reminder_context import ReminderReference, select_batch_member
+from .recovery import is_delayed_followup_overdue
 from .followup import (
     FOLLOWUP_RESOLVED,
     canonical_status,
@@ -1255,6 +1256,7 @@ class AstakosCurator:
         recalled_contents: Sequence[Union[str, RecalledMemoryItem]] = (),
         memory_read_tools_used: Sequence[str] = (),
         network_window: Callable[[], ContextManager[None]] = nullcontext,
+        replay_observed_at: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         eff_ctx = ctx or self.store._ctx(session_id=session_id, origin_channel=origin_channel)
         share_owner_channels = bool(share_owner_channels is True and eff_ctx.user_id
@@ -1263,6 +1265,7 @@ class AstakosCurator:
         raw_prev = str(previous_assistant_text or "")
         host_local_time = now is None
         now = now or datetime.now().astimezone()
+        replay_obs_iso = replay_observed_at.isoformat(timespec="seconds") if replay_observed_at is not None else ""
 
         # Strip explicit user-controlled <private>...</private> blocks BEFORE secret checks,
         # synthetic detection, embeddings, shortlist, and LLM egress.
@@ -1607,6 +1610,11 @@ class AstakosCurator:
             + _format_pending_ambiguity_note(omitted_pending, ambiguous_short_reply=ambiguous_short_pending)
             + (f"<untrusted_previous_assistant_turn>\n{safe_prev}\n</untrusted_previous_assistant_turn>\n\n" if safe_prev else "")
             + request_anchor
+            + (
+                f"Note: This is a delayed historical turn originally observed at {replay_obs_iso}. "
+                "Do not overwrite newer facts or recreate completed/cancelled follow-ups or elapsed timers.\n"
+                if replay_observed_at is not None else ""
+            )
             + schedule_block
             + reminder_block
             + f"<untrusted_user_message>\n{safe_user}\n</untrusted_user_message>\n\n"
@@ -1887,7 +1895,10 @@ class AstakosCurator:
                 continue
 
             if action == "FORGET":
-                ok = self.store.forget_fact(op["replaces_id"], ctx=eff_ctx, reason="curator_forget", now=now)
+                ok = self.store.forget_fact(
+                    op["replaces_id"], ctx=eff_ctx, reason="curator_forget", now=now,
+                    replay_observed_at=replay_observed_at,
+                )
                 if ok:
                     wrote_count += 1
                 else:
@@ -1949,6 +1960,22 @@ class AstakosCurator:
             except (TypeError, ValueError, OverflowError):
                 importance = 0.75
 
+            if action in {"ADD", "UPDATE"} and replay_observed_at is not None and not is_rel_enrichment:
+                op_sv = op.get("structured_value") if isinstance(op.get("structured_value"), Mapping) else None
+                if op_sv is not None:
+                    overdue, ov_reason = is_delayed_followup_overdue(
+                        op_sv,
+                        op.get("valid_until") if isinstance(op.get("valid_until"), str) else None,
+                        replay_observed_at=replay_observed_at,
+                        replay_now=now,
+                        memory_type=str(op.get("memory_type") or "fact"),
+                        relation_type=str(op.get("relation_type") or ""),
+                    )
+                    if overdue:
+                        had_invalid_op = True
+                        results[orig_idx] = {"action": action, "status": "rejected", "reason": ov_reason}
+                        continue
+
             if action == "SPLIT_UPDATE":
                 if old_episode:
                     had_invalid_op = True
@@ -1963,6 +1990,7 @@ class AstakosCurator:
                     origin_channel=eff_ctx.origin_channel or origin_channel,
                     now=now,
                     host_local_time=host_local_time,
+                    replay_observed_at=replay_observed_at,
                 )
                 if res.get("status") == "split_updated":
                     wrote_count += 1
@@ -2001,6 +2029,7 @@ class AstakosCurator:
                     ),
                     now=now,
                     host_local_time=host_local_time,
+                    replay_observed_at=replay_observed_at,
                 )
                 if res.get("status") == "merged":
                     wrote_count += 1
@@ -2031,6 +2060,7 @@ class AstakosCurator:
                     res = self.store.enrich_relationships(
                         replaces_id, target["revision"], op.get("relationships"),
                         ctx=eff_ctx, evidence=owner_edge_evidence, now=now,
+                        replay_observed_at=replay_observed_at,
                     )
                     wrote_count += res["status"] == "updated"
                     dup_count += res["status"] == "unchanged"
@@ -2092,6 +2122,7 @@ class AstakosCurator:
                     pending_completion_validator=completion_validator,
                     now=datetime.now().astimezone() if episodic and host_local_time else now,
                     host_local_time=host_local_time,
+                    replay_observed_at=replay_observed_at,
                 )
                 st = res.get("status")
                 if st == "updated":
@@ -2244,6 +2275,7 @@ class AstakosCurator:
                     relationship_evidence=owner_edge_evidence if op["verification_state"] == "user_confirmed" else "",
                     now=now,
                     host_local_time=host_local_time,
+                    replay_observed_at=replay_observed_at,
                 )
                 st = res.get("status")
                 if st in {"added", "updated"}:
