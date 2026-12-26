@@ -23,6 +23,7 @@ PLUGIN_FILES = (
     "hygiene.py",
     "migration.py",
     "recall_trace.py",
+    "recovery.py",
     "store.py",
     "text_norm.py",
     "vector_backend.py",

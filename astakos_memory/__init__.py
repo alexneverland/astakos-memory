@@ -25,8 +25,26 @@ from .authz import (
     resolve_verified_channel,
 )
 from .batch_intent import exact_future_time
-from .curator import AstakosCurator, CuratorConfig, LLMCallable
-from .reminder_context import current_steered_turn, resolve_reminder_reference
+from .curator import AstakosCurator, CuratorConfig, LLMCallable, should_skip_curate
+from .reminder_context import ReminderReference, _safe_profile_file_status, current_steered_turn, resolve_reminder_reference
+from .recovery import (
+    DEFAULT_LEASE_SECONDS,
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_MAX_QUEUE_ITEMS,
+    DEFAULT_MAX_REPLAY_PER_TURN,
+    DEFAULT_TTL_HOURS,
+    TRANSIENT_CURATOR_OUTCOMES,
+    build_recovery_payload,
+    clamp_recovery_max_attempts,
+    clamp_recovery_max_items,
+    clamp_recovery_max_replay_per_turn,
+    clamp_recovery_ttl_hours,
+    compute_backoff_seconds,
+    derive_turn_id,
+    deserialize_recalled_items,
+    parse_iso_utc,
+    payload_has_secret_or_private,
+)
 from .batch_confirmation import (
     BatchTurn, capture_batch_turn, recheck_batch_turn, prepare_proposal,
     ask_human, commit_proposal, host_interrupted, _MAX_ROUNDS, _CONFIRM_TTL_SECONDS,
@@ -335,6 +353,12 @@ class AstakosMemoryProvider(MemoryProvider):
         self._previous_assistant_by_identity: Dict[Tuple[str, str, str], str] = {}
         self._last_session_user: Dict[Tuple[str, str], str] = {}
         self._session_flags: Dict[str, Any] = {}
+        self._recovery_max_items = DEFAULT_MAX_QUEUE_ITEMS
+        self._recovery_ttl_hours = DEFAULT_TTL_HOURS
+        self._recovery_max_attempts = DEFAULT_MAX_ATTEMPTS
+        self._recovery_max_replay_per_turn = DEFAULT_MAX_REPLAY_PER_TURN
+        self._active_recovery_leases: set[str] = set()
+        self._clock: Optional[Any] = None
 
     @property
     def name(self) -> str:
@@ -392,6 +416,13 @@ class AstakosMemoryProvider(MemoryProvider):
 
         self._show_recall_notification = kwargs.get("show_recall_notification", file_cfg.get("show_recall_notification", False)) is True
         self._shared_owner_channels = file_cfg.get("shared_owner_channels", False) is True
+        self._recovery_max_items = clamp_recovery_max_items(kwargs.get("recovery_max_items", file_cfg.get("recovery_max_items", DEFAULT_MAX_QUEUE_ITEMS)))
+        self._recovery_ttl_hours = clamp_recovery_ttl_hours(kwargs.get("recovery_ttl_hours", file_cfg.get("recovery_ttl_hours", DEFAULT_TTL_HOURS)))
+        self._recovery_max_attempts = clamp_recovery_max_attempts(kwargs.get("recovery_max_attempts", file_cfg.get("recovery_max_attempts", DEFAULT_MAX_ATTEMPTS)))
+        self._recovery_max_replay_per_turn = clamp_recovery_max_replay_per_turn(kwargs.get("recovery_max_replay_per_turn", file_cfg.get("recovery_max_replay_per_turn", DEFAULT_MAX_REPLAY_PER_TURN)))
+        self._active_recovery_leases = set()
+        if callable(kwargs.get("clock")):
+            self._clock = kwargs["clock"]
         # Defer recall_tracing_enabled & max_per_profile authorization to AstakosStore.__init__()
         # under its synchronized SQLite read-transaction / rollback-generation boundary.
         req_trace_enabled: Optional[bool] = (
@@ -451,6 +482,9 @@ class AstakosMemoryProvider(MemoryProvider):
             recall_tracing_config_path=cfg_file,
             recall_trace_db_path=kwargs.get("recall_trace_db_path"),
         )
+        self._store._recovery_max_items = self._recovery_max_items
+        self._store._recovery_ttl_hours = self._recovery_ttl_hours
+        self._store._recovery_max_attempts = self._recovery_max_attempts
         self._recall_tracing_enabled = self._store.recall_tracing_enabled
         self._recall_trace_max_per_profile = self._store._recall_trace_max_per_profile
         curator_cfg = CuratorConfig(
@@ -581,6 +615,10 @@ class AstakosMemoryProvider(MemoryProvider):
             {"key": "show_recall_notification", "description": "Show routine recall count notifications", "default": False, "type": "boolean"},
             {"key": "shared_owner_channels", "description": "Share newly curated private memories across verified linked owner channels; preserve session and explicit tool scopes", "default": False, "type": "boolean"},
             {"key": "recall_trace_max_per_profile", "description": "Maximum bounded recall traces retained per profile (1-500)", "default": 500, "type": "integer"},
+            {"key": "recovery_max_items", "description": "Maximum queued turns retained during curator outage (1-256)", "default": DEFAULT_MAX_QUEUE_ITEMS, "type": "integer"},
+            {"key": "recovery_ttl_hours", "description": "Maximum hours a queued outage turn is retained (1-168)", "default": DEFAULT_TTL_HOURS, "type": "integer"},
+            {"key": "recovery_max_attempts", "description": "Maximum replay attempts per queued outage turn (1-10)", "default": DEFAULT_MAX_ATTEMPTS, "type": "integer"},
+            {"key": "recovery_max_replay_per_turn", "description": "Maximum queued outage turns replayed per live turn (1-8)", "default": DEFAULT_MAX_REPLAY_PER_TURN, "type": "integer"},
         ]
 
     def save_config(self, values: Dict[str, Any], hermes_home: str) -> None:
@@ -591,6 +629,14 @@ class AstakosMemoryProvider(MemoryProvider):
         clean = {k: values[k] for k in values if k in allowed and not contains_secret(str(values[k]))}
         if "recall_trace_max_per_profile" in clean:
             clean["recall_trace_max_per_profile"] = clamp_max_traces(clean["recall_trace_max_per_profile"])
+        if "recovery_max_items" in clean:
+            clean["recovery_max_items"] = clamp_recovery_max_items(clean["recovery_max_items"])
+        if "recovery_ttl_hours" in clean:
+            clean["recovery_ttl_hours"] = clamp_recovery_ttl_hours(clean["recovery_ttl_hours"])
+        if "recovery_max_attempts" in clean:
+            clean["recovery_max_attempts"] = clamp_recovery_max_attempts(clean["recovery_max_attempts"])
+        if "recovery_max_replay_per_turn" in clean:
+            clean["recovery_max_replay_per_turn"] = clamp_recovery_max_replay_per_turn(clean["recovery_max_replay_per_turn"])
         atomic_write_json_file(target, clean)
 
     def read_config_fields(self, hermes_home: str) -> Dict[str, Any]:
@@ -712,7 +758,7 @@ class AstakosMemoryProvider(MemoryProvider):
             ctx=turn_ctx,
             has_author=bool(clean_aid) and not is_bot,
             is_bot=is_bot,
-            started_at=datetime.now().astimezone(),
+            started_at=self._now(),
             turn_number=turn_number,
             turn_origin=turn_origin,
             display_kind=display_kind,
@@ -979,6 +1025,377 @@ class AstakosMemoryProvider(MemoryProvider):
         self._recall_tracing_enabled = self._store.recall_tracing_enabled
         return output
 
+    def _now(self) -> datetime:
+        if callable(self._clock):
+            val = self._clock()
+            if isinstance(val, datetime):
+                return val if val.tzinfo is not None else val.astimezone()
+        return datetime.now().astimezone()
+
+    @staticmethod
+    def _extract_host_turn_id(raw_messages: Optional[list[dict[str, Any]]]) -> str:
+        try:
+            mid = _host_turn_message_id()
+            if mid:
+                return str(mid)
+        except Exception:
+            pass
+        if raw_messages:
+            for row in reversed(raw_messages[-32:]):
+                if isinstance(row, Mapping) and row.get("role") == "user" and row.get("display_kind") != "steer":
+                    uid = row.get("message_uid")
+                    if isinstance(uid, str) and uid.strip():
+                        return uid.strip()
+                    break
+        return ""
+
+    def _enqueue_recovery_turn(
+        self,
+        store: AstakosStore,
+        *,
+        turn_id: str,
+        tctx: AccessContext,
+        actor: str,
+        user_text: str,
+        assistant_text: str,
+        previous_assistant_text: str,
+        steering_updates: Tuple[str, ...],
+        verified_steering: bool,
+        had_recall_signal: bool,
+        recalled_items: List[RecalledMemoryItem],
+        scheduling_handled: bool,
+        followup_handled: bool,
+        reminder: Optional[ReminderReference],
+        committed_schedule: Optional[Tuple[str, int]],
+        committed_followup: Optional[Tuple[str, int]],
+        share_owner_channels: bool,
+        observed_at: datetime,
+        request_time: Optional[datetime],
+        last_error: str,
+    ) -> Dict[str, Any]:
+        rem_dict: Optional[Dict[str, Any]] = None
+        if reminder is not None:
+            if reminder.unresolved or len(reminder.bindings) != 1:
+                return {"status": "skipped", "reason": "unsupported_reminder_ref"}
+            rem_dict = {
+                "fact_id": reminder.fact_id,
+                "revision": reminder.revision,
+                "message": reminder.message,
+            }
+        payload, err = build_recovery_payload(
+            turn_id=turn_id,
+            profile_id=tctx.profile_id,
+            agent_identity=tctx.agent_identity,
+            owner_user_id=tctx.user_id,
+            actor_id=actor,
+            session_id=tctx.session_id,
+            gateway_session_key=tctx.gateway_session_key,
+            origin_channel=tctx.origin_channel,
+            verified_channel=tctx.verified_channel,
+            agent_context=tctx.agent_context,
+            is_multiplexed=tctx.is_multiplexed,
+            default_scope=self._default_visibility,
+            share_owner_channels=share_owner_channels,
+            user_text=user_text,
+            assistant_text=assistant_text,
+            previous_assistant_text=previous_assistant_text,
+            steering_updates=steering_updates,
+            verified_steering=verified_steering,
+            had_recall_signal=had_recall_signal,
+            recalled_contents=recalled_items,
+            scheduling_handled=scheduling_handled,
+            followup_handled=followup_handled,
+            reminder_ref=rem_dict,
+            committed_schedule=committed_schedule,
+            committed_followup=committed_followup,
+            observed_at=observed_at,
+            request_time=request_time,
+            last_error=last_error,
+        )
+        if payload is None:
+            return {"status": "skipped", "reason": err}
+        return store.enqueue_recovery_turn(
+            payload,
+            ctx=tctx,
+            max_items=self._recovery_max_items,
+            ttl_hours=self._recovery_ttl_hours,
+            now=self._now(),
+        )
+
+    def _revalidate_recovery_item(
+        self, item: Mapping[str, Any]
+    ) -> Tuple[Optional[AccessContext], bool, str]:
+        if self._ctx is None or self._hermes_home is None:
+            return None, False, "provider_uninitialized"
+        prof = str(item.get("profile_id") or "")
+        if not prof or prof != self._ctx.profile_id:
+            return None, False, "cross_profile_denied"
+        agent_ctx = str(item.get("agent_context") or "primary").strip().lower()
+        orig_ch = str(item.get("origin_channel") or "").strip().lower()
+        gsk = str(item.get("gateway_session_key") or "").strip()
+        stored_vch = (str(item.get("verified_channel")).strip().lower() if item.get("verified_channel") else None)
+        owner_uid = str(item.get("owner_user_id") or "").strip()
+        actor_id = str(item.get("actor_id") or "").strip()
+        parts = gsk.split(":", 4)
+        desktop_over_local = orig_ch == "desktop" and len(parts) == 5 and parts[2] == "local"
+        resolved_vch = resolve_verified_channel(orig_ch, gsk)
+        if stored_vch != resolved_vch:
+            return None, False, "channel_mismatch"
+        ctx = AccessContext(
+            profile_id=prof,
+            agent_identity=str(item.get("agent_identity") or "primary"),
+            user_id=owner_uid,
+            session_id=str(item.get("session_id") or "").strip(),
+            gateway_session_key=gsk,
+            origin_channel=orig_ch,
+            verified_channel=resolved_vch,
+            agent_context=agent_ctx,
+            is_multiplexed=bool(item.get("is_multiplexed")),
+        )
+        if not ctx.is_primary_context:
+            return None, False, "non_primary_context"
+
+        # Live owner-links.json revalidation (fail closed on symlinks, unreadable, or revoked link)
+        links_path, missing = _safe_profile_file_status(self._hermes_home, "astakos_memory", "owner-links.json")
+        if links_path is None and not missing:
+            return None, False, "owner_links_unsafe"
+        live_links: Dict[str, Dict[str, str]] = {}
+        if links_path is not None:
+            try:
+                raw_links = json.loads(links_path.read_text(encoding="utf-8"))
+            except Exception:
+                return None, False, "owner_links_invalid"
+            if not isinstance(raw_links, dict):
+                return None, False, "owner_links_invalid"
+            for ch, mapping in raw_links.items():
+                if ch not in {"local", "desktop", "telegram", "whatsapp"} or not isinstance(mapping, dict):
+                    return None, False, "owner_links_invalid"
+                live_links[ch] = {
+                    str(k): str(v) for k, v in mapping.items()
+                    if isinstance(k, str) and isinstance(v, str)
+                }
+        linked_owners = {owner for mp in live_links.values() for owner in mp.values()}
+        if live_links or self._linked_owners or actor_id:
+            if not owner_uid or not actor_id or actor_id.startswith("bot:"):
+                return None, False, "owner_link_revoked"
+            mapped = live_links.get(orig_ch, {}).get(actor_id)
+            if mapped is None and desktop_over_local:
+                mapped = live_links.get("local", {}).get(actor_id)
+            if mapped is None and orig_ch == "local":
+                mapped = live_links.get("desktop", {}).get(actor_id)
+            if mapped != owner_uid or owner_uid not in linked_owners:
+                return None, False, "owner_link_revoked"
+
+        if bool(item.get("verified_steering")) and (not owner_uid or ctx.verified_channel != "telegram"):
+            return None, False, "steering_authz_revoked"
+
+        # Re-screen stored text fields for secrets / <private> markers
+        screen_view = {
+            "user_text": item.get("user_text"),
+            "assistant_text": item.get("assistant_text"),
+            "previous_assistant_text": item.get("previous_assistant_text"),
+            "steering_updates": item.get("steering_updates_json"),
+            "last_error": item.get("last_error"),
+        }
+        if item.get("reminder_ref_json"):
+            try:
+                screen_view["reminder_ref"] = json.loads(str(item["reminder_ref_json"]))
+            except (TypeError, ValueError):
+                return None, False, "corrupt_reminder_ref"
+        if item.get("recalled_contents_json"):
+            try:
+                screen_view["recalled_contents"] = json.loads(str(item["recalled_contents_json"]))
+            except (TypeError, ValueError):
+                return None, False, "corrupt_recalled_contents"
+        if payload_has_secret_or_private(screen_view):
+            return None, False, "secret_or_private_marker"
+
+        share_ok = bool(
+            item.get("share_owner_channels")
+            and self._shared_owner_channels
+            and owner_uid
+            and owner_uid in linked_owners
+            and ctx.verified_channel in {"desktop", "telegram", "whatsapp"}
+        )
+        return ctx, share_ok, ""
+
+    def _drain_recovery_queue_locked(
+        self,
+        store: AstakosStore,
+        curator: AstakosCurator,
+        *,
+        max_items: int,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, int]:
+        """Drain up to ``max_items`` queued turns. Caller holds ``_sync_lock`` and ``_write_lock``."""
+        stats = {"recovered": 0, "rejected": 0, "rescheduled": 0, "stale": 0}
+        budget = clamp_recovery_max_replay_per_turn(max_items)
+        for _ in range(budget):
+            with self._lock:
+                if self._closed or self._store is not store:
+                    break
+            cur_now = now or self._now()
+            if store.recovery_backoff_state(now=cur_now)["active"]:
+                break
+            item = store.claim_next_recovery_item(
+                profile_id=store.profile_id,
+                lease_seconds=DEFAULT_LEASE_SECONDS,
+                max_attempts=self._recovery_max_attempts,
+                now=cur_now,
+            )
+            if item is None:
+                break
+            item_id = int(item["id"])
+            lease_token = str(item["lease_token"])
+            with self._lock:
+                self._active_recovery_leases.add(lease_token)
+            try:
+                rctx, share_ok, auth_err = self._revalidate_recovery_item(item)
+                if rctx is None:
+                    store.complete_recovery_item(
+                        item_id, lease_token, terminal_status="rejected", reason=auth_err, now=cur_now
+                    )
+                    stats["rejected"] += 1
+                    continue
+
+                obs_dt = parse_iso_utc(item.get("observed_at")) or cur_now
+                req_dt = parse_iso_utc(item.get("request_time")) or obs_dt
+                try:
+                    steers = tuple(str(s) for s in json.loads(str(item.get("steering_updates_json") or "[]")) if str(s).strip())
+                except (TypeError, ValueError):
+                    store.complete_recovery_item(
+                        item_id, lease_token, terminal_status="rejected", reason="corrupt_steering", now=cur_now
+                    )
+                    stats["rejected"] += 1
+                    continue
+                recalled_items = deserialize_recalled_items(str(item.get("recalled_contents_json") or "[]"))
+                reminder_ref: Optional[ReminderReference] = None
+                if item.get("reminder_ref_json"):
+                    try:
+                        rd = json.loads(str(item["reminder_ref_json"]))
+                        reminder_ref = ReminderReference(
+                            str(rd["fact_id"]), int(rd["revision"]), str(rd.get("message") or "")
+                        )
+                    except Exception:
+                        store.complete_recovery_item(
+                            item_id, lease_token, terminal_status="rejected", reason="corrupt_reminder_ref", now=cur_now
+                        )
+                        stats["rejected"] += 1
+                        continue
+                committed_schedule = None
+                if item.get("committed_schedule_json"):
+                    try:
+                        cs = json.loads(str(item["committed_schedule_json"]))
+                        committed_schedule = (str(cs[0]), int(cs[1]))
+                    except Exception:
+                        committed_schedule = None
+                committed_followup = None
+                if item.get("committed_followup_json"):
+                    try:
+                        cf = json.loads(str(item["committed_followup_json"]))
+                        committed_followup = (str(cf[0]), int(cf[1]))
+                    except Exception:
+                        committed_followup = None
+
+                try:
+                    with store.curator_write_fence(expected_recovery_lease=(item_id, lease_token)):
+                        res = curator.curate_turn(
+                            str(item.get("user_text") or ""),
+                            str(item.get("assistant_text") or ""),
+                            ctx=rctx,
+                            origin_channel=rctx.origin_channel,
+                            default_scope=str(item.get("default_scope") or self._default_visibility),
+                            previous_assistant_text=str(item.get("previous_assistant_text") or ""),
+                            share_owner_channels=share_ok,
+                            recalled_contents=recalled_items,
+                            memory_read_tools_used=(["astakos_recall"] if item.get("had_recall_signal") else []),
+                            now=cur_now,
+                            request_time=req_dt,
+                            replay_observed_at=obs_dt,
+                            **({"reminder_reference": reminder_ref} if reminder_ref is not None else {}),
+                            **({"steering_updates": steers, "verified_steering": True} if bool(item.get("verified_steering")) and steers else {}),
+                            **({"committed_schedule": committed_schedule} if committed_schedule is not None else {}),
+                            **({"committed_followup": committed_followup} if committed_followup is not None else {}),
+                            **({"scheduling_handled": True} if bool(item.get("scheduling_handled")) else {}),
+                            **({"followup_handled": True} if bool(item.get("followup_handled")) else {}),
+                            network_window=lambda: self._curator_network_window(store),
+                        )
+                except StaleCuratorResponse:
+                    with self._lock:
+                        closed = self._closed or self._store is not store
+                    if closed:
+                        try:
+                            store.release_recovery_leases([lease_token], restore_attempt=True)
+                        except Exception:
+                            pass
+                    else:
+                        store.reschedule_recovery_item(
+                            item_id, lease_token,
+                            next_retry_at=cur_now.isoformat(),
+                            last_error="stale_concurrent_write",
+                            max_attempts=self._recovery_max_attempts,
+                            now=cur_now,
+                        )
+                    stats["stale"] += 1
+                    continue
+
+                status = str(res.get("status") or "")
+                outcome = str(res.get("outcome") or "")
+                if status == "failed" and outcome in TRANSIENT_CURATOR_OUTCOMES:
+                    until_iso = store.record_recovery_outage(outcome, now=cur_now)
+                    store.reschedule_recovery_item(
+                        item_id, lease_token,
+                        next_retry_at=until_iso,
+                        last_error=outcome,
+                        max_attempts=self._recovery_max_attempts,
+                        now=cur_now,
+                    )
+                    stats["rescheduled"] += 1
+                    break
+                if status in {"curated", "skipped"}:
+                    if status == "curated":
+                        store.reset_recovery_backoff()
+                    store.complete_recovery_item(
+                        item_id, lease_token, terminal_status="recovered", reason=outcome or status, now=cur_now
+                    )
+                    stats["recovered"] += 1
+                elif status == "failed":
+                    # Non-transient failure (e.g. auth_rejected, invalid_json): do not retry forever.
+                    store.complete_recovery_item(
+                        item_id, lease_token, terminal_status="rejected", reason=outcome or "non_transient_failure", now=cur_now
+                    )
+                    stats["rejected"] += 1
+                else:
+                    # blocked_secret or rejected ops from deterministic validation / chronological guard
+                    store.complete_recovery_item(
+                        item_id, lease_token, terminal_status="rejected", reason=outcome or status or "rejected", now=cur_now
+                    )
+                    stats["rejected"] += 1
+            finally:
+                with self._lock:
+                    self._active_recovery_leases.discard(lease_token)
+        return stats
+
+    def recover_pending_turns(
+        self,
+        *,
+        max_items: Optional[int] = None,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Bounded manual drain respecting outage backoff, authz, and lifecycle locks (no daemon)."""
+        with self._sync_lock, self._write_lock:
+            with self._lock:
+                if self._closed or not self._store or not self._curator:
+                    return {"status": "closed", "recovered": 0, "rejected": 0, "rescheduled": 0, "stale": 0}
+                store = self._store
+                curator = self._curator
+            cur_now = now or self._now()
+            if store.recovery_backoff_state(now=cur_now)["active"]:
+                return {"status": "backoff_active", "recovered": 0, "rejected": 0, "rescheduled": 0, "stale": 0}
+            budget = self._recovery_max_replay_per_turn if max_items is None else max_items
+            stats = self._drain_recovery_queue_locked(store, curator, max_items=budget, now=cur_now)
+            return {"status": "ok", **stats}
+
     @contextmanager
     def _curator_network_window(self, store: AstakosStore):
         with store.curator_network_window():
@@ -1169,6 +1586,72 @@ class AstakosMemoryProvider(MemoryProvider):
                     if tn not in mem_tools_used:
                         mem_tools_used.append(tn)
 
+                turn_now = self._now()
+                turn_observed_at = (
+                    slot.started_at
+                    if (slot_same_sess and slot.started_at is not None)
+                    else turn_now
+                )
+                share_owner_ok = bool(
+                    self._shared_owner_channels and tctx.user_id in self._linked_owners
+                    and tctx.verified_channel in {"desktop", "telegram", "whatsapp"}
+                )
+                turn_id = derive_turn_id(
+                    profile_id=tctx.profile_id,
+                    session_id=tctx.session_id,
+                    user_id=tctx.user_id,
+                    verified_channel=tctx.verified_channel,
+                    host_message_id=self._extract_host_turn_id(raw_messages),
+                    turn_slot_key=str(slot.turn_number) if slot_same_sess else "",
+                    observed_at_iso=turn_observed_at.isoformat(),
+                    user_text=effective_user_content,
+                    steering_updates=clean_steer_updates if has_verified_steer else (),
+                )
+                had_recall_sig = bool(recalled_items or mem_tools_used)
+                recovery_actor = (
+                    actor
+                    or (slot.ctx.user_id if (slot_same_sess and slot.has_author and not slot.is_bot) else "")
+                ) if self._linked_owners else ""
+
+                if store.recovery_backoff_state(now=turn_now)["active"]:
+                    # Active outage cooldown: enqueue eligible turn without calling the LLM (no retry storms).
+                    eff_skip_user = (
+                        "\n".join(p for p in (effective_user_content, *clean_steer_updates) if p.strip())
+                        if has_verified_steer else effective_user_content
+                    )
+                    ineligible = (
+                        (reminder is not None and (reminder.unresolved or len(reminder.bindings) > 1))
+                        or should_skip_curate(
+                            eff_skip_user,
+                            assistant_text=effective_asst_content or prev_asst,
+                            has_reminder_reference=(reminder is not None and not reminder.unresolved),
+                        )
+                    )
+                    if not ineligible:
+                        self._enqueue_recovery_turn(
+                            store,
+                            turn_id=turn_id,
+                            tctx=tctx,
+                            actor=recovery_actor,
+                            user_text=effective_user_content,
+                            assistant_text=effective_asst_content,
+                            previous_assistant_text=prev_asst,
+                            steering_updates=clean_steer_updates if has_verified_steer else (),
+                            verified_steering=has_verified_steer,
+                            had_recall_signal=had_recall_sig,
+                            recalled_items=recalled_items,
+                            scheduling_handled=scheduling_handled,
+                            followup_handled=followup_handled,
+                            reminder=reminder,
+                            committed_schedule=committed_schedule,
+                            committed_followup=committed_followup,
+                            share_owner_channels=share_owner_ok,
+                            observed_at=turn_observed_at,
+                            request_time=slot.started_at if slot_same_sess else turn_observed_at,
+                            last_error=store.recovery_backoff_state(now=turn_now)["last_failure_outcome"] or "backoff_active",
+                        )
+                    return
+
                 with store.curator_write_fence():
                     result = curator.curate_turn(
                         effective_user_content,
@@ -1177,10 +1660,7 @@ class AstakosMemoryProvider(MemoryProvider):
                         origin_channel=tctx.origin_channel,
                         default_scope=self._default_visibility,
                         previous_assistant_text=prev_asst,
-                        share_owner_channels=bool(
-                            self._shared_owner_channels and tctx.user_id in self._linked_owners
-                            and tctx.verified_channel in {"desktop", "telegram", "whatsapp"}
-                        ),
+                        share_owner_channels=share_owner_ok,
                         messages=raw_messages,
                         turn_author=eff_author,
                         turn_origin=slot.turn_origin if slot_same_sess else None,
@@ -1194,9 +1674,44 @@ class AstakosMemoryProvider(MemoryProvider):
                         **({"committed_followup": committed_followup} if committed_followup is not None else {}),
                         **({"scheduling_handled": True} if scheduling_handled else {}),
                         **({"followup_handled": True} if followup_handled else {}),
+                        **({"now": turn_now} if callable(self._clock) else {}),
                         **({"request_time": slot.started_at} if slot_same_sess and slot.started_at is not None else {}),
                         network_window=lambda: self._curator_network_window(store),
                     )
+                res_status = str(result.get("status") or "")
+                res_outcome = str(result.get("outcome") or "")
+                if res_status == "failed" and res_outcome in TRANSIENT_CURATOR_OUTCOMES:
+                    store.record_recovery_outage(res_outcome, now=turn_now)
+                    self._enqueue_recovery_turn(
+                        store,
+                        turn_id=turn_id,
+                        tctx=tctx,
+                        actor=recovery_actor,
+                        user_text=effective_user_content,
+                        assistant_text=effective_asst_content,
+                        previous_assistant_text=prev_asst,
+                        steering_updates=clean_steer_updates if has_verified_steer else (),
+                        verified_steering=has_verified_steer,
+                        had_recall_signal=had_recall_sig,
+                        recalled_items=recalled_items,
+                        scheduling_handled=scheduling_handled,
+                        followup_handled=followup_handled,
+                        reminder=reminder,
+                        committed_schedule=committed_schedule,
+                        committed_followup=committed_followup,
+                        share_owner_channels=share_owner_ok,
+                        observed_at=turn_observed_at,
+                        request_time=slot.started_at if slot_same_sess else turn_observed_at,
+                        last_error=res_outcome,
+                    )
+                elif res_status in {"curated", "rejected"}:
+                    store.reset_recovery_backoff()
+                    if store.has_pending_recovery_items(profile_id=tctx.profile_id, now=turn_now):
+                        self._drain_recovery_queue_locked(
+                            store, curator,
+                            max_items=self._recovery_max_replay_per_turn,
+                            now=turn_now,
+                        )
             except StaleCuratorResponse:
                 logger.debug("Astakos discarded a curator response after concurrent writes or shutdown")
                 return
@@ -1958,6 +2473,14 @@ class AstakosMemoryProvider(MemoryProvider):
             with self._lock:
                 self._closed = True
                 self._turn_slot_var.set(None)
+                leases = list(self._active_recovery_leases)
+                self._active_recovery_leases.clear()
+                store = self._store
+                if store is not None and leases:
+                    try:
+                        store.release_recovery_leases(leases, restore_attempt=True)
+                    except Exception:
+                        pass
                 if self._store is not None:
                     self._store.close()
                     self._store = None

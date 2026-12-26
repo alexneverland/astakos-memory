@@ -67,6 +67,18 @@ from .recall_trace import (
     scrub_recall_traces_on_conn,
     set_recall_trace_authorized_on_conn,
 )
+from .recovery import (
+    DEFAULT_LEASE_SECONDS,
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_MAX_QUEUE_ITEMS,
+    DEFAULT_SEEN_TURNS_MAX,
+    DEFAULT_TTL_HOURS,
+    compute_backoff_seconds,
+    init_recovery_schema,
+    is_delayed_followup_overdue,
+    parse_iso_utc,
+    payload_has_secret_or_private,
+)
 from .vector_backend import NumpyExactCosineBackend, SqliteVecBackend, VectorSearchBackend
 
 SCHEMA_VERSION = 3
@@ -1032,10 +1044,19 @@ class AstakosStore:
             raise StaleCuratorResponse()
 
     @contextmanager
-    def curator_write_fence(self):
+    def curator_write_fence(self, *, expected_recovery_lease: Optional[Tuple[int, str]] = None):
         """Fence the shortlist and its ordered writes against intervening mutations."""
         with self._lock:
             self._ensure_open()
+            if expected_recovery_lease is not None:
+                item_id, lease_token = expected_recovery_lease
+                live_lease = self._conn.execute(
+                    "SELECT 1 FROM curator_recovery_queue "
+                    "WHERE id = ? AND lease_token = ? AND status = 'in_flight'",
+                    (int(item_id), str(lease_token)),
+                ).fetchone()
+                if live_lease is None:
+                    raise StaleCuratorResponse()
             self._curator_fence.revision = self._curator_revision()
         try:
             yield
@@ -1471,6 +1492,7 @@ class AstakosStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_revoked_rels_fact ON revoked_relationships(fact_id)"
             )
+            init_recovery_schema(conn)
 
         self._write_tx("init_schema", _migrate)
 
@@ -1678,6 +1700,149 @@ class AstakosStore:
         for profile_id, count in Counter(row[0] for row in affected).items():
             AstakosStore._record_relationship_counts(conn, profile_id, now_iso, {new_status: count})
 
+    @staticmethod
+    def _set_fact_chronology(
+        conn: sqlite3.Connection,
+        fact_ids: Sequence[str],
+        replay_obs_iso: Optional[str],
+    ) -> None:
+        clean_ids = [str(fid) for fid in fact_ids if fid]
+        if not clean_ids:
+            return
+        if replay_obs_iso is not None:
+            for fid in clean_ids:
+                row = conn.execute(
+                    "SELECT evidence_at FROM fact_replay_chronology WHERE fact_id = ?",
+                    (fid,),
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO fact_replay_chronology(fact_id, evidence_at) VALUES (?, ?)",
+                        (fid, replay_obs_iso),
+                    )
+                else:
+                    prev_dt = parse_iso_utc(row[0])
+                    new_dt = parse_iso_utc(replay_obs_iso)
+                    if prev_dt is None or (new_dt is not None and new_dt > prev_dt):
+                        conn.execute(
+                            "UPDATE fact_replay_chronology SET evidence_at = ? WHERE fact_id = ?",
+                            (replay_obs_iso, fid),
+                        )
+        else:
+            ph = ",".join("?" for _ in clean_ids)
+            conn.execute(f"DELETE FROM fact_replay_chronology WHERE fact_id IN ({ph})", tuple(clean_ids))
+
+    @staticmethod
+    def _fact_latest_ts(row: Any, conn: Optional[sqlite3.Connection] = None) -> Optional[datetime]:
+        if conn is not None:
+            try:
+                fid = row["id"]
+            except (KeyError, IndexError, TypeError):
+                fid = None
+            if fid:
+                chron = conn.execute(
+                    "SELECT evidence_at FROM fact_replay_chronology WHERE fact_id = ?",
+                    (str(fid),),
+                ).fetchone()
+                if chron is not None:
+                    cdt = parse_iso_utc(chron[0])
+                    if cdt is not None:
+                        return cdt
+        latest: Optional[datetime] = None
+        for col in ("observed_at", "updated_at", "valid_from", "created_at"):
+            try:
+                raw = row[col]
+            except (KeyError, IndexError, TypeError):
+                raw = None
+            dt = parse_iso_utc(raw)
+            if dt is not None and (latest is None or dt > latest):
+                latest = dt
+        return latest
+
+    @staticmethod
+    def _to_utc_dt(value: Optional[datetime]) -> Optional[datetime]:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    def _has_newer_slot_activity(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        owner_user_id: str,
+        slot_key: str,
+        visibility: str,
+        session_id: str,
+        applicable_channel: Optional[str],
+        replay_obs_dt: datetime,
+    ) -> bool:
+        if not slot_key:
+            return False
+        norm_vis = normalize_visibility(visibility)
+        eff_sid = session_id if norm_vis == "session" else ""
+        eff_ch = (applicable_channel or "").strip().lower()
+        rows = conn.execute(
+            "SELECT id, observed_at, updated_at, valid_from, created_at FROM facts "
+            "WHERE profile_id = ? AND owner_user_id = ? AND slot_key = ? "
+            "AND visibility = ? "
+            "AND (CASE WHEN visibility = 'session' THEN session_id ELSE '' END) = ? "
+            "AND COALESCE(applicable_channel, '') = ?",
+            (profile_id, owner_user_id, slot_key, norm_vis, eff_sid, eff_ch),
+        ).fetchall()
+        for r in rows:
+            ts = self._fact_latest_ts(r, conn)
+            if ts is not None and ts > replay_obs_dt:
+                return True
+        return False
+
+    def _has_newer_or_closed_followup_episode(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        owner_user_id: str,
+        category: str,
+        episode_key: str,
+        visibility: str,
+        session_id: str,
+        applicable_channel: Optional[str],
+        replay_obs_dt: datetime,
+    ) -> bool:
+        norm_vis = normalize_visibility(visibility)
+        eff_sid = session_id if norm_vis == "session" else ""
+        eff_ch = (applicable_channel or "").strip().lower()
+        rows = conn.execute(
+            "SELECT id, status, memory_type, relation_type, structured_value_json, "
+            "observed_at, updated_at, valid_from, created_at "
+            "FROM facts WHERE profile_id = ? AND owner_user_id = ? "
+            "AND visibility = ? "
+            "AND (CASE WHEN visibility = 'session' THEN session_id ELSE '' END) = ? "
+            "AND COALESCE(applicable_channel, '') = ? "
+            "AND structured_value_json LIKE '%\"followup_v1\"%'",
+            (profile_id, owner_user_id, norm_vis, eff_sid, eff_ch),
+        ).fetchall()
+        for r in rows:
+            try:
+                sv = json.loads(r["structured_value_json"] or "{}")
+            except Exception:
+                continue
+            proj = project_followup_for_shortlist(sv)
+            if not proj:
+                continue
+            if (proj.get("category"), proj.get("episode_key")) != (category, episode_key):
+                continue
+            if r["status"] != "active":
+                return True
+            if canonical_status(proj.get("status")) in FOLLOWUP_RESOLVED:
+                return True
+            ts = self._fact_latest_ts(r, conn)
+            if ts is not None and ts > replay_obs_dt:
+                return True
+        return False
+
     def add_fact(
         self,
         content: str,
@@ -1709,6 +1874,7 @@ class AstakosStore:
         source: str = "curator",
         now: Optional[datetime] = None,
         host_local_time: bool = False,
+        replay_observed_at: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """Insert a durable fact with secret scrubbing, authz enforcement, conflict-safe dedup, and relationships."""
         eff_ctx = ctx or self._ctx(session_id=session_id, user_id=owner_user_id or "", origin_channel=origin_channel)
@@ -1789,7 +1955,10 @@ class AstakosStore:
         try:
             if document is None:
                 mtype, valid_until = memory_validity(
-                    clean, mtype, valid_until, now=now, relation_type=relation_type, host_local_time=host_local_time,
+                    clean, mtype, valid_until,
+                    now=(replay_observed_at if replay_observed_at is not None else now),
+                    relation_type=relation_type,
+                    host_local_time=(False if replay_observed_at is not None else host_local_time),
                     preserve_fact_type=verification_state == "user_confirmed" and is_tracked_followup_fact(mtype, relation_type, struct_val),
                     preserve_pending_lifecycle=verification_state == "user_confirmed" and is_pending_tracked_followup(mtype, relation_type, struct_val),
                 )
@@ -1802,6 +1971,10 @@ class AstakosStore:
         conf = max(0.0, min(1.0, float(confidence)))
         folded = fold_greek(clean)
         now_iso = _utc_now(now)
+        replay_obs_dt = self._to_utc_dt(replay_observed_at)
+        obs_iso = replay_obs_dt.isoformat() if replay_obs_dt is not None else now_iso
+        if replay_obs_dt is not None and valid_until is not None and not _expiry_is_current(valid_until, now_iso):
+            return {"status": "rejected", "reason": "delayed_replay_expired_fact"}
         rel_counts = Counter()
         rel_list = _normalize_relationships(
             relationships, fallback_subject=entity, diagnostics=rel_counts,
@@ -1821,6 +1994,103 @@ class AstakosStore:
 
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
             clause, params = sql_read_filter(eff_ctx, alias="")
+            if replay_obs_dt is not None:
+                if incoming_followup is not None:
+                    overdue, ov_reason = is_delayed_followup_overdue(
+                        struct_val,
+                        valid_until,
+                        replay_observed_at=replay_obs_dt,
+                        replay_now=_expiry_instant(now_iso),
+                        memory_type=mtype,
+                        relation_type=relation_type,
+                    )
+                    if overdue:
+                        return {"status": "rejected", "reason": ov_reason}
+                    if self._has_newer_or_closed_followup_episode(
+                        conn,
+                        profile_id=eff_ctx.profile_id,
+                        owner_user_id=eff_owner,
+                        category=str(incoming_followup.get("category") or ""),
+                        episode_key=str(incoming_followup.get("episode_key") or ""),
+                        visibility=vis,
+                        session_id=eff_sid,
+                        applicable_channel=app_ch,
+                        replay_obs_dt=replay_obs_dt,
+                    ):
+                        return {"status": "rejected", "reason": "stale_delayed_replay_followup_episode"}
+                if slot_key and self._has_newer_slot_activity(
+                    conn,
+                    profile_id=eff_ctx.profile_id,
+                    owner_user_id=eff_owner,
+                    slot_key=slot_key,
+                    visibility=vis,
+                    session_id=eff_sid,
+                    applicable_channel=app_ch,
+                    replay_obs_dt=replay_obs_dt,
+                ):
+                    return {"status": "rejected", "reason": "stale_delayed_replay_slot"}
+                # Delta check for unslotted revocations, forgets, or newer conflicting active facts.
+                eid_in = canonical_entity_id(entity)
+                attr_in = attribute.strip().lower()
+                delta_rows = conn.execute(
+                    f"SELECT * FROM facts WHERE {clause} AND ("
+                    "updated_at > ? OR observed_at > ? OR created_at > ?"
+                    ")",
+                    (*params, obs_iso, obs_iso, obs_iso),
+                ).fetchall()
+                incoming_is_multi = (
+                    mtype in _MULTI_VALUE_TYPES
+                    or _is_episode(mtype, relation_type)
+                    or incoming_followup is not None
+                )
+                for dr in delta_rows:
+                    d_dict = self._row_to_dict(dr)
+                    d_ts = self._fact_latest_ts(dr, conn)
+                    if d_ts is None or d_ts <= replay_obs_dt:
+                        continue
+                    same_emb = str(d_dict.get("embed_model") or "") == emb_model
+                    d_sim = (
+                        float(vec @ d_dict["_vec"])
+                        if same_emb and d_dict["_vec"] is not None and d_dict["_vec"].shape == vec.shape
+                        else 0.0
+                    )
+                    if d_dict.get("status") in {"revoked", "forgotten"}:
+                        if d_dict.get("content_folded") == folded or d_sim >= 0.85:
+                            return {"status": "rejected", "reason": "stale_delayed_replay_resurrection_denied"}
+                    elif d_dict.get("status") == "active":
+                        d_eid = str(d_dict.get("entity_id") or "")
+                        d_attr = str(d_dict.get("attribute") or "").strip().lower()
+                        d_mtype = str(d_dict.get("memory_type") or "fact").strip().lower()
+                        d_rel = str(d_dict.get("relation_type") or "").strip().lower()
+                        d_is_multi = (
+                            d_mtype in _MULTI_VALUE_TYPES
+                            or _is_episode(d_mtype, d_rel)
+                            or project_followup_for_shortlist(d_dict.get("structured_value")) is not None
+                        )
+                        distinct_slots = bool(slot_key and d_dict.get("slot_key") and slot_key != d_dict.get("slot_key"))
+                        if (
+                            not incoming_is_multi
+                            and not d_is_multi
+                            and not distinct_slots
+                            and eid_in and attr_in and d_eid == eid_in and d_attr == attr_in
+                        ):
+                            return {"status": "rejected", "reason": "stale_delayed_replay_newer_fact_exists"}
+                        if d_dict.get("content_folded") == folded and not distinct_slots and not (incoming_is_multi and d_is_multi):
+                            return {"status": "rejected", "reason": "stale_delayed_replay_newer_fact_exists"}
+                        if (
+                            not incoming_is_multi
+                            and not d_is_multi
+                            and not distinct_slots
+                            and d_sim >= 0.85
+                            and not memory_looks_episodic(
+                                clean, d_dict.get("content") or "",
+                                new_memory_type=mtype, new_relation_type=relation_type, new_state_markers=state_markers,
+                            )
+                            and _signals_conflict(
+                                clean, d_dict.get("content") or "", struct_val, d_dict.get("structured_value") or {}
+                            )
+                        ):
+                            return {"status": "rejected", "reason": "stale_delayed_replay_newer_fact_exists"}
             rows = conn.execute(
                 f"SELECT * FROM facts WHERE status = 'active' AND {clause}",
                 params,
@@ -1888,6 +2158,7 @@ class AstakosStore:
                             "UPDATE facts SET memory_type = ?, valid_until = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
                             (mtype if mtype in {"temporary_state", "event"} else old["memory_type"], valid_until, now_iso, old["id"]),
                         )
+                        self._set_fact_chronology(conn, [old["id"]], obs_iso if replay_obs_dt is not None else None)
                         conn.execute(
                             "UPDATE entity_relationships SET valid_until = ?, updated_at = ? WHERE source_fact_id = ? AND status = 'active' AND expiry_is_current(valid_until, ?)",
                             (valid_until, now_iso, old["id"], valid_until),
@@ -1954,7 +2225,7 @@ class AstakosStore:
                     slot_key.strip(), entity.strip(), eid, attribute.strip(), domain.strip(),
                     json.dumps(struct_val, ensure_ascii=False), clean, folded,
                     provenance_source, provenance_ref, vstate, conf, imp,
-                    now_iso, now_iso, valid_until, relation_type.strip(),
+                    obs_iso, now_iso, valid_until, relation_type.strip(),
                     json.dumps(list(state_markers), ensure_ascii=False),
                     vec_bytes, emb_model, now_iso, now_iso,
                 ),
@@ -1976,6 +2247,8 @@ class AstakosStore:
             )
             if isinstance(self.vector_backend, SqliteVecBackend):
                 self.vector_backend.sync_upsert(conn, fid, vec_bytes, self.embedder.dim, emb_model)
+            if replay_obs_dt is not None:
+                self._set_fact_chronology(conn, [fid], obs_iso)
             self._log(conn, "ADD", profile_id=eff_ctx.profile_id, session_id=eff_sid, target_id=fid, slot_key=slot_key, reason=mtype, source=source, ts=now_iso)
             return {"status": "added", "id": fid, "revision": 1}
 
@@ -2083,6 +2356,7 @@ class AstakosStore:
     def enrich_relationships(
         self, fact_id: str, expected_revision: int, relationships: Any, *,
         ctx: AccessContext, evidence: Any, now: Optional[datetime] = None,
+        replay_observed_at: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """Append corroborated edges to an exact current owner fact without replacing it."""
         if not ctx.is_primary_context or not ctx.user_id or type(expected_revision) is not int or expected_revision < 1:
@@ -2098,6 +2372,7 @@ class AstakosStore:
         if payload_contains_private_marker(relationships) or payload_contains_private_marker(evidence):
             return {"status": "rejected", "reason": "private_content_excluded"}
         now_iso = _utc_now(now)
+        replay_obs_dt = self._to_utc_dt(replay_observed_at)
 
         def write(conn):
             clause, params = sql_retrieval_filter(ctx, alias="")
@@ -2116,6 +2391,10 @@ class AstakosStore:
                 return {"status": "rejected", "reason": "relationship_enrichment_target_denied"}
             if fact["revision"] != expected_revision:
                 return {"status": "rejected", "reason": "stale_revision"}
+            if replay_obs_dt is not None:
+                t_ts = self._fact_latest_ts(row, conn)
+                if t_ts is not None and t_ts > replay_obs_dt:
+                    return {"status": "rejected", "reason": "stale_delayed_replay"}
             counts = Counter()
             proposed = _normalize_relationships(
                 relationships, fallback_subject=fact["entity"], diagnostics=counts,
@@ -2196,6 +2475,7 @@ class AstakosStore:
         source: str = "curator",
         now: Optional[datetime] = None,
         host_local_time: bool = False,
+        replay_observed_at: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """Supersede an active target. Only a trusted, explicit reschedule may replace an episode's deadline."""
         eff_ctx = ctx or self._ctx(session_id=session_id, origin_channel=origin_channel)
@@ -2265,6 +2545,8 @@ class AstakosStore:
 
         folded = fold_greek(clean)
         now_iso = _utc_now(now)
+        replay_obs_dt = self._to_utc_dt(replay_observed_at)
+        obs_iso = replay_obs_dt.isoformat() if replay_obs_dt is not None else now_iso
         vstate = str(verification_state or "user_confirmed").strip().lower()
         if vstate not in VERIFICATION_STATES:
             vstate = "user_confirmed"
@@ -2361,6 +2643,17 @@ class AstakosStore:
                     return {"status": "rejected", "reason": "target_not_found_or_unauthorized"}
                 if slot_versions is not None and slot_versions.get(target["id"]) != int(target["revision"] or 1):
                     return {"status": "rejected", "reason": "stale_slot_target"}
+                if replay_obs_dt is not None and self._has_newer_slot_activity(
+                    conn,
+                    profile_id=eff_ctx.profile_id,
+                    owner_user_id=str(target.get("owner_user_id") or eff_ctx.user_id),
+                    slot_key=slot_key,
+                    visibility=normalize_visibility(target.get("visibility"), target.get("scope")),
+                    session_id=str(target.get("session_id") or ""),
+                    applicable_channel=target.get("applicable_channel"),
+                    replay_obs_dt=replay_obs_dt,
+                ):
+                    return {"status": "rejected", "reason": "stale_delayed_replay_slot"}
                 targets.append(target)
 
             if not targets:
@@ -2377,6 +2670,10 @@ class AstakosStore:
                     return {"status": "rejected", "reason": m_reason}
                 if expected_revision is not None and int(t.get("revision") or 1) != int(expected_revision):
                     return {"status": "rejected", "reason": "stale_revision", "expected": expected_revision, "actual": t.get("revision")}
+                if replay_obs_dt is not None:
+                    t_ts = self._fact_latest_ts(t, conn)
+                    if t_ts is not None and t_ts > replay_obs_dt:
+                        return {"status": "rejected", "reason": "stale_delayed_replay"}
                 if vstate == "assistant_inferred" and t.get("verification_state") == "user_confirmed":
                     return {"status": "rejected", "reason": "inferred_cannot_overwrite_user_confirmed"}
 
@@ -2430,6 +2727,12 @@ class AstakosStore:
                 return {"status": "rejected", "reason": "reserved_migration_provenance"}
             if isinstance(old_struct, dict) and "migration_batch_id" in old_struct:
                 eff_struct["migration_batch_id"] = old_struct["migration_batch_id"]
+            if replay_obs_dt is not None and isinstance(old_env, dict):
+                old_fu_status = canonical_status(old_env.get("status") or old_env.get("state"))
+                if old_fu_status in FOLLOWUP_RESOLVED and isinstance(new_env, dict):
+                    new_fu_status = canonical_status(new_env.get("status") or new_env.get("state"))
+                    if new_fu_status not in FOLLOWUP_RESOLVED:
+                        return {"status": "rejected", "reason": "stale_delayed_replay_followup_resolved"}
             if (
                 pending_completion_validator is not None
                 and is_pending_tracked_followup(
@@ -2467,8 +2770,10 @@ class AstakosStore:
                     eff_mtype, eff_until = "fact", None
                 else:
                     eff_mtype, eff_until = memory_validity(
-                        clean, eff_mtype, valid_until, now=now, relation_type=eff_relation,
-                        host_local_time=host_local_time,
+                        clean, eff_mtype, valid_until,
+                        now=(replay_observed_at if replay_observed_at is not None else now),
+                        relation_type=eff_relation,
+                        host_local_time=(False if replay_observed_at is not None else host_local_time),
                         preserve_fact_type=not old_episode and vstate == "user_confirmed"
                         and is_tracked_followup_fact(eff_mtype, eff_relation, eff_struct),
                         preserve_pending_lifecycle=not old_episode and vstate == "user_confirmed"
@@ -2511,6 +2816,19 @@ class AstakosStore:
                     eff_until = _earliest_expiry(eff_until, primary["valid_until"])
             except (ValueError, TypeError, OverflowError):
                 return {"status": "rejected", "reason": "invalid_valid_until"}
+            if replay_obs_dt is not None and eff_until is not None and not _expiry_is_current(eff_until, now_iso):
+                return {"status": "rejected", "reason": "delayed_replay_expired_fact"}
+            if replay_obs_dt is not None and is_pending_tracked_followup(eff_mtype, eff_relation, eff_struct):
+                overdue, ov_reason = is_delayed_followup_overdue(
+                    eff_struct,
+                    eff_until,
+                    replay_observed_at=replay_obs_dt,
+                    replay_now=_expiry_instant(now_iso),
+                    memory_type=eff_mtype,
+                    relation_type=eff_relation,
+                )
+                if overdue:
+                    return {"status": "rejected", "reason": ov_reason}
             eff_vis = normalize_visibility(visibility, scope) if (visibility is not None or scope is not None) else normalize_visibility(primary.get("visibility"), primary.get("scope"))
             # Inherit applicable_channel unless explicitly allowed to change
             if applicable_channel is None:
@@ -2612,7 +2930,7 @@ class AstakosStore:
                     json.dumps(eff_struct, ensure_ascii=False),
                     clean, folded, eff_provenance_source, provenance_ref, vstate, eff_conf, eff_imp,
                     json.dumps(superseded_ids), next_rev,
-                    now_iso, now_iso, eff_until, eff_relation,
+                    obs_iso, now_iso, eff_until, eff_relation,
                     json.dumps(eff_markers, ensure_ascii=False),
                     vec_bytes, emb_model, now_iso, now_iso,
                 ),
@@ -2643,6 +2961,9 @@ class AstakosStore:
             if isinstance(self.vector_backend, SqliteVecBackend):
                 self.vector_backend.sync_delete(conn, superseded_ids)
                 self.vector_backend.sync_upsert(conn, new_id, vec_bytes, self.embedder.dim, emb_model)
+            self._set_fact_chronology(
+                conn, [*superseded_ids, new_id], obs_iso if replay_obs_dt is not None else None
+            )
             self._log(conn, "UPDATE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=new_id, slot_key=eff_slot, reason=f"superseded={','.join(superseded_ids)}", source=source, ts=now_iso)
             return {"status": "updated", "id": new_id, "revision": next_rev, "superseded_ids": superseded_ids}
 
@@ -2868,6 +3189,7 @@ class AstakosStore:
                     (new_id, json.dumps([new_id]), now_iso, now_iso, now_iso, primary["id"]),
                 )
                 self._retire_relationships_for_sources(conn, superseded_ids, new_status="superseded", now_iso=now_iso)
+                self._set_fact_chronology(conn, [*superseded_ids, new_id], None)
 
                 conn.execute(
                     """
@@ -2951,6 +3273,7 @@ class AstakosStore:
         source: str = "curator",
         now: Optional[datetime] = None,
         host_local_time: bool = False,
+        replay_observed_at: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """Atomically supersede a compound fact into atomic facts inheriting parent visibility/channel."""
         eff_ctx = ctx or self._ctx(session_id=session_id, origin_channel=origin_channel)
@@ -2958,6 +3281,8 @@ class AstakosStore:
             return {"status": "rejected", "reason": "missing_parent_or_replacements"}
 
         now_iso = _utc_now(now)
+        replay_obs_dt = self._to_utc_dt(replay_observed_at)
+        obs_iso = replay_obs_dt.isoformat() if replay_obs_dt is not None else now_iso
         prepared: List[Tuple[Dict[str, Any], str, str, bytes, str]] = []
         for item in replacement_facts:
             if not isinstance(item, dict):
@@ -2995,6 +3320,10 @@ class AstakosStore:
             p_vis = normalize_visibility(parent.get("visibility"), parent.get("scope"))
             if expected_revision is not None and int(parent.get("revision") or 1) != int(expected_revision):
                 return {"status": "rejected", "reason": "stale_revision"}
+            if replay_obs_dt is not None:
+                p_ts = self._fact_latest_ts(prow, conn)
+                if p_ts is not None and p_ts > replay_obs_dt:
+                    return {"status": "rejected", "reason": "stale_delayed_replay"}
 
             # Pre-validate EVERY replacement BEFORE any mutation
             term_limits = []
@@ -3027,8 +3356,9 @@ class AstakosStore:
                 try:
                     child_type, child_until = memory_validity(
                         clean, requested_type, item.get("valid_until"),
-                        now=now, relation_type=str(item.get("relation_type", parent["relation_type"]) or ""),
-                        host_local_time=host_local_time,
+                        now=(replay_observed_at if replay_observed_at is not None else now),
+                        relation_type=str(item.get("relation_type", parent["relation_type"]) or ""),
+                        host_local_time=(False if replay_observed_at is not None else host_local_time),
                     )
                     term_limits.append((child_type, _earliest_expiry(child_until, parent["valid_until"]), child_vis, child_channel))
                 except (ValueError, TypeError, OverflowError):
@@ -3136,7 +3466,7 @@ class AstakosStore:
                         clean, folded, parent["provenance_source"], parent["provenance_ref"],
                         str(item.get("verification_state") or parent.get("verification_state") or "user_confirmed"),
                         float(item.get("confidence", parent.get("confidence", 0.9))), eff_imp,
-                        merged_json, next_rev, now_iso, now_iso, eff_vu,
+                        merged_json, next_rev, obs_iso, now_iso, eff_vu,
                         str(item.get("relation_type", parent["relation_type"]) or "").strip(),
                         json.dumps([str(m) for m in markers], ensure_ascii=False),
                         vec_bytes, emb_model, now_iso, now_iso,
@@ -3166,6 +3496,9 @@ class AstakosStore:
 
             if isinstance(self.vector_backend, SqliteVecBackend):
                 self.vector_backend.sync_delete(conn, [replaces_id])
+            self._set_fact_chronology(
+                conn, [replaces_id, *new_ids], obs_iso if replay_obs_dt is not None else None
+            )
             self._log(conn, "SPLIT_UPDATE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=replaces_id, slot_key=parent.get("slot_key"), reason=f"replaced_by={','.join(new_ids)}", source=source, ts=now_iso)
             return {"status": "split_updated", "replaces_id": replaces_id, "new_ids": new_ids, "revision": next_rev}
 
@@ -3194,6 +3527,7 @@ class AstakosStore:
         source: str = "curator",
         now: Optional[datetime] = None,
         host_local_time: bool = False,
+        replay_observed_at: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """Safely merge >=2 compatible active facts (rejects partial sources, mixed visibility, conflicting channels/dates)."""
         eff_ctx = ctx or self._ctx(session_id=session_id, origin_channel=origin_channel)
@@ -3228,6 +3562,8 @@ class AstakosStore:
             return {"status": "rejected", "reason": "cannot_merge_into_time_limited_fact"}
 
         now_iso = _utc_now(now)
+        replay_obs_dt = self._to_utc_dt(replay_observed_at)
+        obs_iso = replay_obs_dt.isoformat() if replay_obs_dt is not None else now_iso
         folded = fold_greek(clean)
         vec_bytes, emb_model = self._embed_text(clean)
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
@@ -3247,6 +3583,10 @@ class AstakosStore:
                     return {"status": "rejected", "reason": "source_channel_denied"}
                 if s["status"] != "active":
                     return {"status": "rejected", "reason": f"inactive_source_in_merge:{s['status']}"}
+                if replay_obs_dt is not None:
+                    s_ts = self._fact_latest_ts(s, conn)
+                    if s_ts is not None and s_ts > replay_obs_dt:
+                        return {"status": "rejected", "reason": "stale_delayed_replay"}
 
             if any(has_document(f.get("structured_value")) or document_slot_reserved(f.get("slot_key")) for f in sources):
                 return {"status": "rejected", "reason": "document_merge_denied"}
@@ -3427,7 +3767,7 @@ class AstakosStore:
                     first.get("memory_type") or "fact", eff_slot, eff_entity, canonical_entity_id(eff_entity),
                     eff_attr, eff_domain, json.dumps(fields, ensure_ascii=False), clean, folded, ",".join(valid_ids),
                     vstate, confidence, eff_importance, json.dumps(valid_ids), next_rev,
-                    now_iso, now_iso, next(iter(relation_types), ""), json.dumps(markers, ensure_ascii=False),
+                    obs_iso, now_iso, next(iter(relation_types), ""), json.dumps(markers, ensure_ascii=False),
                     vec_bytes, emb_model, now_iso, now_iso,
                 ),
             )
@@ -3457,6 +3797,9 @@ class AstakosStore:
             if isinstance(self.vector_backend, SqliteVecBackend):
                 self.vector_backend.sync_delete(conn, valid_ids)
                 self.vector_backend.sync_upsert(conn, new_id, vec_bytes, self.embedder.dim, emb_model)
+            self._set_fact_chronology(
+                conn, [*valid_ids, new_id], obs_iso if replay_obs_dt is not None else None
+            )
             self._log(conn, "MERGE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=new_id, slot_key=eff_slot, reason=f"merged={','.join(valid_ids)}", source=source, ts=now_iso)
             return {"status": "merged", "id": new_id, "merged_ids": valid_ids, "revision": next_rev}
 
@@ -3570,6 +3913,7 @@ class AstakosStore:
             )
         self._retire_relationships_for_sources(conn, [fact_id], new_status=target_status, now_iso=now_iso)
         scrub_recall_traces_on_conn(conn, eff_ctx.profile_id, [fact_id], all_rel_ids)
+        self._set_fact_chronology(conn, [fact_id], None)
         if isinstance(self.vector_backend, SqliteVecBackend):
             self.vector_backend.sync_delete(conn, [fact_id])
         self._log(
@@ -3593,14 +3937,20 @@ class AstakosStore:
         reason: str = "explicit_forget",
         source: str = "curator",
         now: Optional[datetime] = None,
+        replay_observed_at: Optional[datetime] = None,
     ) -> bool:
         eff_ctx = ctx or self._ctx(session_id=session_id)
         now_iso = _utc_now(now)
+        replay_obs_dt = self._to_utc_dt(replay_observed_at)
 
         def _tx(conn: sqlite3.Connection) -> bool:
             row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
             if not row or row["status"] == "forgotten":
                 return False
+            if replay_obs_dt is not None:
+                r_ts = self._fact_latest_ts(row, conn)
+                if r_ts is not None and r_ts > replay_obs_dt:
+                    return False
             fact = self._row_to_dict(row)
             ok, _ = can_read_fact(eff_ctx, fact)
             if not ok or not _source_channel_allowed(eff_ctx, fact["applicable_channel"]):
@@ -3615,6 +3965,8 @@ class AstakosStore:
                 source=source,
                 now_iso=now_iso,
             )
+            if replay_obs_dt is not None:
+                self._set_fact_chronology(conn, [fact_id], replay_obs_dt.isoformat())
             return True
 
         ok = bool(self._write_tx("forget_fact", _tx))
@@ -3846,6 +4198,7 @@ class AstakosStore:
                 self._record_relationship_counts(conn, eff_ctx.profile_id, now_iso, {"restored": restored_rels})
             conn.execute("DELETE FROM revoked_relationships WHERE fact_id = ?", (clean_id,))
             conn.execute("DELETE FROM fact_revocations WHERE fact_id = ?", (clean_id,))
+            self._set_fact_chronology(conn, [clean_id], None)
             if isinstance(self.vector_backend, SqliteVecBackend) and vec_bytes is not None and len(vec_bytes) == self.embedder.dim * 4:
                 self.vector_backend.sync_upsert(conn, clean_id, vec_bytes, self.embedder.dim, emb_model)
             self._log(
@@ -3952,6 +4305,7 @@ class AstakosStore:
                     conn.execute("UPDATE facts SET status = 'archived', updated_at = ? WHERE id = ?", (now_iso, r["id"]))
                     self._log(conn, "ARCHIVE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=r["id"], slot_key=r["slot_key"], reason=f"stale>{older_than_days}d,imp={r['importance']:.2f},recalls=0", source="maintenance", ts=now_iso)
                 self._retire_relationships_for_sources(conn, ids, new_status="archived", now_iso=now_iso)
+                self._set_fact_chronology(conn, ids, None)
                 if isinstance(self.vector_backend, SqliteVecBackend):
                     self.vector_backend.sync_delete(conn, ids)
             return {"archived_count": len(ids), "archived_ids": ids, "dry_run": dry_run, "profile_wide": profile_wide}
@@ -4010,6 +4364,7 @@ class AstakosStore:
 
         conn.execute(f"DELETE FROM revoked_relationships WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_revocations WHERE fact_id IN ({ph})", tuple(ids))
+        conn.execute(f"DELETE FROM fact_replay_chronology WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM entity_relationships WHERE source_fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_entity_aliases WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM facts WHERE id IN ({ph})", tuple(ids))
@@ -4069,6 +4424,15 @@ class AstakosStore:
             profile_id=eff_ctx.profile_id, session_id="",
             target_id=log_target_id, slot_key=None,
             reason=log_reason, source=source, ts=now_iso,
+        )
+        # Purge matching pending/in-flight recovery queue items up to now_iso so erased
+        # content cannot be reconstructed from queued historical turns.
+        self._purge_recovery_for_erasure_on_conn(
+            conn,
+            profile_id=eff_ctx.profile_id,
+            erased_owners={str(r["owner_user_id"] or "") for r in rows},
+            cutoff_iso=now_iso,
+            source=source,
         )
         conn.execute(
             "UPDATE schema_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) "
@@ -4197,6 +4561,7 @@ class AstakosStore:
         res["wal_checkpoint"] = wal_rep
         return res
 
+
     def purge_forgotten_facts(
         self,
         *,
@@ -4257,6 +4622,587 @@ class AstakosStore:
         res["cache_cleanup"] = cache_rep
         res["wal_checkpoint"] = wal_rep
         return res
+
+    @staticmethod
+    def _meta_int(conn: sqlite3.Connection, key: str, default: int = 0) -> int:
+        row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return default
+        try:
+            return int(row[0])
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _meta_str(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+        row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (key,)).fetchone()
+        return str(row[0]) if row is not None and row[0] is not None else default
+
+    @staticmethod
+    def _meta_inc(conn: sqlite3.Connection, key: str, delta: int) -> None:
+        if delta <= 0:
+            return
+        conn.execute(
+            "INSERT INTO schema_meta(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + ? AS TEXT)",
+            (key, str(delta), int(delta)),
+        )
+
+    @staticmethod
+    def _record_seen_turn_on_conn(
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        turn_id: str,
+        terminal_status: str,
+        now_iso: str,
+        expires_at_iso: str,
+    ) -> None:
+        if not turn_id:
+            return
+        conn.execute(
+            "INSERT OR REPLACE INTO recovery_seen_turns(profile_id, turn_id, terminal_status, finished_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (profile_id, turn_id, terminal_status, now_iso, expires_at_iso),
+        )
+        conn.execute(
+            "DELETE FROM recovery_seen_turns WHERE profile_id = ? AND expires_at <= ?",
+            (profile_id, now_iso),
+        )
+        cnt = int(conn.execute(
+            "SELECT COUNT(*) FROM recovery_seen_turns WHERE profile_id = ?",
+            (profile_id,),
+        ).fetchone()[0])
+        if cnt > DEFAULT_SEEN_TURNS_MAX:
+            overflow = cnt - DEFAULT_SEEN_TURNS_MAX
+            conn.execute(
+                "DELETE FROM recovery_seen_turns WHERE rowid IN ("
+                "SELECT rowid FROM recovery_seen_turns WHERE profile_id = ? "
+                "ORDER BY finished_at ASC, rowid ASC LIMIT ?)",
+                (profile_id, overflow),
+            )
+
+    def _purge_recovery_for_erasure_on_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        erased_owners: Set[str],
+        cutoff_iso: str,
+        source: str,
+    ) -> int:
+        self._meta_inc(conn, "recovery_erasure_epoch", 1)
+        if not erased_owners:
+            return 0
+        if "" in erased_owners:
+            rows = conn.execute(
+                "SELECT id, turn_id, expires_at FROM curator_recovery_queue "
+                "WHERE profile_id = ? AND observed_at <= ?",
+                (profile_id, cutoff_iso),
+            ).fetchall()
+        else:
+            ph = ",".join("?" for _ in erased_owners)
+            rows = conn.execute(
+                f"SELECT id, turn_id, expires_at FROM curator_recovery_queue "
+                f"WHERE profile_id = ? AND (owner_user_id IN ({ph}) OR owner_user_id = '') "
+                "AND observed_at <= ?",
+                (profile_id, *sorted(erased_owners), cutoff_iso),
+            ).fetchall()
+        if not rows:
+            return 0
+        ids = [int(r["id"]) for r in rows]
+        id_ph = ",".join("?" for _ in ids)
+        conn.execute(f"DELETE FROM curator_recovery_queue WHERE id IN ({id_ph})", tuple(ids))
+        for r in rows:
+            self._record_seen_turn_on_conn(
+                conn,
+                profile_id=profile_id,
+                turn_id=str(r["turn_id"]),
+                terminal_status="erased_purged",
+                now_iso=cutoff_iso,
+                expires_at_iso=max(str(r["expires_at"] or cutoff_iso), cutoff_iso),
+            )
+        self._meta_inc(conn, "recovery_rejected_count", len(rows))
+        self._log(
+            conn, "RECOVERY_PURGED_ON_ERASE",
+            profile_id=profile_id, session_id="",
+            target_id=None, slot_key=None,
+            reason=f"count={len(rows)}", source=source, ts=cutoff_iso,
+        )
+        return len(rows)
+
+    def _expire_recovery_items_on_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        now_iso: str,
+    ) -> int:
+        rows = conn.execute(
+            "SELECT id, turn_id, expires_at FROM curator_recovery_queue "
+            "WHERE profile_id = ? AND expires_at <= ? "
+            "AND (status = 'pending' OR (status = 'in_flight' AND lease_expires_at <= ?))",
+            (profile_id, now_iso, now_iso),
+        ).fetchall()
+        conn.execute(
+            "DELETE FROM recovery_seen_turns WHERE profile_id = ? AND expires_at <= ?",
+            (profile_id, now_iso),
+        )
+        if not rows:
+            return 0
+        ids = [int(r["id"]) for r in rows]
+        id_ph = ",".join("?" for _ in ids)
+        conn.execute(f"DELETE FROM curator_recovery_queue WHERE id IN ({id_ph})", tuple(ids))
+        seen_exp = (parse_iso_utc(now_iso) + timedelta(hours=DEFAULT_TTL_HOURS)).isoformat()
+        for r in rows:
+            self._record_seen_turn_on_conn(
+                conn,
+                profile_id=profile_id,
+                turn_id=str(r["turn_id"]),
+                terminal_status="expired",
+                now_iso=now_iso,
+                expires_at_iso=seen_exp,
+            )
+        self._meta_inc(conn, "recovery_expired_count", len(rows))
+        self._log(
+            conn, "RECOVERY_EXPIRED",
+            profile_id=profile_id, session_id="",
+            target_id=None, slot_key=None,
+            reason=f"count={len(rows)}", source="recovery", ts=now_iso,
+        )
+        return len(rows)
+
+    def recovery_backoff_state(self, *, now: Optional[datetime] = None) -> Dict[str, Any]:
+        now_dt = self._to_utc_dt(now) or datetime.now(timezone.utc)
+        with self._lock:
+            self._ensure_open()
+            until_raw = self._meta_str(self._conn, "recovery_backoff_until", "")
+            consec = self._meta_int(self._conn, "recovery_consecutive_failures", 0)
+            last_outcome = self._meta_str(self._conn, "recovery_last_failure_outcome", "")
+        until_dt = parse_iso_utc(until_raw) if until_raw else None
+        active = bool(until_dt is not None and until_dt > now_dt)
+        return {
+            "active": active,
+            "backoff_until": until_dt.isoformat() if until_dt is not None else "",
+            "consecutive_failures": consec,
+            "last_failure_outcome": last_outcome,
+        }
+
+    def record_recovery_outage(self, outcome: str, *, now: Optional[datetime] = None) -> str:
+        now_dt = self._to_utc_dt(now) or datetime.now(timezone.utc)
+        clean_outcome = str(outcome or "provider_unavailable").strip().lower()[:64]
+
+        def _tx(conn: sqlite3.Connection) -> str:
+            consec = self._meta_int(conn, "recovery_consecutive_failures", 0) + 1
+            wait_s = compute_backoff_seconds(clean_outcome, consec)
+            until_iso = (now_dt + timedelta(seconds=wait_s)).isoformat()
+            conn.execute(
+                "INSERT INTO schema_meta(key, value) VALUES ('recovery_consecutive_failures', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(consec),),
+            )
+            conn.execute(
+                "INSERT INTO schema_meta(key, value) VALUES ('recovery_backoff_until', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (until_iso,),
+            )
+            conn.execute(
+                "INSERT INTO schema_meta(key, value) VALUES ('recovery_last_failure_outcome', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (clean_outcome,),
+            )
+            return until_iso
+
+        return str(self._write_tx("record_recovery_outage", _tx))
+
+    def reset_recovery_backoff(self) -> None:
+        def _tx(conn: sqlite3.Connection) -> None:
+            for k, v in (
+                ("recovery_consecutive_failures", "0"),
+                ("recovery_backoff_until", ""),
+                ("recovery_last_failure_outcome", ""),
+            ):
+                conn.execute(
+                    "INSERT INTO schema_meta(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (k, v),
+                )
+        self._write_tx("reset_recovery_backoff", _tx)
+
+    def expire_recovery_items(
+        self, *, profile_id: Optional[str] = None, now: Optional[datetime] = None
+    ) -> int:
+        prof = profile_id or self.profile_id
+        now_iso = _utc_now(now)
+        return int(self._write_tx(
+            "expire_recovery_items",
+            lambda c: self._expire_recovery_items_on_conn(c, profile_id=prof, now_iso=now_iso),
+        ))
+
+    def enqueue_recovery_turn(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        ctx: AccessContext,
+        max_items: int = DEFAULT_MAX_QUEUE_ITEMS,
+        ttl_hours: int = DEFAULT_TTL_HOURS,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        now_dt = self._to_utc_dt(now) or datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        turn_id = str(payload.get("turn_id") or "").strip()[:64]
+        eff_profile = str(payload.get("profile_id") or ctx.profile_id)
+        if not ctx.is_primary_context or eff_profile != ctx.profile_id or not turn_id:
+            self._write_tx(
+                "recovery_reject_invalid",
+                lambda c: self._meta_inc(c, "recovery_rejected_count", 1),
+            )
+            return {"status": "rejected", "reason": "invalid_context_or_turn_id"}
+        if payload_has_secret_or_private(payload):
+            self._write_tx(
+                "recovery_reject_secret",
+                lambda c: (
+                    self._meta_inc(c, "recovery_rejected_count", 1),
+                    self._log(
+                        c, "RECOVERY_REJECTED",
+                        profile_id=ctx.profile_id, session_id="",
+                        target_id=None, slot_key=None,
+                        reason="secret_or_private_marker", source="recovery", ts=now_iso,
+                    ),
+                ),
+            )
+            return {"status": "rejected", "reason": "secret_or_private_marker"}
+
+        expires_iso = (now_dt + timedelta(hours=max(1, int(ttl_hours)))).isoformat()
+        obs_dt = parse_iso_utc(payload.get("observed_at")) or now_dt
+        obs_iso = obs_dt.isoformat()
+        req_iso = str(payload.get("request_time") or "")
+        steers = payload.get("steering_updates") or []
+        steers_json = json.dumps(list(steers), ensure_ascii=False)
+        recalled = payload.get("recalled_contents") or []
+        recalled_json = json.dumps(list(recalled), ensure_ascii=False)
+        rem_json = json.dumps(payload["reminder_ref"], ensure_ascii=False) if payload.get("reminder_ref") is not None else None
+        sched_json = json.dumps(payload["committed_schedule"]) if payload.get("committed_schedule") is not None else None
+        fu_json = json.dumps(payload["committed_followup"]) if payload.get("committed_followup") is not None else None
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            self._expire_recovery_items_on_conn(conn, profile_id=ctx.profile_id, now_iso=now_iso)
+            seen = conn.execute(
+                "SELECT terminal_status FROM recovery_seen_turns WHERE profile_id = ? AND turn_id = ?",
+                (ctx.profile_id, turn_id),
+            ).fetchone()
+            if seen is not None:
+                return {"status": "duplicate", "turn_id": turn_id, "prior": str(seen[0])}
+            queued = conn.execute(
+                "SELECT 1 FROM curator_recovery_queue WHERE profile_id = ? AND turn_id = ?",
+                (ctx.profile_id, turn_id),
+            ).fetchone()
+            if queued is not None:
+                return {"status": "duplicate", "turn_id": turn_id, "prior": "queued"}
+            cur_count = int(conn.execute(
+                "SELECT COUNT(*) FROM curator_recovery_queue WHERE profile_id = ?",
+                (ctx.profile_id,),
+            ).fetchone()[0])
+            if cur_count >= max(1, int(max_items)):
+                self._meta_inc(conn, "recovery_rejected_count", 1)
+                self._log(
+                    conn, "RECOVERY_QUEUE_FULL",
+                    profile_id=ctx.profile_id, session_id="",
+                    target_id=None, slot_key=None,
+                    reason=f"limit={int(max_items)}", source="recovery", ts=now_iso,
+                )
+                return {"status": "rejected", "reason": "queue_full"}
+
+            mseq = self._meta_int(conn, "mutation_seq", 0)
+            epoch = self._meta_int(conn, "recovery_erasure_epoch", 0)
+            backoff_raw = self._meta_str(conn, "recovery_backoff_until", "")
+            backoff_dt = parse_iso_utc(backoff_raw)
+            next_retry_dt = backoff_dt if (backoff_dt is not None and backoff_dt > now_dt) else now_dt
+            conn.execute(
+                """
+                INSERT INTO curator_recovery_queue (
+                    turn_id, profile_id, agent_identity, owner_user_id, actor_id,
+                    session_id, gateway_session_key, origin_channel, verified_channel,
+                    agent_context, is_multiplexed, default_scope, share_owner_channels,
+                    user_text, assistant_text, previous_assistant_text,
+                    steering_updates_json, verified_steering, had_recall_signal,
+                    recalled_contents_json, scheduling_handled, followup_handled,
+                    reminder_ref_json, committed_schedule_json, committed_followup_json,
+                    observed_at, request_time, enqueued_at, expires_at, next_retry_at,
+                    enqueued_mutation_seq, enqueued_erasure_epoch, status, attempts,
+                    last_error, lease_token, lease_expires_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, 'pending', 0,
+                    ?, '', ''
+                )
+                """,
+                (
+                    turn_id, ctx.profile_id,
+                    str(payload.get("agent_identity") or ctx.agent_identity or "primary"),
+                    str(payload.get("owner_user_id") or ctx.user_id or "").strip(),
+                    str(payload.get("actor_id") or "").strip(),
+                    str(payload.get("session_id") or ctx.session_id or "").strip(),
+                    str(payload.get("gateway_session_key") or ctx.gateway_session_key or "").strip(),
+                    str(payload.get("origin_channel") or ctx.origin_channel or "").strip().lower(),
+                    (str(payload.get("verified_channel")).strip().lower() if payload.get("verified_channel") else None),
+                    str(payload.get("agent_context") or ctx.agent_context or "primary").strip().lower(),
+                    1 if payload.get("is_multiplexed", ctx.is_multiplexed) else 0,
+                    str(payload.get("default_scope") or "global").strip().lower(),
+                    1 if payload.get("share_owner_channels") else 0,
+                    str(payload.get("user_text") or ""),
+                    str(payload.get("assistant_text") or ""),
+                    str(payload.get("previous_assistant_text") or ""),
+                    steers_json,
+                    1 if payload.get("verified_steering") else 0,
+                    1 if payload.get("had_recall_signal") else 0,
+                    recalled_json,
+                    1 if payload.get("scheduling_handled") else 0,
+                    1 if payload.get("followup_handled") else 0,
+                    rem_json, sched_json, fu_json,
+                    obs_iso, req_iso, now_iso, expires_iso, next_retry_dt.isoformat(),
+                    mseq, epoch, str(payload.get("last_error") or "")[:64],
+                ),
+            )
+            self._log(
+                conn, "RECOVERY_ENQUEUED",
+                profile_id=ctx.profile_id, session_id="",
+                target_id=None, slot_key=None,
+                reason=str(payload.get("last_error") or "transient")[:64],
+                source="recovery", ts=now_iso,
+            )
+            return {"status": "enqueued", "turn_id": turn_id, "expires_at": expires_iso}
+
+        return self._write_tx("enqueue_recovery_turn", _tx)
+
+    def has_pending_recovery_items(
+        self, *, profile_id: Optional[str] = None, now: Optional[datetime] = None
+    ) -> bool:
+        prof = profile_id or self.profile_id
+        now_iso = _utc_now(now)
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                "SELECT 1 FROM curator_recovery_queue WHERE profile_id = ? "
+                "AND ((status = 'pending' AND next_retry_at <= ? AND expires_at > ?) "
+                "OR (status = 'in_flight' AND lease_expires_at <= ?)) LIMIT 1",
+                (prof, now_iso, now_iso, now_iso),
+            ).fetchone()
+        return row is not None
+
+    def claim_next_recovery_item(
+        self,
+        *,
+        profile_id: Optional[str] = None,
+        lease_seconds: int = DEFAULT_LEASE_SECONDS,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        now: Optional[datetime] = None,
+    ) -> Optional[Dict[str, Any]]:
+        prof = profile_id or self.profile_id
+        now_dt = self._to_utc_dt(now) or datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        lease_exp = (now_dt + timedelta(seconds=max(5, int(lease_seconds)))).isoformat()
+        seen_exp = (now_dt + timedelta(hours=DEFAULT_TTL_HOURS)).isoformat()
+
+        def _tx(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
+            self._expire_recovery_items_on_conn(conn, profile_id=prof, now_iso=now_iso)
+            stale_rows = conn.execute(
+                "SELECT id, turn_id, attempts FROM curator_recovery_queue "
+                "WHERE profile_id = ? AND status = 'in_flight' AND lease_expires_at <= ?",
+                (prof, now_iso),
+            ).fetchall()
+            for sr in stale_rows:
+                if int(sr["attempts"] or 0) >= max(1, int(max_attempts)):
+                    conn.execute("DELETE FROM curator_recovery_queue WHERE id = ?", (int(sr["id"]),))
+                    self._record_seen_turn_on_conn(
+                        conn, profile_id=prof, turn_id=str(sr["turn_id"]),
+                        terminal_status="rejected", now_iso=now_iso, expires_at_iso=seen_exp,
+                    )
+                    self._meta_inc(conn, "recovery_rejected_count", 1)
+                    self._log(
+                        conn, "RECOVERY_EXHAUSTED",
+                        profile_id=prof, session_id="", target_id=None, slot_key=None,
+                        reason="max_attempts_after_lease_timeout", source="recovery", ts=now_iso,
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE curator_recovery_queue SET status = 'pending', lease_token = '', lease_expires_at = '' "
+                        "WHERE id = ?",
+                        (int(sr["id"]),),
+                    )
+            while True:
+                row = conn.execute(
+                    "SELECT * FROM curator_recovery_queue "
+                    "WHERE profile_id = ? AND status = 'pending' AND next_retry_at <= ? AND expires_at > ? "
+                    "ORDER BY observed_at ASC, id ASC LIMIT 1",
+                    (prof, now_iso, now_iso),
+                ).fetchone()
+                if row is None:
+                    return None
+                if int(row["attempts"] or 0) >= max(1, int(max_attempts)):
+                    conn.execute("DELETE FROM curator_recovery_queue WHERE id = ?", (int(row["id"]),))
+                    self._record_seen_turn_on_conn(
+                        conn, profile_id=prof, turn_id=str(row["turn_id"]),
+                        terminal_status="rejected", now_iso=now_iso, expires_at_iso=seen_exp,
+                    )
+                    self._meta_inc(conn, "recovery_rejected_count", 1)
+                    self._log(
+                        conn, "RECOVERY_EXHAUSTED",
+                        profile_id=prof, session_id="", target_id=None, slot_key=None,
+                        reason="max_attempts", source="recovery", ts=now_iso,
+                    )
+                    continue
+                token = uuid4().hex
+                new_attempts = int(row["attempts"] or 0) + 1
+                conn.execute(
+                    "UPDATE curator_recovery_queue SET status = 'in_flight', attempts = ?, "
+                    "lease_token = ?, lease_expires_at = ? WHERE id = ?",
+                    (new_attempts, token, lease_exp, int(row["id"])),
+                )
+                item = dict(row)
+                item["status"] = "in_flight"
+                item["attempts"] = new_attempts
+                item["lease_token"] = token
+                item["lease_expires_at"] = lease_exp
+                return item
+
+        return self._write_tx("claim_recovery_item", _tx)
+
+    def complete_recovery_item(
+        self,
+        item_id: int,
+        lease_token: str,
+        *,
+        terminal_status: str,
+        reason: str = "",
+        now: Optional[datetime] = None,
+    ) -> bool:
+        now_dt = self._to_utc_dt(now) or datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        seen_exp = (now_dt + timedelta(hours=DEFAULT_TTL_HOURS)).isoformat()
+        clean_term = "recovered" if terminal_status == "recovered" else "rejected"
+        safe_reason = self._sanitize_lifecycle_reason(reason, default=clean_term)[:64]
+
+        def _tx(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT profile_id, turn_id FROM curator_recovery_queue WHERE id = ? AND lease_token = ?",
+                (int(item_id), str(lease_token)),
+            ).fetchone()
+            if row is None:
+                return False
+            prof = str(row["profile_id"])
+            turn_id = str(row["turn_id"])
+            conn.execute("DELETE FROM curator_recovery_queue WHERE id = ?", (int(item_id),))
+            self._record_seen_turn_on_conn(
+                conn, profile_id=prof, turn_id=turn_id,
+                terminal_status=clean_term, now_iso=now_iso, expires_at_iso=seen_exp,
+            )
+            counter_key = "recovery_recovered_count" if clean_term == "recovered" else "recovery_rejected_count"
+            self._meta_inc(conn, counter_key, 1)
+            action = "RECOVERY_REPLAYED" if clean_term == "recovered" else "RECOVERY_REJECTED"
+            self._log(
+                conn, action,
+                profile_id=prof, session_id="", target_id=None, slot_key=None,
+                reason=safe_reason, source="recovery", ts=now_iso,
+            )
+            return True
+
+        return bool(self._write_tx("complete_recovery_item", _tx))
+
+    def reschedule_recovery_item(
+        self,
+        item_id: int,
+        lease_token: str,
+        *,
+        next_retry_at: str,
+        last_error: str,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        now: Optional[datetime] = None,
+    ) -> str:
+        now_dt = self._to_utc_dt(now) or datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        seen_exp = (now_dt + timedelta(hours=DEFAULT_TTL_HOURS)).isoformat()
+
+        def _tx(conn: sqlite3.Connection) -> str:
+            row = conn.execute(
+                "SELECT profile_id, turn_id, attempts, expires_at FROM curator_recovery_queue "
+                "WHERE id = ? AND lease_token = ?",
+                (int(item_id), str(lease_token)),
+            ).fetchone()
+            if row is None:
+                return "missing"
+            prof = str(row["profile_id"])
+            turn_id = str(row["turn_id"])
+            exp_dt = parse_iso_utc(row["expires_at"])
+            if exp_dt is not None and exp_dt <= now_dt:
+                conn.execute("DELETE FROM curator_recovery_queue WHERE id = ?", (int(item_id),))
+                self._record_seen_turn_on_conn(
+                    conn, profile_id=prof, turn_id=turn_id,
+                    terminal_status="expired", now_iso=now_iso, expires_at_iso=seen_exp,
+                )
+                self._meta_inc(conn, "recovery_expired_count", 1)
+                self._log(
+                    conn, "RECOVERY_EXPIRED",
+                    profile_id=prof, session_id="", target_id=None, slot_key=None,
+                    reason="ttl_elapsed", source="recovery", ts=now_iso,
+                )
+                return "expired"
+            if int(row["attempts"] or 0) >= max(1, int(max_attempts)):
+                conn.execute("DELETE FROM curator_recovery_queue WHERE id = ?", (int(item_id),))
+                self._record_seen_turn_on_conn(
+                    conn, profile_id=prof, turn_id=turn_id,
+                    terminal_status="rejected", now_iso=now_iso, expires_at_iso=seen_exp,
+                )
+                self._meta_inc(conn, "recovery_rejected_count", 1)
+                self._log(
+                    conn, "RECOVERY_EXHAUSTED",
+                    profile_id=prof, session_id="", target_id=None, slot_key=None,
+                    reason="max_attempts", source="recovery", ts=now_iso,
+                )
+                return "exhausted"
+            conn.execute(
+                "UPDATE curator_recovery_queue SET status = 'pending', next_retry_at = ?, "
+                "last_error = ?, lease_token = '', lease_expires_at = '' WHERE id = ?",
+                (str(next_retry_at), str(last_error or "")[:64], int(item_id)),
+            )
+            return "rescheduled"
+
+        return str(self._write_tx("reschedule_recovery_item", _tx))
+
+    def release_recovery_leases(
+        self, lease_tokens: Sequence[str], *, restore_attempt: bool = False
+    ) -> int:
+        tokens = [str(t) for t in lease_tokens if t]
+        if not tokens:
+            return 0
+        ph = ",".join("?" for _ in tokens)
+
+        def _tx(conn: sqlite3.Connection) -> int:
+            if restore_attempt:
+                cur = conn.execute(
+                    f"UPDATE curator_recovery_queue "
+                    f"SET status = 'pending', lease_token = '', lease_expires_at = '', "
+                    f"attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END "
+                    f"WHERE status = 'in_flight' AND lease_token IN ({ph})",
+                    tuple(tokens),
+                )
+            else:
+                cur = conn.execute(
+                    f"UPDATE curator_recovery_queue "
+                    f"SET status = 'pending', lease_token = '', lease_expires_at = '' "
+                    f"WHERE status = 'in_flight' AND lease_token IN ({ph})",
+                    tuple(tokens),
+                )
+            return int(cur.rowcount or 0)
+
+        return int(self._write_tx("release_recovery_leases", _tx))
 
     def recover_pending_cleanup(self) -> Dict[str, Any]:
         """Idempotently finish interrupted cross-DB embedding cache cleanup without storing content hashes."""
@@ -5151,6 +6097,30 @@ class AstakosStore:
             ).fetchall())
             qc = self._conn.execute("PRAGMA quick_check").fetchone()[0]
             target_seq, done_seq = self._cleanup_seqs_on_conn(self._conn)
+            if eff_ctx.is_profile_admin:
+                rec_rows = dict(self._conn.execute(
+                    "SELECT status, COUNT(*) FROM curator_recovery_queue WHERE profile_id = ? GROUP BY status",
+                    (eff_ctx.profile_id,),
+                ).fetchall())
+            elif eff_ctx.user_id:
+                rec_rows = dict(self._conn.execute(
+                    "SELECT status, COUNT(*) FROM curator_recovery_queue "
+                    "WHERE profile_id = ? AND owner_user_id = ? GROUP BY status",
+                    (eff_ctx.profile_id, eff_ctx.user_id),
+                ).fetchall())
+            else:
+                rec_rows = dict(self._conn.execute(
+                    "SELECT status, COUNT(*) FROM curator_recovery_queue "
+                    "WHERE profile_id = ? AND owner_user_id = '' GROUP BY status",
+                    (eff_ctx.profile_id,),
+                ).fetchall())
+            rec_recovered = self._meta_int(self._conn, "recovery_recovered_count", 0)
+            rec_expired = self._meta_int(self._conn, "recovery_expired_count", 0)
+            rec_rejected = self._meta_int(self._conn, "recovery_rejected_count", 0)
+            rec_consec = self._meta_int(self._conn, "recovery_consecutive_failures", 0)
+            rec_backoff_raw = self._meta_str(self._conn, "recovery_backoff_until", "")
+        rec_backoff_dt = parse_iso_utc(rec_backoff_raw) if rec_backoff_raw else None
+        rec_backoff_active = bool(rec_backoff_dt is not None and rec_backoff_dt > _expiry_instant(now_iso))
         return {
             "profile_id_hash": canonical_entity_id(eff_ctx.profile_id)[:16],
             "schema_version": SCHEMA_VERSION,
@@ -5164,6 +6134,18 @@ class AstakosStore:
             "relationship_counts_by_status": rel_counts,
             "relationship_outcomes": relationship_metrics,
             "curator_outcomes": metric_counts,
+            "curator_recovery": {
+                "pending": int(rec_rows.get("pending", 0)),
+                "in_flight": int(rec_rows.get("in_flight", 0)),
+                "recovered": rec_recovered,
+                "expired": rec_expired,
+                "rejected": rec_rejected,
+                "backoff_active": rec_backoff_active,
+                "consecutive_failures": rec_consec,
+                "max_items": int(getattr(self, "_recovery_max_items", DEFAULT_MAX_QUEUE_ITEMS)),
+                "ttl_hours": int(getattr(self, "_recovery_ttl_hours", DEFAULT_TTL_HOURS)),
+                "max_attempts": int(getattr(self, "_recovery_max_attempts", DEFAULT_MAX_ATTEMPTS)),
+            },
             "embedder_cache": self.embedder.cache_stats(),
             "vector_cache": {
                 "hits": self._numpy_backend.cache_hits,
