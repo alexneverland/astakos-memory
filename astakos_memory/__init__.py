@@ -45,8 +45,9 @@ from .followup import (
     project_followup_for_shortlist,
 )
 from .hygiene import (
+    RecalledMemoryItem,
     classify_synthetic_user_turn,
-    extract_recalled_contents_from_tool_output,
+    extract_recalled_items_from_tool_output,
     inspect_turn_messages,
     sanitize_for_memory_render,
     strip_dangerous_unicode,
@@ -129,7 +130,7 @@ class _TurnSlot:
     display_kind: str = ""
     display_metadata: Optional[Mapping[str, Any]] = None
     prefetched_contents: Tuple[str, ...] = ()
-    recalled_tool_contents: List[str] = field(default_factory=list)
+    recalled_tool_items: List[RecalledMemoryItem] = field(default_factory=list)
     memory_read_tools_used: List[str] = field(default_factory=list)
 
 
@@ -1033,11 +1034,14 @@ class AstakosMemoryProvider(MemoryProvider):
                     return
 
                 turn_hygiene = inspect_turn_messages(raw_messages, raw_user)
-                recalled_contents: List[str] = []
+                recalled_items: List[RecalledMemoryItem] = []
                 if slot_same_sess:
-                    recalled_contents.extend(slot.prefetched_contents)
-                    recalled_contents.extend(slot.recalled_tool_contents)
-                recalled_contents.extend(turn_hygiene.recalled_tool_contents)
+                    recalled_items.extend(
+                        RecalledMemoryItem(content=c, status="active")
+                        for c in slot.prefetched_contents if c
+                    )
+                    recalled_items.extend(slot.recalled_tool_items)
+                recalled_items.extend(turn_hygiene.recalled_tool_items)
                 mem_tools_used: List[str] = []
                 if slot_same_sess:
                     for tn in slot.memory_read_tools_used:
@@ -1063,7 +1067,7 @@ class AstakosMemoryProvider(MemoryProvider):
                     turn_origin=slot.turn_origin if slot_same_sess else None,
                     display_kind=slot.display_kind if slot_same_sess else None,
                     display_metadata=slot.display_metadata if slot_same_sess else None,
-                    recalled_contents=recalled_contents,
+                    recalled_contents=recalled_items,
                     memory_read_tools_used=mem_tools_used,
                     **({"reminder_reference": reminder} if reminder is not None else {}),
                     **({"steering_updates": steered.updates} if steered is not None else {}),
@@ -1649,9 +1653,9 @@ class AstakosMemoryProvider(MemoryProvider):
             if slot is not None and slot.ctx.session_id == tctx.session_id:
                 if "astakos_recall" not in slot.memory_read_tools_used:
                     slot.memory_read_tools_used.append("astakos_recall")
-                for snippet in extract_recalled_contents_from_tool_output("astakos_recall", {"results": clean_rows}):
-                    if len(slot.recalled_tool_contents) < 50:
-                        slot.recalled_tool_contents.append(snippet)
+                for recalled_item in extract_recalled_items_from_tool_output("astakos_recall", {"results": clean_rows}):
+                    if len(slot.recalled_tool_items) < 50:
+                        slot.recalled_tool_items.append(recalled_item)
             return payload
 
         if tool_name == "astakos_forget":
@@ -1694,9 +1698,9 @@ class AstakosMemoryProvider(MemoryProvider):
             if slot is not None and slot.ctx.session_id == tctx.session_id:
                 if "astakos_history" not in slot.memory_read_tools_used:
                     slot.memory_read_tools_used.append("astakos_history")
-                for snippet in extract_recalled_contents_from_tool_output("astakos_history", {"history": out}):
-                    if len(slot.recalled_tool_contents) < 50:
-                        slot.recalled_tool_contents.append(snippet)
+                for recalled_item in extract_recalled_items_from_tool_output("astakos_history", {"history": out}):
+                    if len(slot.recalled_tool_items) < 50:
+                        slot.recalled_tool_items.append(recalled_item)
             return payload
 
         if tool_name == "astakos_merge":

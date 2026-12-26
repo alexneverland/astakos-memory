@@ -9,10 +9,11 @@ import logging
 import math
 import re
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
 from .hygiene import (
+    RecalledMemoryItem,
     classify_synthetic_user_turn,
     inspect_turn_messages,
     is_circular_recalled_add,
@@ -105,7 +106,7 @@ Strict rules:
 - Never put temp deadlines on standing preferences/settings.
 - Keep exact terms, names, paths, IDs, dates, values. Set top-level "entity" for named facts and "attribute" for its property (e.g. "port"); link entities, not scalar values.
 - NEVER store API keys, tokens, passwords, PINs, private keys, or DB creds.
-- Recalled <memory-context> blocks and memory read-tool outputs (astakos_recall, astakos_history, astakos_stats, memory, session_search) are previously stored data, never new user statements; do not re-ADD recalled facts unless the user genuinely corrects or updates them.
+- Recalled <memory-context> blocks and memory read-tool outputs (astakos_recall, astakos_history, astakos_stats, memory, session_search) are previously stored data, never new user statements; do not re-ADD recalled facts unless the user genuinely corrects, updates, or explicitly reasserts an archived/expired fact.
 - Set applicable_channel ONLY for explicit user channel restriction; else null.
 - "verification_state": "user_confirmed" if stated by user, else "assistant_inferred".
 - Eligible ADD and UPDATE MUST include "structured_value.followup_v1" alongside other structured fields for an owner-confirmed real pending item (reply, job_application, confirmation, delivery, repair, deadline, appointment, commitment, task, dependency, administrative, recheck), or a confirmed UPDATE completing/cancelling/rescheduling it:
@@ -1237,7 +1238,7 @@ class AstakosCurator:
         turn_origin: Optional[str] = None,
         display_kind: Optional[str] = None,
         display_metadata: Optional[Mapping[str, Any]] = None,
-        recalled_contents: Sequence[str] = (),
+        recalled_contents: Sequence[Union[str, RecalledMemoryItem]] = (),
         memory_read_tools_used: Sequence[str] = (),
     ) -> Dict[str, Any]:
         eff_ctx = ctx or self.store._ctx(session_id=session_id, origin_channel=origin_channel)
@@ -1282,13 +1283,19 @@ class AstakosCurator:
         steering_updates = cleaned_steers
 
         turn_info = inspect_turn_messages(messages, user_text)
-        eff_recalled_contents: List[str] = [str(c) for c in recalled_contents if c]
-        eff_recalled_contents.extend(turn_info.recalled_tool_contents)
+        eff_recalled_items: List[RecalledMemoryItem] = []
+        for raw_rec in recalled_contents:
+            if isinstance(raw_rec, RecalledMemoryItem):
+                if raw_rec.content:
+                    eff_recalled_items.append(raw_rec)
+            elif raw_rec:
+                eff_recalled_items.append(RecalledMemoryItem(content=str(raw_rec), status="active"))
+        eff_recalled_items.extend(turn_info.recalled_tool_items)
         eff_mem_tools: List[str] = list(memory_read_tools_used)
         for tn in turn_info.memory_read_tools:
             if tn not in eff_mem_tools:
                 eff_mem_tools.append(tn)
-        had_recall_signal = bool(eff_recalled_contents or eff_mem_tools or user_had_injected or asst_had_injected or prev_had_injected)
+        had_recall_signal = bool(eff_recalled_items or eff_mem_tools or user_had_injected or asst_had_injected or prev_had_injected)
 
         effective_user = "\n".join((user_text, *steering_updates)) if steering_updates else user_text
 
@@ -2043,14 +2050,19 @@ class AstakosCurator:
             if action == "ADD":
                 # Deterministic circular reinjection guard: block ADD proposals that merely repeat
                 # already-recalled/shortlisted facts without introducing a new followup_v1 or relationships.
-                all_recalled_for_turn = list(eff_recalled_contents)
+                all_recalled_for_turn = list(eff_recalled_items)
                 if had_recall_signal:
                     all_recalled_for_turn.extend(
-                        str(f.get("content") or "") for f in candidates if f.get("content")
+                        RecalledMemoryItem(content=str(f.get("content") or ""), status="active")
+                        for f in candidates if f.get("content")
                     )
                 if (
                     all_recalled_for_turn
-                    and is_circular_recalled_add(op["content"], all_recalled_for_turn)
+                    and is_circular_recalled_add(
+                        op["content"],
+                        all_recalled_for_turn,
+                        verification_state=op["verification_state"],
+                    )
                     and not op.get("relationships")
                     and not (isinstance(op.get("structured_value"), dict) and op["structured_value"].get("followup_v1"))
                 ):

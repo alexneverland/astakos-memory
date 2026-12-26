@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import re
-from typing import Any, Mapping, Optional, Sequence, Tuple
+from typing import Any, Mapping, Optional, Sequence, Tuple, Union
 
 from .text_norm import fold_greek
 
@@ -125,6 +125,18 @@ MEMORY_READ_TOOLS = frozenset({
 
 
 @dataclass(frozen=True)
+class RecalledMemoryItem:
+    """A recalled memory snippet paired with its store lifecycle status."""
+
+    content: str
+    status: str = "active"
+
+    @property
+    def is_active(self) -> bool:
+        return str(self.status or "active").strip().lower() == "active"
+
+
+@dataclass(frozen=True)
 class TurnHygieneInfo:
     """Trusted metadata and memory-read tool evidence extracted from the current turn."""
 
@@ -133,6 +145,7 @@ class TurnHygieneInfo:
     has_scaffolding_flag: bool = False
     memory_read_tools: Tuple[str, ...] = ()
     recalled_tool_contents: Tuple[str, ...] = ()
+    recalled_tool_items: Tuple[RecalledMemoryItem, ...] = ()
 
 
 def strip_dangerous_unicode(text: str) -> str:
@@ -205,8 +218,13 @@ def strip_injected_memory_blocks(text: str) -> Tuple[str, bool]:
     return cleaned, changed
 
 
-def extract_recalled_contents_from_tool_output(tool_name: str, raw_content: Any, *, max_items: int = 50) -> Tuple[str, ...]:
-    """Extract fact strings from JSON outputs of memory read tools (fail-safe on non-JSON)."""
+def extract_recalled_items_from_tool_output(
+    tool_name: str,
+    raw_content: Any,
+    *,
+    max_items: int = 50,
+) -> Tuple[RecalledMemoryItem, ...]:
+    """Extract fact strings and lifecycle status from JSON outputs of memory read tools."""
     name = str(tool_name or "").strip().lower()
     if name not in MEMORY_READ_TOOLS or not raw_content:
         return ()
@@ -221,7 +239,7 @@ def extract_recalled_contents_from_tool_output(tool_name: str, raw_content: Any,
             return ()
     if not isinstance(data, Mapping):
         return ()
-    out: list[str] = []
+    out: list[RecalledMemoryItem] = []
     for key in ("results", "history"):
         rows = data.get(key)
         if not isinstance(rows, list):
@@ -229,9 +247,28 @@ def extract_recalled_contents_from_tool_output(tool_name: str, raw_content: Any,
         for row in rows:
             if len(out) >= max_items:
                 return tuple(out)
-            if isinstance(row, Mapping) and isinstance(row.get("content"), str) and row["content"].strip():
-                out.append(row["content"])
+            if not isinstance(row, Mapping):
+                continue
+            content = row.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            raw_status = row.get("status")
+            raw_label = str(row.get("label") or "").strip()
+            if isinstance(raw_status, str) and raw_status.strip():
+                status = raw_status.strip().lower()
+            elif raw_label == "[ΕΝΕΡΓΟ]":
+                status = "active"
+            elif raw_label == "[ΙΣΤΟΡΙΚΟ]":
+                status = "historical"
+            else:
+                status = "historical" if key == "history" else "active"
+            out.append(RecalledMemoryItem(content=content, status=status))
     return tuple(out)
+
+
+def extract_recalled_contents_from_tool_output(tool_name: str, raw_content: Any, *, max_items: int = 50) -> Tuple[str, ...]:
+    """Extract fact strings from JSON outputs of memory read tools (fail-safe on non-JSON)."""
+    return tuple(item.content for item in extract_recalled_items_from_tool_output(tool_name, raw_content, max_items=max_items))
 
 
 def _norm_ws(text: str) -> str:
@@ -291,7 +328,7 @@ def inspect_turn_messages(
     display_metadata: Optional[Mapping[str, Any]] = None
     has_flag = False
     tools_used: list[str] = []
-    recalled: list[str] = []
+    recalled_items: list[RecalledMemoryItem] = []
 
     if anchor is not None:
         row = tail[anchor]
@@ -312,17 +349,18 @@ def inspect_turn_messages(
         if tname in MEMORY_READ_TOOLS:
             if tname not in tools_used:
                 tools_used.append(tname)
-            for snippet in extract_recalled_contents_from_tool_output(tname, item.get("content")):
-                if len(recalled) >= 50:
+            for recalled_item in extract_recalled_items_from_tool_output(tname, item.get("content")):
+                if len(recalled_items) >= 50:
                     break
-                recalled.append(snippet)
+                recalled_items.append(recalled_item)
 
     return TurnHygieneInfo(
         display_kind=display_kind,
         display_metadata=display_metadata,
         has_scaffolding_flag=has_flag,
         memory_read_tools=tuple(tools_used),
-        recalled_tool_contents=tuple(recalled),
+        recalled_tool_contents=tuple(item.content for item in recalled_items),
+        recalled_tool_items=tuple(recalled_items),
     )
 
 
@@ -386,9 +424,34 @@ def _canonical_fact_text(text: str) -> str:
     return " ".join(fold_greek(cleaned).split()).strip()
 
 
-def is_circular_recalled_add(op_content: str, recalled_contents: Sequence[str]) -> bool:
-    """True when an ADD proposal merely repeats already-recalled content verbatim (after folding/ws norm)."""
+def is_circular_recalled_add(
+    op_content: str,
+    recalled_contents: Sequence[Union[str, RecalledMemoryItem]],
+    *,
+    verification_state: str = "",
+) -> bool:
+    """True when an ADD proposal circularly repeats recalled content.
+
+    Active matches are always blocked. Matches against only non-active/historical rows
+    are allowed when explicitly user-confirmed so genuine owner reassertions succeed,
+    while passive inferred/uncertain resurrections remain blocked.
+    """
     target = _canonical_fact_text(op_content)
     if not target or not recalled_contents:
         return False
-    return any(_canonical_fact_text(item) == target for item in recalled_contents if item)
+    matched_historical = False
+    for raw_item in recalled_contents:
+        if isinstance(raw_item, RecalledMemoryItem):
+            item_text = raw_item.content
+            item_active = raw_item.is_active
+        else:
+            item_text = str(raw_item or "")
+            item_active = True
+        if not item_text or _canonical_fact_text(item_text) != target:
+            continue
+        if item_active:
+            return True
+        matched_historical = True
+    if not matched_historical:
+        return False
+    return str(verification_state or "").strip().lower() != "user_confirmed"

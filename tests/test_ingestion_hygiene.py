@@ -615,6 +615,157 @@ class MemoryIngestionHygieneTests(unittest.TestCase):
         graph_pf = pv.prefetch("Σε ποια θύρα συνδέομαι με SSH για το project Vortex;", session_id="sess-hygiene")
         self.assertIn("2244", graph_pf)
 
+    def test_historical_fact_reassertion_allowed_while_inferred_resurrection_blocked(self) -> None:
+        # 1. Forgotten/archived fact looked up via astakos_history
+        content = "Ο server Atlas χρησιμοποιεί backup node Orion."
+        inferred_res = json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": content,
+                "entity": "Atlas",
+                "attribute": "backup_node",
+                "slot_key": "atlas.backup_node",
+                "memory_type": "fact",
+                "verification_state": "assistant_inferred",
+            }]
+        })
+        confirmed_res = json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": content,
+                "entity": "Atlas",
+                "attribute": "backup_node",
+                "slot_key": "atlas.backup_node",
+                "memory_type": "fact",
+                "verification_state": "user_confirmed",
+            }]
+        })
+        llm = _CountingLLM()
+        pv = self._start_provider(llm_fn=llm)
+        added = self._remember(
+            pv,
+            content,
+            entity="Atlas",
+            attribute="backup_node",
+            slot_key="atlas.backup_node",
+            importance=0.3,
+        )
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
+        with pv._store._lock:
+            pv._store._conn.execute(
+                "UPDATE facts SET updated_at = ? WHERE id = ?",
+                (old_ts, added["id"]),
+            )
+            pv._store._conn.commit()
+        arch_res = pv._store.archive_stale_facts(ctx=pv._turn_ctx(), older_than_days=30, max_importance=0.5)
+        self.assertEqual(arch_res["archived_count"], 1)
+        self.assertEqual(len(pv._store.list_active(ctx=pv._turn_ctx())), 0)
+
+        # 1a. Passive lookup returning assistant_inferred ADD must still be blocked
+        llm._handler = lambda _sys, _up: inferred_res
+        pv.on_turn_start(2, "Τι ξέραμε για το backup node του Atlas;", author_id="desk-actor")
+        hist_raw = pv.handle_tool_call("astakos_history", {"slot_key": "atlas.backup_node"})
+        hist_rows = json.loads(hist_raw)["history"]
+        self.assertTrue(any(r["content"] == content and r["status"] == "archived" for r in hist_rows))
+        pv.sync_turn(
+            "Τι ξέραμε για το backup node του Atlas;",
+            "Παλαιότερα ήταν ο Orion.",
+            session_id="sess-hygiene",
+            turn_author={"id": "desk-actor"},
+            messages=[
+                {"role": "user", "content": "Τι ξέραμε για το backup node του Atlas;"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "h1", "function": {"name": "astakos_history"}}]},
+                {"role": "tool", "name": "astakos_history", "content": hist_raw},
+                {"role": "assistant", "content": "Παλαιότερα ήταν ο Orion."},
+            ],
+        )
+        self.assertEqual(len(pv._store.list_active(ctx=pv._turn_ctx())), 0)
+
+        # 1b. Genuine owner reassertion (user_confirmed ADD) must succeed
+        llm._handler = lambda _sys, _up: confirmed_res
+        pv.on_turn_start(3, "Ο server Atlas χρησιμοποιεί ξανά backup node Orion.", author_id="desk-actor")
+        hist_raw_2 = pv.handle_tool_call("astakos_history", {"slot_key": "atlas.backup_node"})
+        pv.sync_turn(
+            "Ο server Atlas χρησιμοποιεί ξανά backup node Orion.",
+            "Καταχωρήθηκε ξανά.",
+            session_id="sess-hygiene",
+            turn_author={"id": "desk-actor"},
+            messages=[
+                {"role": "user", "content": "Ο server Atlas χρησιμοποιεί ξανά backup node Orion."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "h2", "function": {"name": "astakos_history"}}]},
+                {"role": "tool", "name": "astakos_history", "content": hist_raw_2},
+                {"role": "assistant", "content": "Καταχωρήθηκε ξανά."},
+            ],
+        )
+        active_after_reassert = pv._store.list_active(ctx=pv._turn_ctx())
+        self.assertEqual(len(active_after_reassert), 1)
+        self.assertEqual(active_after_reassert[0]["content"], content)
+
+        # 1c. Follow-up turn where history has BOTH historical + active rows must block verbatim ADD
+        llm._handler = lambda _sys, _up: confirmed_res
+        pv.on_turn_start(4, "Δείξε μου το ιστορικό του Atlas backup node.", author_id="desk-actor")
+        hist_raw_3 = pv.handle_tool_call("astakos_history", {"slot_key": "atlas.backup_node"})
+        hist_rows_3 = json.loads(hist_raw_3)["history"]
+        statuses = {r["status"] for r in hist_rows_3 if r["content"] == content}
+        self.assertIn("active", statuses)
+        self.assertTrue(any(s != "active" for s in statuses))
+        pv.sync_turn(
+            "Δείξε μου το ιστορικό του Atlas backup node.",
+            "Ο server Atlas χρησιμοποιεί backup node Orion.",
+            session_id="sess-hygiene",
+            turn_author={"id": "desk-actor"},
+            messages=[
+                {"role": "user", "content": "Δείξε μου το ιστορικό του Atlas backup node."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "h3", "function": {"name": "astakos_history"}}]},
+                {"role": "tool", "name": "astakos_history", "content": hist_raw_3},
+                {"role": "assistant", "content": "Ο server Atlas χρησιμοποιεί backup node Orion."},
+            ],
+        )
+        self.assertEqual(len(pv._store.list_active(ctx=pv._turn_ctx())), 1)
+
+        # 2. Expired fact (valid_until in the past) reasserted by owner must succeed
+        exp_content = "Ο server Atlas έχει maintenance window κάθε Κυριακή."
+        past_iso = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        pv._store.add_fact(
+            exp_content,
+            ctx=pv._turn_ctx(),
+            entity="Atlas",
+            attribute="maintenance_window",
+            slot_key="atlas.maintenance_window",
+            valid_until=past_iso,
+            verification_state="user_confirmed",
+        )
+        exp_hist_raw = pv.handle_tool_call("astakos_history", {"slot_key": "atlas.maintenance_window"})
+        exp_rows = json.loads(exp_hist_raw)["history"]
+        self.assertTrue(any(r["content"] == exp_content and r["status"] == "expired" and r["label"] == "[ΙΣΤΟΡΙΚΟ]" for r in exp_rows))
+        llm._handler = lambda _sys, _up: json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": exp_content,
+                "entity": "Atlas",
+                "attribute": "maintenance_window",
+                "slot_key": "atlas.maintenance_window",
+                "memory_type": "fact",
+                "verification_state": "user_confirmed",
+            }]
+        })
+        pv.on_turn_start(5, "Επαναφέρω: ο server Atlas έχει maintenance window κάθε Κυριακή.", author_id="desk-actor")
+        exp_hist_turn = pv.handle_tool_call("astakos_history", {"slot_key": "atlas.maintenance_window"})
+        pv.sync_turn(
+            "Επαναφέρω: ο server Atlas έχει maintenance window κάθε Κυριακή.",
+            "Καταχωρήθηκε ως ενεργό.",
+            session_id="sess-hygiene",
+            turn_author={"id": "desk-actor"},
+            messages=[
+                {"role": "user", "content": "Επαναφέρω: ο server Atlas έχει maintenance window κάθε Κυριακή."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "h4", "function": {"name": "astakos_history"}}]},
+                {"role": "tool", "name": "astakos_history", "content": exp_hist_turn},
+                {"role": "assistant", "content": "Καταχωρήθηκε ως ενεργό."},
+            ],
+        )
+        active_now = [r["content"] for r in pv._store.list_active(ctx=pv._turn_ctx())]
+        self.assertIn(exp_content, active_now)
+
 
 if __name__ == "__main__":
     unittest.main()
