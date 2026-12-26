@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 import contextvars
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -52,7 +53,10 @@ from .hygiene import (
     strip_dangerous_unicode,
     strip_injected_memory_blocks,
 )
-from .store import AstakosStore, _expiry_is_current, _utc_now, is_reserved_lesson_write, lifecycle_schedule_allowed
+from .store import (
+    AstakosStore, StaleCuratorResponse, _expiry_is_current, _utc_now,
+    is_reserved_lesson_write, lifecycle_schedule_allowed,
+)
 from .recall_trace import (
     DEFAULT_MAX_TRACES_PER_PROFILE,
     RecallTraceCollector,
@@ -268,6 +272,7 @@ class AstakosMemoryProvider(MemoryProvider):
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
+        self._sync_lock = threading.Lock()
         self._closed = False
         self._store: Optional[AstakosStore] = None
         self._curator: Optional[AstakosCurator] = None
@@ -924,9 +929,21 @@ class AstakosMemoryProvider(MemoryProvider):
             relationship_hops=relationship_hops,
             trace_collector=collector,
             trace_total_latency_ms=(time.perf_counter() - _trace_t0) * 1000.0 if collector is not None else None,
+            best_effort=all(f.get("recall_count", 0) > 0 for f in selected),
         )
         self._recall_tracing_enabled = self._store.recall_tracing_enabled
         return output
+
+    @contextmanager
+    def _curator_network_window(self, store: AstakosStore):
+        with store.curator_network_window():
+            self._write_lock.release()
+            try:
+                yield
+            finally:
+                self._write_lock.acquire()
+            if self._closed or self._store is not store:
+                raise StaleCuratorResponse()
 
     def sync_turn(
         self,
@@ -941,9 +958,9 @@ class AstakosMemoryProvider(MemoryProvider):
         raw_user = str(user_content or "")
         raw_asst = str(assistant_content or "")
         turn_has_secret = contains_secret(raw_user) or contains_secret(raw_asst)
-        with self._write_lock:
+        with self._sync_lock, self._write_lock:
             with self._lock:
-                if self._closed or not self._curator or not self._ctx or not self._ctx.is_primary_context:
+                if self._closed or not self._store or not self._curator or not self._ctx or not self._ctx.is_primary_context:
                     return
                 # The host may omit this argument. Explicit None is its no-author signal.
                 author = None if turn_author is _UNSET and not self._linked_owners else turn_author
@@ -1066,32 +1083,37 @@ class AstakosMemoryProvider(MemoryProvider):
                     if tn not in mem_tools_used:
                         mem_tools_used.append(tn)
 
-                result = curator.curate_turn(
-                    effective_user_content,
-                    assistant_content,
-                    ctx=tctx,
-                    origin_channel=tctx.origin_channel,
-                    default_scope=self._default_visibility,
-                    previous_assistant_text=prev_asst,
-                    share_owner_channels=bool(
-                        self._shared_owner_channels and tctx.user_id in self._linked_owners
-                        and tctx.verified_channel in {"desktop", "telegram", "whatsapp"}
-                    ),
-                    messages=raw_messages,
-                    turn_author=eff_author,
-                    turn_origin=slot.turn_origin if slot_same_sess else None,
-                    display_kind=slot.display_kind if slot_same_sess else None,
-                    display_metadata=slot.display_metadata if slot_same_sess else None,
-                    recalled_contents=recalled_items,
-                    memory_read_tools_used=mem_tools_used,
-                    **({"reminder_reference": reminder} if reminder is not None else {}),
-                    **({"steering_updates": steered.updates, "verified_steering": True} if has_verified_steer else {}),
-                    **({"committed_schedule": committed_schedule} if committed_schedule is not None else {}),
-                    **({"committed_followup": committed_followup} if committed_followup is not None else {}),
-                    **({"scheduling_handled": True} if scheduling_handled else {}),
-                    **({"followup_handled": True} if followup_handled else {}),
-                    **({"request_time": slot.started_at} if slot_same_sess and slot.started_at is not None else {}),
-                )
+                with store.curator_write_fence():
+                    result = curator.curate_turn(
+                        effective_user_content,
+                        assistant_content,
+                        ctx=tctx,
+                        origin_channel=tctx.origin_channel,
+                        default_scope=self._default_visibility,
+                        previous_assistant_text=prev_asst,
+                        share_owner_channels=bool(
+                            self._shared_owner_channels and tctx.user_id in self._linked_owners
+                            and tctx.verified_channel in {"desktop", "telegram", "whatsapp"}
+                        ),
+                        messages=raw_messages,
+                        turn_author=eff_author,
+                        turn_origin=slot.turn_origin if slot_same_sess else None,
+                        display_kind=slot.display_kind if slot_same_sess else None,
+                        display_metadata=slot.display_metadata if slot_same_sess else None,
+                        recalled_contents=recalled_items,
+                        memory_read_tools_used=mem_tools_used,
+                        **({"reminder_reference": reminder} if reminder is not None else {}),
+                        **({"steering_updates": steered.updates, "verified_steering": True} if has_verified_steer else {}),
+                        **({"committed_schedule": committed_schedule} if committed_schedule is not None else {}),
+                        **({"committed_followup": committed_followup} if committed_followup is not None else {}),
+                        **({"scheduling_handled": True} if scheduling_handled else {}),
+                        **({"followup_handled": True} if followup_handled else {}),
+                        **({"request_time": slot.started_at} if slot_same_sess and slot.started_at is not None else {}),
+                        network_window=lambda: self._curator_network_window(store),
+                    )
+            except StaleCuratorResponse:
+                logger.debug("Astakos discarded a curator response after concurrent writes or shutdown")
+                return
             except Exception as exc:
                 logger.warning("Astakos sync_turn error: %s", type(exc).__name__)
                 return
@@ -1634,6 +1656,7 @@ class AstakosMemoryProvider(MemoryProvider):
                     ctx=tctx,
                     trace_collector=collector,
                     trace_total_latency_ms=(time.perf_counter() - _tool_t0) * 1000.0 if collector is not None else None,
+                    best_effort=all(r.get("recall_count", 0) > 0 for r in picked),
                 )
                 self._recall_tracing_enabled = self._store.recall_tracing_enabled
             clean_rows = [
