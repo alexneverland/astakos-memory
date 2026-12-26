@@ -868,6 +868,9 @@ class AstakosMemoryProvider(MemoryProvider):
                     slot_key=str(f.get("slot_key") or "").strip(),
                     memory_type=str(f.get("memory_type") or "").strip().lower(),
                     relation_type=str(f.get("relation_type") or "").strip().lower(),
+                    structured_value=f.get("structured_value") if isinstance(f.get("structured_value"), Mapping) else None,
+                    valid_until=str(f.get("valid_until") or "").strip(),
+                    applicable_channel=str(f.get("applicable_channel") or "").strip().lower(),
                 )
                 for f in selected if f.get("content")
             )
@@ -1669,6 +1672,9 @@ class AstakosMemoryProvider(MemoryProvider):
                             slot_key=str(fact.get("slot_key") or "").strip(),
                             memory_type=str(fact.get("memory_type") or "").strip().lower(),
                             relation_type=str(fact.get("relation_type") or "").strip().lower(),
+                            structured_value=fact.get("structured_value") if isinstance(fact.get("structured_value"), Mapping) else None,
+                            valid_until=str(fact.get("valid_until") or "").strip(),
+                            applicable_channel=str(fact.get("applicable_channel") or "").strip().lower(),
                         ))
             return payload
 
@@ -1723,6 +1729,9 @@ class AstakosMemoryProvider(MemoryProvider):
                             slot_key=str(fact.get("slot_key") or "").strip(),
                             memory_type=str(fact.get("memory_type") or "").strip().lower(),
                             relation_type=str(fact.get("relation_type") or "").strip().lower(),
+                            structured_value=fact.get("structured_value") if isinstance(fact.get("structured_value"), Mapping) else None,
+                            valid_until=str(fact.get("valid_until") or "").strip(),
+                            applicable_channel=str(fact.get("applicable_channel") or "").strip().lower(),
                         ))
             return payload
 

@@ -887,6 +887,170 @@ class MemoryIngestionHygieneTests(unittest.TestCase):
         self.assertEqual(len(active_facts), 1)
         self.assertEqual(active_facts[0]["slot_key"], "atlas.backup_target")
 
+    def test_distinct_structured_values_preserved_while_identical_structured_blocked(self) -> None:
+        llm = _CountingLLM()
+        pv = self._start_provider(llm_fn=llm)
+        summary = "Quiet hours preference."
+        weekday_sv = {"days": "weekdays", "until": "08:00"}
+        weekend_sv = {"days": "weekends", "until": "10:00"}
+        pv._store.add_fact(
+            summary,
+            ctx=pv._turn_ctx(),
+            entity="Owner",
+            attribute="quiet_hours",
+            slot_key="prefs.quiet_hours.weekdays",
+            memory_type="preference",
+            visibility="user_private",
+            structured_value=weekday_sv,
+            verification_state="user_confirmed",
+        )
+
+        # Case A: distinct structured_value must succeed
+        llm._handler = lambda _sys, _up: json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": summary,
+                "entity": "Owner",
+                "attribute": "quiet_hours",
+                "slot_key": "prefs.quiet_hours.weekends",
+                "memory_type": "preference",
+                "structured_value": weekend_sv,
+                "verification_state": "user_confirmed",
+            }]
+        })
+        pv.on_turn_start(2, "Weekend quiet hours until 10:00.", author_id="desk-actor")
+        pv.prefetch(summary, session_id="sess-hygiene")
+        recall_raw = pv.handle_tool_call("astakos_recall", {"query": summary})
+        pv.sync_turn(
+            "Weekend quiet hours until 10:00.",
+            "Saved weekend quiet hours.",
+            session_id="sess-hygiene",
+            turn_author={"id": "desk-actor"},
+            messages=[
+                {"role": "user", "content": "Weekend quiet hours until 10:00."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "rs1", "function": {"name": "astakos_recall"}}]},
+                {"role": "tool", "name": "astakos_recall", "content": recall_raw},
+                {"role": "assistant", "content": "Saved weekend quiet hours."},
+            ],
+        )
+        prefs = [r for r in pv._store.list_active(ctx=pv._turn_ctx()) if r["content"] == summary]
+        self.assertEqual(len(prefs), 2)
+        self.assertEqual(
+            {(r["structured_value"] or {}).get("days") for r in prefs},
+            {"weekdays", "weekends"},
+        )
+
+        # Case B: identical structured_value must be blocked as duplicate_recalled
+        llm._handler = lambda _sys, _up: json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": summary,
+                "entity": "Owner",
+                "attribute": "quiet_hours",
+                "slot_key": "prefs.quiet_hours.weekdays",
+                "memory_type": "preference",
+                "structured_value": weekday_sv,
+                "verification_state": "user_confirmed",
+            }]
+        })
+        pv.on_turn_start(3, "Repeat weekday quiet hours.", author_id="desk-actor")
+        pv.prefetch(summary, session_id="sess-hygiene")
+        recall_raw_2 = pv.handle_tool_call("astakos_recall", {"query": summary})
+        pv.sync_turn(
+            "Repeat weekday quiet hours.",
+            summary,
+            session_id="sess-hygiene",
+            turn_author={"id": "desk-actor"},
+            messages=[
+                {"role": "user", "content": "Repeat weekday quiet hours."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "rs2", "function": {"name": "astakos_recall"}}]},
+                {"role": "tool", "name": "astakos_recall", "content": recall_raw_2},
+                {"role": "assistant", "content": summary},
+            ],
+        )
+        self.assertEqual(
+            len([r for r in pv._store.list_active(ctx=pv._turn_ctx()) if r["content"] == summary]),
+            2,
+        )
+
+        # Case C: plain text-only circular re-ADD without structured_value remains blocked
+        llm._handler = lambda _sys, _up: json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": summary,
+                "entity": "Owner",
+                "attribute": "quiet_hours",
+                "slot_key": "prefs.quiet_hours.copy",
+                "memory_type": "preference",
+                "verification_state": "user_confirmed",
+            }]
+        })
+        pv.on_turn_start(4, "What are my quiet hours?", author_id="desk-actor")
+        pv.prefetch(summary, session_id="sess-hygiene")
+        recall_raw_3 = pv.handle_tool_call("astakos_recall", {"query": summary})
+        pv.sync_turn(
+            "What are my quiet hours?",
+            summary,
+            session_id="sess-hygiene",
+            turn_author={"id": "desk-actor"},
+            messages=[
+                {"role": "user", "content": "What are my quiet hours?"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "rs3", "function": {"name": "astakos_recall"}}]},
+                {"role": "tool", "name": "astakos_recall", "content": recall_raw_3},
+                {"role": "assistant", "content": summary},
+            ],
+        )
+        self.assertEqual(
+            len([r for r in pv._store.list_active(ctx=pv._turn_ctx()) if r["content"] == summary]),
+            2,
+        )
+
+        # Case D: user_confirmed deadline tightening via valid_until passes through to store.add_fact
+        freeze_text = "Atlas deploy freeze active."
+        initial_vu = (datetime.now(timezone.utc) + timedelta(days=5)).replace(microsecond=0).isoformat()
+        pv._store.add_fact(
+            freeze_text,
+            ctx=pv._turn_ctx(),
+            entity="Atlas",
+            attribute="deploy_freeze",
+            slot_key="atlas.deploy_freeze",
+            memory_type="temporary_state",
+            visibility="user_private",
+            valid_until=initial_vu,
+            verification_state="user_confirmed",
+        )
+        future_vu = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0).isoformat()
+        llm._handler = lambda _sys, _up: json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": freeze_text,
+                "entity": "Atlas",
+                "attribute": "deploy_freeze",
+                "slot_key": "atlas.deploy_freeze",
+                "memory_type": "temporary_state",
+                "valid_until": future_vu,
+                "verification_state": "user_confirmed",
+            }]
+        })
+        pv.on_turn_start(5, f"Atlas deploy freeze ends at {future_vu}.", author_id="desk-actor")
+        pv.prefetch(freeze_text, session_id="sess-hygiene")
+        freeze_recall = pv.handle_tool_call("astakos_recall", {"query": freeze_text})
+        pv.sync_turn(
+            f"Atlas deploy freeze ends at {future_vu}.",
+            "Deadline tightened.",
+            session_id="sess-hygiene",
+            turn_author={"id": "desk-actor"},
+            messages=[
+                {"role": "user", "content": f"Atlas deploy freeze ends at {future_vu}."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "rs4", "function": {"name": "astakos_recall"}}]},
+                {"role": "tool", "name": "astakos_recall", "content": freeze_recall},
+                {"role": "assistant", "content": "Deadline tightened."},
+            ],
+        )
+        freeze_rows = [r for r in pv._store.list_active(ctx=pv._turn_ctx()) if r["content"] == freeze_text]
+        self.assertEqual(len(freeze_rows), 1)
+        self.assertEqual(freeze_rows[0]["valid_until"], future_vu)
+
 
 if __name__ == "__main__":
     unittest.main()

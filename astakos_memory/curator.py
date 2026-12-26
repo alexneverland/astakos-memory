@@ -2048,36 +2048,6 @@ class AstakosCurator:
                 continue
 
             if action == "ADD":
-                # Deterministic circular reinjection guard: block ADD proposals that merely repeat
-                # already-recalled/shortlisted facts without introducing a new followup_v1 or relationships.
-                all_recalled_for_turn = list(eff_recalled_items)
-                if had_recall_signal:
-                    all_recalled_for_turn.extend(
-                        RecalledMemoryItem(
-                            content=str(f.get("content") or ""),
-                            status="active",
-                            slot_key=str(f.get("slot_key") or "").strip(),
-                            memory_type=str(f.get("memory_type") or "").strip().lower(),
-                            relation_type=str(f.get("relation_type") or "").strip().lower(),
-                        )
-                        for f in candidates if f.get("content")
-                    )
-                if (
-                    all_recalled_for_turn
-                    and is_circular_recalled_add(
-                        op["content"],
-                        all_recalled_for_turn,
-                        verification_state=op["verification_state"],
-                        slot_key=slot_key,
-                        memory_type=op["memory_type"],
-                        relation_type=op_rel,
-                    )
-                    and not op.get("relationships")
-                    and not (isinstance(op.get("structured_value"), dict) and op["structured_value"].get("followup_v1"))
-                ):
-                    dup_count += 1
-                    results[orig_idx] = {"action": "ADD", "status": "duplicate_recalled", "reason": "circular_recalled_content"}
-                    continue
                 default_conf = 0.9 if op["verification_state"] == "user_confirmed" else 0.7
                 try:
                     raw_conf = float(op.get("confidence", default_conf))
@@ -2134,6 +2104,43 @@ class AstakosCurator:
                             results[orig_idx] = {"action": "ADD", "status": "rejected", "reason": "followup_channel_scope_conflict"}
                             continue
                         add_ch = eff_ctx.verified_channel
+                # Deterministic circular reinjection guard: block ADD proposals that merely repeat
+                # already-recalled/shortlisted facts without distinct episodic key, channel,
+                # structured_value, expiry tightening, relationships, or followup_v1.
+                all_recalled_for_turn = list(eff_recalled_items)
+                if had_recall_signal:
+                    all_recalled_for_turn.extend(
+                        RecalledMemoryItem(
+                            content=str(f.get("content") or ""),
+                            status="active",
+                            slot_key=str(f.get("slot_key") or "").strip(),
+                            memory_type=str(f.get("memory_type") or "").strip().lower(),
+                            relation_type=str(f.get("relation_type") or "").strip().lower(),
+                            structured_value=f.get("structured_value") if isinstance(f.get("structured_value"), Mapping) else None,
+                            valid_until=str(f.get("valid_until") or "").strip(),
+                            applicable_channel=str(f.get("applicable_channel") or "").strip().lower(),
+                        )
+                        for f in candidates if f.get("content")
+                    )
+                if (
+                    all_recalled_for_turn
+                    and is_circular_recalled_add(
+                        op["content"],
+                        all_recalled_for_turn,
+                        verification_state=op["verification_state"],
+                        slot_key=slot_key,
+                        memory_type=op["memory_type"],
+                        relation_type=op_rel,
+                        structured_value=op.get("structured_value") if isinstance(op.get("structured_value"), dict) else None,
+                        valid_until=op.get("valid_until") if isinstance(op.get("valid_until"), str) else None,
+                        applicable_channel=add_ch,
+                    )
+                    and not op.get("relationships")
+                    and not (isinstance(op.get("structured_value"), dict) and op["structured_value"].get("followup_v1"))
+                ):
+                    dup_count += 1
+                    results[orig_idx] = {"action": "ADD", "status": "duplicate_recalled", "reason": "circular_recalled_content"}
+                    continue
                 res = self.store.add_fact(
                     op["content"],
                     ctx=eff_ctx,

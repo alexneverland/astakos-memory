@@ -135,15 +135,30 @@ MEMORY_READ_TOOLS = frozenset({
 })
 
 
+def _structured_equal(left: Any, right: Any) -> bool:
+    if type(left) in (int, float) and type(right) in (int, float):
+        return left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, Mapping):
+        return left.keys() == right.keys() and all(_structured_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_structured_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 @dataclass(frozen=True)
 class RecalledMemoryItem:
-    """A recalled memory snippet paired with its store lifecycle status and episodic identity."""
+    """A recalled memory snippet paired with its store lifecycle status, identity, and structured fields."""
 
     content: str
     status: str = "active"
     slot_key: str = ""
     memory_type: str = ""
     relation_type: str = ""
+    structured_value: Optional[Mapping[str, Any]] = None
+    valid_until: str = ""
+    applicable_channel: str = ""
 
     @property
     def is_active(self) -> bool:
@@ -280,12 +295,16 @@ def extract_recalled_items_from_tool_output(
                 status = "historical"
             else:
                 status = "historical" if key == "history" else "active"
+            raw_sv = row.get("structured_value")
             out.append(RecalledMemoryItem(
                 content=content,
                 status=status,
                 slot_key=str(row.get("slot_key") or "").strip(),
                 memory_type=str(row.get("memory_type") or "").strip().lower(),
                 relation_type=str(row.get("relation_type") or "").strip().lower(),
+                structured_value=raw_sv if isinstance(raw_sv, Mapping) else None,
+                valid_until=str(row.get("valid_until") or "").strip(),
+                applicable_channel=str(row.get("applicable_channel") or "").strip().lower(),
             ))
     return tuple(out)
 
@@ -456,19 +475,32 @@ def is_circular_recalled_add(
     slot_key: str = "",
     memory_type: str = "",
     relation_type: str = "",
+    structured_value: Optional[Mapping[str, Any]] = None,
+    valid_until: Optional[str] = None,
+    applicable_channel: Optional[str] = None,
 ) -> bool:
     """True when an ADD proposal circularly repeats recalled content.
 
-    Distinct explicit slot_keys for episodic instances (matching store.add_fact) are not
-    treated as circular duplicates. Active matches are always blocked. Matches against
-    only non-active/historical rows are allowed when explicitly user-confirmed so genuine
-    owner reassertions succeed, while passive inferred/uncertain resurrections remain blocked.
+    Matches store.add_fact() deduplication boundaries:
+    - Distinct explicit slot_keys for episodic instances are not circular duplicates.
+    - Distinct explicit applicable_channels are not circular duplicates.
+    - Distinct non-empty structured_value objects are not circular duplicates (plain text-only
+      re-ADDs without structured_value remain blocked).
+    - User-confirmed ADDs proposing a different valid_until pass through so store.add_fact()
+      can tighten expiry when permitted.
+    - Active matches are always blocked. Matches against only non-active/historical rows
+      are allowed when explicitly user-confirmed so genuine owner reassertions succeed,
+      while passive inferred/uncertain resurrections remain blocked.
     """
     target = _canonical_fact_text(op_content)
     if not target or not recalled_contents:
         return False
     op_slot = str(slot_key or "").strip()
     op_is_episode = _is_episodic_item(memory_type, relation_type)
+    op_ch = str(applicable_channel or "").strip().lower()
+    op_struct = dict(structured_value) if isinstance(structured_value, Mapping) and structured_value else None
+    op_vu = str(valid_until or "").strip()
+    op_confirmed = str(verification_state or "").strip().lower() == "user_confirmed"
     known_episodic_keys = {
         (_canonical_fact_text(i.content), i.slot_key.strip())
         for i in recalled_contents
@@ -483,18 +515,34 @@ def is_circular_recalled_add(
             item_is_episode = raw_item.is_episode or (
                 bool(item_slot) and (target, item_slot) in known_episodic_keys
             )
+            item_ch = raw_item.applicable_channel.strip().lower()
+            item_struct = (
+                dict(raw_item.structured_value)
+                if isinstance(raw_item.structured_value, Mapping) and raw_item.structured_value
+                else {}
+            )
+            item_vu = raw_item.valid_until.strip()
         else:
             item_text = str(raw_item or "")
             item_active = True
             item_slot = ""
             item_is_episode = False
+            item_ch = ""
+            item_struct = {}
+            item_vu = ""
         if not item_text or _canonical_fact_text(item_text) != target:
             continue
         if op_slot and item_slot and op_slot != item_slot and (op_is_episode or item_is_episode):
+            continue
+        if op_ch and item_ch and op_ch != item_ch:
+            continue
+        if op_struct is not None and not _structured_equal(op_struct, item_struct):
+            continue
+        if op_vu and op_confirmed and op_vu != item_vu:
             continue
         if item_active:
             return True
         matched_historical = True
     if not matched_historical:
         return False
-    return str(verification_state or "").strip().lower() != "user_confirmed"
+    return not op_confirmed
