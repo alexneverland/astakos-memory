@@ -20,6 +20,7 @@ PLUGIN_FILES = (
     "batch_intent.py",
     "batch_confirmation.py",
     "gates.py",
+    "hygiene.py",
     "migration.py",
     "recall_trace.py",
     "store.py",

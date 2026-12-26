@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -391,24 +393,32 @@ class AstakosHardeningTests(unittest.TestCase):
 
     # -- Section 10: Real Hermes loader discovery in isolated temp profile --
 
+    def _install_test_plugin(self, hermes_home: Path) -> Path:
+        subprocess.run(
+            [sys.executable, str(PKG_ROOT / "scripts" / "install_plugin.py"),
+             "--hermes-home", str(hermes_home)],
+            check=True, capture_output=True, text=True,
+        )
+        return hermes_home / "plugins" / "astakos-memory"
+
+    def test_installer_copies_all_runtime_modules(self) -> None:
+        # Compare with the package on disk so new modules must be installed even
+        # when the Hermes integration tests are skipped in offline CI.
+        with tempfile.TemporaryDirectory(prefix="astakos_installer_test_") as tmp:
+            pdir = self._install_test_plugin(Path(tmp))
+            source = PKG_ROOT / "astakos_memory"
+            self.assertEqual(
+                {p.relative_to(source).as_posix() for p in source.rglob("*.py")} | {"plugin.yaml"},
+                {p.relative_to(pdir).as_posix() for p in pdir.rglob("*") if p.is_file()},
+            )
+
     @unittest.skipUnless(HAS_HERMES_HOST, "Set HERMES_WORKSPACE to run Hermes plugin loader integration test")
     def test_hermes_real_loader_isolation(self) -> None:
         hermes_tmp = Path(tempfile.mkdtemp(prefix="hermes_loader_test_"))
         old_env = os.environ.get("HERMES_HOME")
         try:
             os.environ["HERMES_HOME"] = str(hermes_tmp)
-            pdir = hermes_tmp / "plugins" / "astakos-memory"
-            # Exercise the actual installer, including its explicit allowlist.
-            import subprocess
-            subprocess.run(
-                [sys.executable, str(PKG_ROOT / "scripts" / "install_plugin.py"),
-                 "--hermes-home", str(hermes_tmp)],
-                check=True, capture_output=True, text=True,
-            )
-            self.assertEqual(
-                {p.name for p in (PKG_ROOT / "astakos_memory").glob("*.py")} | {"plugin.yaml"},
-                {p.name for p in pdir.iterdir() if p.is_file()},
-            )
+            pdir = self._install_test_plugin(hermes_tmp)
 
             from plugins.memory import discover_memory_providers, load_memory_provider  # noqa: E402
 
@@ -419,6 +429,7 @@ class AstakosHardeningTests(unittest.TestCase):
             prov = load_memory_provider("astakos-memory", register_skills=False)
             self.assertIsNotNone(prov)
             self.assertEqual(prov.name, "astakos-memory")
+            self.assertEqual(Path(inspect.getfile(type(prov))).resolve(), (pdir / "__init__.py").resolve())
 
             mgr = MemoryManager()
             mgr.add_provider(prov)
