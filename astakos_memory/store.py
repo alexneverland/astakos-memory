@@ -3737,7 +3737,21 @@ class AstakosStore:
         def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
             row = conn.execute("SELECT * FROM facts WHERE id = ?", (clean_id,)).fetchone()
             if not row:
-                return {"status": "rejected", "reason": "not_found_or_erased"}
+                rej: Dict[str, Any] = {"status": "rejected", "reason": "not_found_or_erased"}
+                if fresh_vec_bytes is not None and fresh_emb_model is not None and need_reembed_text:
+                    still_used = conn.execute(
+                        "SELECT 1 FROM facts WHERE content = ? LIMIT 1",
+                        (need_reembed_text,),
+                    ).fetchone()
+                    if still_used is None:
+                        conn.execute(
+                            "UPDATE schema_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) "
+                            "WHERE key = 'embed_cache_cleanup_target_seq'"
+                        )
+                        cleanup_seq, _ = self._cleanup_seqs_on_conn(conn)
+                        rej["_cleanup_seq"] = cleanup_seq
+                        rej["_cleanup_items"] = [(fresh_emb_model, self.embedder.dim, need_reembed_text)]
+                return rej
             fact = self._row_to_dict(row)
             ok_m, m_reason = can_mutate_target(eff_ctx, fact)
             if not ok_m:
@@ -3849,6 +3863,10 @@ class AstakosStore:
             }
 
         res = self._write_tx("restore_fact", _tx)
+        if "_cleanup_seq" in res:
+            c_seq = int(res.pop("_cleanup_seq"))
+            c_items = res.pop("_cleanup_items")
+            self._run_post_erase_cleanup(c_seq, c_items)
         if res.get("status") == "restored":
             self._numpy_backend.invalidate()
         return res

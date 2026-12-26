@@ -628,6 +628,39 @@ class LifecycleRevocationErasureTests(unittest.TestCase):
                 res = self.store.restore_fact(fid, ctx=bad_ctx, now=self.now)
                 self.assertEqual(res["status"], "rejected")
 
+    def test_restore_reembed_racing_with_concurrent_erase_cleans_cache(self) -> None:
+        text = "RestoreEraseRaceSentinel9912"
+        fact = self.store.add_fact(text, ctx=self.ctx_owner, visibility="user_private", now=self.now)
+        fid = fact["id"]
+        self.assertEqual(self.store.revoke_fact(fid, ctx=self.ctx_owner, now=self.now)["status"], "revoked")
+        # Force missing embedding so restore_fact() must re-embed outside the write lock
+        conn = self._raw_conn()
+        try:
+            conn.execute("UPDATE facts SET embedding = NULL, embed_model = '' WHERE id = ?", (fid,))
+            conn.commit()
+        finally:
+            conn.close()
+        key = SqliteEmbeddingsCache.make_key(self.embedder.model_name, self.embedder.dim, "document", text)
+        orig_embed_docs = self.embedder.embed_documents
+
+        def _racing_embed_docs(texts):
+            # Erase commits and finishes cleanup BEFORE _embed_documents repopulates the cache!
+            er = self.store.erase_fact(fid, ctx=self.ctx_owner, explicit_confirm=True, now=self.now)
+            self.assertEqual(er["status"], "erased")
+            self.assertFalse(self.store.get_diagnostics(ctx=self.ctx_owner)["pending_cleanup"])
+            return orig_embed_docs(texts)
+
+        with patch.object(self.embedder, "embed_documents", side_effect=_racing_embed_docs):
+            res = self.store.restore_fact(fid, ctx=self.ctx_owner, now=self.now)
+        self.assertEqual(res, {"status": "rejected", "reason": "not_found_or_erased"})
+        self.assertFalse(self.store.get_diagnostics(ctx=self.ctx_owner)["pending_cleanup"])
+        self.assertNotIn(key, self.embedder._cache._l1)
+        cache_conn = sqlite3.connect(str(self.cache_db_path))
+        try:
+            self.assertIsNone(cache_conn.execute("SELECT 1 FROM embeddings_cache WHERE key = ?", (key,)).fetchone())
+        finally:
+            cache_conn.close()
+
     def test_later_erase_preserves_and_clears_earlier_failed_cleanup(self) -> None:
         text_a = "CleanupGapFactAlpha8811"
         text_b = "CleanupGapFactBeta8822"
