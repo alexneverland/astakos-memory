@@ -17,6 +17,7 @@ from .hygiene import (
     classify_synthetic_user_turn,
     inspect_turn_messages,
     is_circular_recalled_add,
+    recalled_visibility_widening,
     sanitize_for_curator_fence,
     strip_dangerous_unicode,
     strip_injected_memory_blocks,
@@ -2104,11 +2105,12 @@ class AstakosCurator:
                             results[orig_idx] = {"action": "ADD", "status": "rejected", "reason": "followup_channel_scope_conflict"}
                             continue
                         add_ch = eff_ctx.verified_channel
-                # Deterministic circular reinjection guard: block ADD proposals that merely repeat
-                # already-recalled/shortlisted facts without distinct episodic key, channel,
-                # structured_value, expiry tightening, relationships, or followup_v1.
+                # Fail-closed visibility widening guard & circular reinjection guard:
+                # 1. Recalled content alone can never widen visibility of an active restricted fact.
+                # 2. Block ADD proposals that circularly repeat already-recalled/shortlisted facts
+                #    unless they differ along canonical store/authz identity boundaries.
                 all_recalled_for_turn = list(eff_recalled_items)
-                if had_recall_signal:
+                if had_recall_signal or candidates:
                     all_recalled_for_turn.extend(
                         RecalledMemoryItem(
                             content=str(f.get("content") or ""),
@@ -2118,12 +2120,24 @@ class AstakosCurator:
                             relation_type=str(f.get("relation_type") or "").strip().lower(),
                             structured_value=f.get("structured_value") if isinstance(f.get("structured_value"), Mapping) else None,
                             valid_until=str(f.get("valid_until") or "").strip(),
-                            applicable_channel=str(f.get("applicable_channel") or "").strip().lower(),
+                            applicable_channel=(str(f.get("applicable_channel") or "").strip().lower() or None),
+                            visibility=str(f.get("visibility") or "").strip().lower(),
+                            provenance_source=str(f.get("provenance_source") or "").strip().lower(),
+                            owner_user_id=str(f.get("owner_user_id") or "").strip(),
                         )
                         for f in candidates if f.get("content")
                     )
+                if all_recalled_for_turn and recalled_visibility_widening(
+                    op["content"],
+                    all_recalled_for_turn,
+                    visibility=vis,
+                ):
+                    had_auth_reject = True
+                    results[orig_idx] = {"action": "ADD", "status": "rejected", "reason": "recalled_scope_widening_denied"}
+                    continue
                 if (
                     all_recalled_for_turn
+                    and (had_recall_signal or eff_recalled_items)
                     and is_circular_recalled_add(
                         op["content"],
                         all_recalled_for_turn,
@@ -2134,6 +2148,9 @@ class AstakosCurator:
                         structured_value=op.get("structured_value") if isinstance(op.get("structured_value"), dict) else None,
                         valid_until=op.get("valid_until") if isinstance(op.get("valid_until"), str) else None,
                         applicable_channel=add_ch,
+                        visibility=vis,
+                        share_owner_channels=share_owner_channels,
+                        owner_user_id=eff_ctx.user_id,
                     )
                     and not op.get("relationships")
                     and not (isinstance(op.get("structured_value"), dict) and op["structured_value"].get("followup_v1"))

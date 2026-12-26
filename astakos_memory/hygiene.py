@@ -12,6 +12,8 @@ import json
 import re
 from typing import Any, Mapping, Optional, Sequence, Tuple, Union
 
+from .authz import normalize_visibility
+from .store import _expiry_is_current, _is_episode, _structured_equal
 from .text_norm import fold_greek
 
 # Characters stripped by strip_dangerous_unicode():
@@ -115,15 +117,12 @@ _SYNTHETIC_SCAFFOLDING_FLAGS = (
 
 _SKIP_AGENT_CONTEXTS = frozenset({"cron", "subagent", "flush", "skill_loop"})
 
-_EPISODIC_MEMORY_TYPES = frozenset({"event", "temporary_state"})
-_EPISODIC_RELATION_TYPES = frozenset({"follow_up", "state_update", "temporary_state"})
+_VIS_RANK = {"session": 0, "user_private": 1, "global": 2}
 
 
-def _is_episodic_item(memory_type: str, relation_type: str) -> bool:
-    return (
-        str(memory_type or "").strip().lower() in _EPISODIC_MEMORY_TYPES
-        or str(relation_type or "").strip().lower() in _EPISODIC_RELATION_TYPES
-    )
+def _norm_channel(raw: Any) -> Optional[str]:
+    val = str(raw or "").strip().lower()
+    return val or None
 
 
 MEMORY_READ_TOOLS = frozenset({
@@ -135,21 +134,9 @@ MEMORY_READ_TOOLS = frozenset({
 })
 
 
-def _structured_equal(left: Any, right: Any) -> bool:
-    if type(left) in (int, float) and type(right) in (int, float):
-        return left == right
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, Mapping):
-        return left.keys() == right.keys() and all(_structured_equal(left[k], right[k]) for k in left)
-    if isinstance(left, list):
-        return len(left) == len(right) and all(_structured_equal(a, b) for a, b in zip(left, right))
-    return left == right
-
-
 @dataclass(frozen=True)
 class RecalledMemoryItem:
-    """A recalled memory snippet paired with its store lifecycle status, identity, and structured fields."""
+    """A recalled memory snippet paired with its store lifecycle status, identity, scope, and structured fields."""
 
     content: str
     status: str = "active"
@@ -158,7 +145,10 @@ class RecalledMemoryItem:
     relation_type: str = ""
     structured_value: Optional[Mapping[str, Any]] = None
     valid_until: str = ""
-    applicable_channel: str = ""
+    applicable_channel: Optional[str] = None
+    visibility: str = ""
+    provenance_source: str = ""
+    owner_user_id: str = ""
 
     @property
     def is_active(self) -> bool:
@@ -166,7 +156,10 @@ class RecalledMemoryItem:
 
     @property
     def is_episode(self) -> bool:
-        return _is_episodic_item(self.memory_type, self.relation_type)
+        return _is_episode(
+            str(self.memory_type or "").strip().lower(),
+            str(self.relation_type or "").strip().lower(),
+        )
 
 
 @dataclass(frozen=True)
@@ -304,7 +297,10 @@ def extract_recalled_items_from_tool_output(
                 relation_type=str(row.get("relation_type") or "").strip().lower(),
                 structured_value=raw_sv if isinstance(raw_sv, Mapping) else None,
                 valid_until=str(row.get("valid_until") or "").strip(),
-                applicable_channel=str(row.get("applicable_channel") or "").strip().lower(),
+                applicable_channel=_norm_channel(row.get("applicable_channel")),
+                visibility=str(row.get("visibility") or "").strip().lower(),
+                provenance_source=str(row.get("provenance_source") or "").strip().lower(),
+                owner_user_id=str(row.get("owner_user_id") or "").strip(),
             ))
     return tuple(out)
 
@@ -467,6 +463,32 @@ def _canonical_fact_text(text: str) -> str:
     return " ".join(fold_greek(cleaned).split()).strip()
 
 
+def recalled_visibility_widening(
+    op_content: str,
+    recalled_contents: Sequence[Union[str, RecalledMemoryItem]],
+    *,
+    visibility: str = "",
+) -> bool:
+    """True when an ADD would widen visibility beyond an active matching recalled memory."""
+    target = _canonical_fact_text(op_content)
+    raw_vis = str(visibility or "").strip().lower()
+    if not target or not raw_vis or not recalled_contents:
+        return False
+    op_vis = normalize_visibility(raw_vis)
+    op_rank = _VIS_RANK[op_vis]
+    for raw_item in recalled_contents:
+        if not isinstance(raw_item, RecalledMemoryItem) or not raw_item.is_active:
+            continue
+        if not raw_item.content or not raw_item.visibility:
+            continue
+        if _canonical_fact_text(raw_item.content) != target:
+            continue
+        item_vis = normalize_visibility(raw_item.visibility)
+        if op_rank > _VIS_RANK[item_vis]:
+            return True
+    return False
+
+
 def is_circular_recalled_add(
     op_content: str,
     recalled_contents: Sequence[Union[str, RecalledMemoryItem]],
@@ -478,16 +500,23 @@ def is_circular_recalled_add(
     structured_value: Optional[Mapping[str, Any]] = None,
     valid_until: Optional[str] = None,
     applicable_channel: Optional[str] = None,
+    visibility: str = "",
+    share_owner_channels: bool = False,
+    owner_user_id: str = "",
 ) -> bool:
     """True when an ADD proposal circularly repeats recalled content.
 
-    Matches store.add_fact() deduplication boundaries:
+    Reuses canonical store/authz deduplication helpers:
     - Distinct explicit slot_keys for episodic instances are not circular duplicates.
-    - Distinct explicit applicable_channels are not circular duplicates.
+    - Distinct explicit applicable_channels, and channel-neutral -> explicit narrowing,
+      are not circular duplicates. Channel-restricted -> channel-neutral is permitted ONLY
+      for owner-confirmed user_private reassertions under share_owner_channels=True when
+      the recalled source is an owner-owned non-session curator record (never tool, document,
+      session, or foreign-owner sources).
     - Distinct non-empty structured_value objects are not circular duplicates (plain text-only
       re-ADDs without structured_value remain blocked).
-    - User-confirmed ADDs proposing a different valid_until pass through so store.add_fact()
-      can tighten expiry when permitted.
+    - User-confirmed ADDs proposing a strictly earlier valid_until pass through so
+      store.add_fact() can tighten expiry when permitted.
     - Active matches are always blocked. Matches against only non-active/historical rows
       are allowed when explicitly user-confirmed so genuine owner reassertions succeed,
       while passive inferred/uncertain resurrections remain blocked.
@@ -496,8 +525,13 @@ def is_circular_recalled_add(
     if not target or not recalled_contents:
         return False
     op_slot = str(slot_key or "").strip()
-    op_is_episode = _is_episodic_item(memory_type, relation_type)
-    op_ch = str(applicable_channel or "").strip().lower()
+    op_is_episode = _is_episode(
+        str(memory_type or "").strip().lower(),
+        str(relation_type or "").strip().lower(),
+    )
+    op_ch = _norm_channel(applicable_channel)
+    op_vis = normalize_visibility(visibility) if str(visibility or "").strip() else ""
+    op_owner = str(owner_user_id or "").strip()
     op_struct = dict(structured_value) if isinstance(structured_value, Mapping) and structured_value else None
     op_vu = str(valid_until or "").strip()
     op_confirmed = str(verification_state or "").strip().lower() == "user_confirmed"
@@ -506,6 +540,29 @@ def is_circular_recalled_add(
         for i in recalled_contents
         if isinstance(i, RecalledMemoryItem) and i.content and i.slot_key.strip() and i.is_episode
     }
+    broadenable_curator_keys = set()
+    protected_channel_keys = set()
+    for i in recalled_contents:
+        if not isinstance(i, RecalledMemoryItem) or not i.is_active or not i.content:
+            continue
+        ich = _norm_channel(i.applicable_channel)
+        if ich is None:
+            continue
+        key = (_canonical_fact_text(i.content), ich)
+        ivis = normalize_visibility(i.visibility) if i.visibility else ""
+        if (
+            i.provenance_source in {"tool", "document"}
+            or ivis == "session"
+            or (bool(i.owner_user_id) and i.owner_user_id != op_owner)
+        ):
+            protected_channel_keys.add(key)
+        elif (
+            i.provenance_source == "curator"
+            and bool(op_owner)
+            and i.owner_user_id == op_owner
+            and ivis in {"global", "user_private"}
+        ):
+            broadenable_curator_keys.add(key)
     matched_historical = False
     for raw_item in recalled_contents:
         if isinstance(raw_item, RecalledMemoryItem):
@@ -515,7 +572,7 @@ def is_circular_recalled_add(
             item_is_episode = raw_item.is_episode or (
                 bool(item_slot) and (target, item_slot) in known_episodic_keys
             )
-            item_ch = raw_item.applicable_channel.strip().lower()
+            item_ch = _norm_channel(raw_item.applicable_channel)
             item_struct = (
                 dict(raw_item.structured_value)
                 if isinstance(raw_item.structured_value, Mapping) and raw_item.structured_value
@@ -527,18 +584,27 @@ def is_circular_recalled_add(
             item_active = True
             item_slot = ""
             item_is_episode = False
-            item_ch = ""
+            item_ch = None
             item_struct = {}
             item_vu = ""
         if not item_text or _canonical_fact_text(item_text) != target:
             continue
         if op_slot and item_slot and op_slot != item_slot and (op_is_episode or item_is_episode):
             continue
-        if op_ch and item_ch and op_ch != item_ch:
-            continue
+        if op_ch != item_ch:
+            if item_ch is None or op_ch is not None:
+                continue
+            if (
+                share_owner_channels
+                and op_confirmed
+                and op_vis == "user_private"
+                and (target, item_ch) in broadenable_curator_keys
+                and (target, item_ch) not in protected_channel_keys
+            ):
+                continue
         if op_struct is not None and not _structured_equal(op_struct, item_struct):
             continue
-        if op_vu and op_confirmed and op_vu != item_vu:
+        if op_vu and op_confirmed and _expiry_is_current(item_vu or None, op_vu):
             continue
         if item_active:
             return True

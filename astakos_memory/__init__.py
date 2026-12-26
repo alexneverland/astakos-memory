@@ -870,7 +870,10 @@ class AstakosMemoryProvider(MemoryProvider):
                     relation_type=str(f.get("relation_type") or "").strip().lower(),
                     structured_value=f.get("structured_value") if isinstance(f.get("structured_value"), Mapping) else None,
                     valid_until=str(f.get("valid_until") or "").strip(),
-                    applicable_channel=str(f.get("applicable_channel") or "").strip().lower(),
+                    applicable_channel=(str(f.get("applicable_channel") or "").strip().lower() or None),
+                    visibility=str(f.get("visibility") or "").strip().lower(),
+                    provenance_source=str(f.get("provenance_source") or "").strip().lower(),
+                    owner_user_id=str(f.get("owner_user_id") or "").strip(),
                 )
                 for f in selected if f.get("content")
             )
@@ -1674,7 +1677,10 @@ class AstakosMemoryProvider(MemoryProvider):
                             relation_type=str(fact.get("relation_type") or "").strip().lower(),
                             structured_value=fact.get("structured_value") if isinstance(fact.get("structured_value"), Mapping) else None,
                             valid_until=str(fact.get("valid_until") or "").strip(),
-                            applicable_channel=str(fact.get("applicable_channel") or "").strip().lower(),
+                            applicable_channel=(str(fact.get("applicable_channel") or "").strip().lower() or None),
+                            visibility=str(fact.get("visibility") or "").strip().lower(),
+                            provenance_source=str(fact.get("provenance_source") or "").strip().lower(),
+                            owner_user_id=str(fact.get("owner_user_id") or "").strip(),
                         ))
             return payload
 
@@ -1731,7 +1737,10 @@ class AstakosMemoryProvider(MemoryProvider):
                             relation_type=str(fact.get("relation_type") or "").strip().lower(),
                             structured_value=fact.get("structured_value") if isinstance(fact.get("structured_value"), Mapping) else None,
                             valid_until=str(fact.get("valid_until") or "").strip(),
-                            applicable_channel=str(fact.get("applicable_channel") or "").strip().lower(),
+                            applicable_channel=(str(fact.get("applicable_channel") or "").strip().lower() or None),
+                            visibility=str(fact.get("visibility") or "").strip().lower(),
+                            provenance_source=str(fact.get("provenance_source") or "").strip().lower(),
+                            owner_user_id=str(fact.get("owner_user_id") or "").strip(),
                         ))
             return payload
 

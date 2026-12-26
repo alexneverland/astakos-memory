@@ -66,6 +66,11 @@ class MemoryIngestionHygieneTests(unittest.TestCase):
         default_visibility: str = "user_private",
         shared_owner_channels: bool = False,
     ) -> AstakosMemoryProvider:
+        cfg_path = self.db_path.parent / "config.json"
+        cfg_path.write_text(
+            json.dumps({"shared_owner_channels": bool(shared_owner_channels)}),
+            encoding="utf-8",
+        )
         pv = AstakosMemoryProvider()
         self.addCleanup(pv.shutdown)
         pv.initialize(
@@ -77,7 +82,6 @@ class MemoryIngestionHygieneTests(unittest.TestCase):
             embedder=self.embedder,
             is_multiplexed=is_multiplexed,
             default_visibility=default_visibility,
-            shared_owner_channels=shared_owner_channels,
             llm_fn=llm_fn,
         )
         if actor is not None:
@@ -1050,6 +1054,331 @@ class MemoryIngestionHygieneTests(unittest.TestCase):
         freeze_rows = [r for r in pv._store.list_active(ctx=pv._turn_ctx()) if r["content"] == freeze_text]
         self.assertEqual(len(freeze_rows), 1)
         self.assertEqual(freeze_rows[0]["valid_until"], future_vu)
+
+    def test_owner_confirmed_channel_neutral_reassertion_allowed_under_shared_capture(self) -> None:
+        llm = _CountingLLM()
+        tg = self._start_provider(
+            platform="telegram",
+            gsk="agent:main:telegram:dm:tg-actor",
+            actor="tg-actor",
+            session_id="s-tg-ch",
+            shared_owner_channels=True,
+            llm_fn=llm,
+        )
+        desk = self._start_provider(
+            platform="desktop",
+            gsk="agent:main:local:dm:desk-actor",
+            actor="desk-actor",
+            session_id="s-desk-ch",
+            shared_owner_channels=True,
+            llm_fn=llm,
+        )
+        self.assertTrue(tg._shared_owner_channels)
+        fact_text = "Owner prefers concise morning briefings."
+        tg._store.add_fact(
+            fact_text,
+            ctx=tg._turn_ctx(),
+            entity="Owner",
+            attribute="briefing_style",
+            memory_type="preference",
+            visibility="user_private",
+            applicable_channel="telegram",
+            provenance_source="curator",
+            source="curator",
+            verification_state="user_confirmed",
+        )
+
+        # 1a. assistant_inferred channel-neutral ADD must NOT widen a channel-restricted fact
+        llm._handler = lambda _sys, _up: json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": fact_text,
+                "entity": "Owner",
+                "attribute": "briefing_style",
+                "memory_type": "preference",
+                "visibility": "user_private",
+                "applicable_channel": None,
+                "verification_state": "assistant_inferred",
+            }]
+        })
+        tg.on_turn_start(2, "Remind me about my briefing preference.", author_id="tg-actor")
+        tg.prefetch(fact_text, session_id="s-tg-ch")
+        rec1 = tg.handle_tool_call("astakos_recall", {"query": fact_text})
+        tg.sync_turn(
+            "Remind me about my briefing preference.",
+            fact_text,
+            session_id="s-tg-ch",
+            turn_author={"id": "tg-actor"},
+            messages=[
+                {"role": "user", "content": "Remind me about my briefing preference."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "astakos_recall"}}]},
+                {"role": "tool", "name": "astakos_recall", "content": rec1},
+                {"role": "assistant", "content": fact_text},
+            ],
+        )
+        self.assertFalse(any(r["content"] == fact_text for r in desk._store.list_active(ctx=desk._turn_ctx())))
+
+        # 1b. user_confirmed channel-neutral ADD under shared_owner_channels=True must succeed
+        llm._handler = lambda _sys, _up: json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": fact_text,
+                "entity": "Owner",
+                "attribute": "briefing_style",
+                "memory_type": "preference",
+                "visibility": "user_private",
+                "applicable_channel": None,
+                "verification_state": "user_confirmed",
+            }]
+        })
+        tg.on_turn_start(3, "Actually I prefer concise morning briefings everywhere.", author_id="tg-actor")
+        tg.prefetch(fact_text, session_id="s-tg-ch")
+        rec2 = tg.handle_tool_call("astakos_recall", {"query": fact_text})
+        tg.sync_turn(
+            "Actually I prefer concise morning briefings everywhere.",
+            "Saved across your linked channels.",
+            session_id="s-tg-ch",
+            turn_author={"id": "tg-actor"},
+            messages=[
+                {"role": "user", "content": "Actually I prefer concise morning briefings everywhere."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "astakos_recall"}}]},
+                {"role": "tool", "name": "astakos_recall", "content": rec2},
+                {"role": "assistant", "content": "Saved across your linked channels."},
+            ],
+        )
+        desk_matches = [r for r in desk._store.list_active(ctx=desk._turn_ctx()) if r["content"] == fact_text]
+        self.assertEqual(len(desk_matches), 1)
+        self.assertIsNone(desk_matches[0]["applicable_channel"])
+        self.assertEqual(desk_matches[0]["visibility"], "user_private")
+
+        # 1c. With shared_owner_channels=False, channel-restricted -> channel-neutral remains blocked
+        tg_unshared = self._start_provider(
+            platform="telegram",
+            gsk="agent:main:telegram:dm:tg-actor",
+            actor="tg-actor",
+            session_id="s-tg-unshared",
+            shared_owner_channels=False,
+            llm_fn=llm,
+        )
+        self.assertFalse(tg_unshared._shared_owner_channels)
+        fact_unshared = "Owner prefers terse alerts."
+        tg_unshared._store.add_fact(
+            fact_unshared,
+            ctx=tg_unshared._turn_ctx(),
+            entity="Owner",
+            attribute="alert_style",
+            memory_type="preference",
+            visibility="user_private",
+            applicable_channel="telegram",
+            provenance_source="curator",
+            source="curator",
+            verification_state="user_confirmed",
+        )
+        llm._handler = lambda _sys, _up: json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": fact_unshared,
+                "entity": "Owner",
+                "attribute": "alert_style",
+                "memory_type": "preference",
+                "visibility": "user_private",
+                "applicable_channel": None,
+                "verification_state": "user_confirmed",
+            }]
+        })
+        tg_unshared.on_turn_start(2, "Owner prefers terse alerts.", author_id="tg-actor")
+        tg_unshared.prefetch(fact_unshared, session_id="s-tg-unshared")
+        rec3 = tg_unshared.handle_tool_call("astakos_recall", {"query": fact_unshared})
+        tg_unshared.sync_turn(
+            "Owner prefers terse alerts.",
+            fact_unshared,
+            session_id="s-tg-unshared",
+            turn_author={"id": "tg-actor"},
+            messages=[
+                {"role": "user", "content": "Owner prefers terse alerts."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c3", "function": {"name": "astakos_recall"}}]},
+                {"role": "tool", "name": "astakos_recall", "content": rec3},
+                {"role": "assistant", "content": fact_unshared},
+            ],
+        )
+        self.assertFalse(any(r["content"] == fact_unshared for r in desk._store.list_active(ctx=desk._turn_ctx())))
+
+        # 1d. Narrowing channel-neutral -> explicit channel ("desktop") must succeed
+        neutral_text = "Owner prefers dark mode theme."
+        desk._store.add_fact(
+            neutral_text,
+            ctx=desk._turn_ctx(),
+            entity="Owner",
+            attribute="theme",
+            memory_type="preference",
+            visibility="user_private",
+            applicable_channel=None,
+            provenance_source="curator",
+            source="curator",
+            verification_state="user_confirmed",
+        )
+        llm._handler = lambda _sys, _up: json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": neutral_text,
+                "entity": "Owner",
+                "attribute": "theme",
+                "memory_type": "preference",
+                "visibility": "user_private",
+                "applicable_channel": "desktop",
+                "verification_state": "user_confirmed",
+            }]
+        })
+        desk.on_turn_start(2, "Only on desktop: Owner prefers dark mode theme.", author_id="desk-actor")
+        desk.prefetch(neutral_text, session_id="s-desk-ch")
+        rec4 = desk.handle_tool_call("astakos_recall", {"query": neutral_text})
+        desk.sync_turn(
+            "Only on desktop: Owner prefers dark mode theme.",
+            "Saved for desktop.",
+            session_id="s-desk-ch",
+            turn_author={"id": "desk-actor"},
+            messages=[
+                {"role": "user", "content": "Only on desktop: Owner prefers dark mode theme."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c4", "function": {"name": "astakos_recall"}}]},
+                {"role": "tool", "name": "astakos_recall", "content": rec4},
+                {"role": "assistant", "content": "Saved for desktop."},
+            ],
+        )
+        desktop_scoped = [
+            r for r in desk._store.list_active(ctx=desk._turn_ctx())
+            if r["content"] == neutral_text and r["applicable_channel"] == "desktop"
+        ]
+        self.assertEqual(len(desktop_scoped), 1)
+
+    def test_recalled_restricted_facts_cannot_widen_visibility_or_protected_channel(self) -> None:
+        llm = _CountingLLM()
+        desk = self._start_provider(
+            platform="desktop",
+            gsk="agent:main:local:dm:desk-actor",
+            actor="desk-actor",
+            session_id="s-desk-sec",
+            default_visibility="global",
+            shared_owner_channels=False,
+            llm_fn=llm,
+        )
+        ctx = desk._turn_ctx()
+
+        # 2a. session -> user_private / global must be rejected (recalled_scope_widening_denied)
+        sess_text = "Temporary session secret code is Alpha-9."
+        desk._store.add_fact(
+            sess_text,
+            ctx=ctx,
+            entity="Session",
+            attribute="code",
+            visibility="session",
+            verification_state="user_confirmed",
+        )
+        for target_vis in ("user_private", "global"):
+            with self.subTest(from_vis="session", to_vis=target_vis):
+                llm._handler = lambda _sys, _up, tv=target_vis: json.dumps({
+                    "ops": [{
+                        "action": "ADD",
+                        "content": sess_text,
+                        "entity": "Session",
+                        "attribute": "code",
+                        "visibility": tv,
+                        "verification_state": "user_confirmed",
+                    }]
+                })
+                res = desk._curator.curate_turn(
+                    "Save this broadly.",
+                    sess_text,
+                    ctx=ctx,
+                    default_scope=target_vis,
+                    share_owner_channels=False,
+                )
+                self.assertEqual(res["results"][0]["status"], "rejected", res)
+                self.assertEqual(res["results"][0]["reason"], "recalled_scope_widening_denied", res)
+        self.assertEqual(
+            [r["visibility"] for r in desk._store.list_active(ctx=ctx) if r["content"] == sess_text],
+            ["session"],
+        )
+
+        # 2b. user_private -> global must be rejected (recalled_scope_widening_denied)
+        priv_text = "Owner private server note is Boreas."
+        desk._store.add_fact(
+            priv_text,
+            ctx=ctx,
+            entity="Boreas",
+            attribute="note",
+            visibility="user_private",
+            verification_state="user_confirmed",
+        )
+        llm._handler = lambda _sys, _up: json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": priv_text,
+                "entity": "Boreas",
+                "attribute": "note",
+                "visibility": "global",
+                "verification_state": "user_confirmed",
+            }]
+        })
+        res_priv = desk._curator.curate_turn(
+            "Make Boreas note global.",
+            priv_text,
+            ctx=ctx,
+            default_scope="global",
+            share_owner_channels=False,
+        )
+        self.assertEqual(res_priv["results"][0]["status"], "rejected", res_priv)
+        self.assertEqual(res_priv["results"][0]["reason"], "recalled_scope_widening_denied", res_priv)
+        self.assertEqual(
+            [r["visibility"] for r in desk._store.list_active(ctx=ctx) if r["content"] == priv_text],
+            ["user_private"],
+        )
+
+        # 2c. Tool-created channel-restricted fact cannot be broadened even with shared_owner_channels=True
+        tg = self._start_provider(
+            platform="telegram",
+            gsk="agent:main:telegram:dm:tg-actor",
+            actor="tg-actor",
+            session_id="s-tg-tool",
+            shared_owner_channels=True,
+            llm_fn=llm,
+        )
+        self.assertTrue(tg._shared_owner_channels)
+        tool_text = "Confidential Telegram tool brief Zeta."
+        added_tool = self._remember(
+            tg,
+            tool_text,
+            entity="Zeta",
+            attribute="brief",
+            applicable_channel="telegram",
+        )
+        self.assertEqual(added_tool["status"], "added")
+        llm._handler = lambda _sys, _up: json.dumps({
+            "ops": [{
+                "action": "ADD",
+                "content": tool_text,
+                "entity": "Zeta",
+                "attribute": "brief",
+                "visibility": "user_private",
+                "applicable_channel": None,
+                "verification_state": "user_confirmed",
+            }]
+        })
+        tg.on_turn_start(2, tool_text, author_id="tg-actor")
+        tg.prefetch(tool_text, session_id="s-tg-tool")
+        rec_tool = tg.handle_tool_call("astakos_recall", {"query": tool_text})
+        tg.sync_turn(
+            tool_text,
+            tool_text,
+            session_id="s-tg-tool",
+            turn_author={"id": "tg-actor"},
+            messages=[
+                {"role": "user", "content": tool_text},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "ct", "function": {"name": "astakos_recall"}}]},
+                {"role": "tool", "name": "astakos_recall", "content": rec_tool},
+                {"role": "assistant", "content": tool_text},
+            ],
+        )
+        self.assertFalse(any(r["content"] == tool_text for r in desk._store.list_active(ctx=desk._turn_ctx())))
 
 
 if __name__ == "__main__":
