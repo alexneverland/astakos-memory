@@ -1044,10 +1044,19 @@ class AstakosStore:
             raise StaleCuratorResponse()
 
     @contextmanager
-    def curator_write_fence(self):
+    def curator_write_fence(self, *, expected_recovery_lease: Optional[Tuple[int, str]] = None):
         """Fence the shortlist and its ordered writes against intervening mutations."""
         with self._lock:
             self._ensure_open()
+            if expected_recovery_lease is not None:
+                item_id, lease_token = expected_recovery_lease
+                live_lease = self._conn.execute(
+                    "SELECT 1 FROM curator_recovery_queue "
+                    "WHERE id = ? AND lease_token = ? AND status = 'in_flight'",
+                    (int(item_id), str(lease_token)),
+                ).fetchone()
+                if live_lease is None:
+                    raise StaleCuratorResponse()
             self._curator_fence.revision = self._curator_revision()
         try:
             yield
@@ -1797,14 +1806,23 @@ class AstakosStore:
         owner_user_id: str,
         category: str,
         episode_key: str,
+        visibility: str,
+        session_id: str,
+        applicable_channel: Optional[str],
         replay_obs_dt: datetime,
     ) -> bool:
+        norm_vis = normalize_visibility(visibility)
+        eff_sid = session_id if norm_vis == "session" else ""
+        eff_ch = (applicable_channel or "").strip().lower()
         rows = conn.execute(
             "SELECT id, status, memory_type, relation_type, structured_value_json, "
             "observed_at, updated_at, valid_from, created_at "
             "FROM facts WHERE profile_id = ? AND owner_user_id = ? "
+            "AND visibility = ? "
+            "AND (CASE WHEN visibility = 'session' THEN session_id ELSE '' END) = ? "
+            "AND COALESCE(applicable_channel, '') = ? "
             "AND structured_value_json LIKE '%\"followup_v1\"%'",
-            (profile_id, owner_user_id),
+            (profile_id, owner_user_id, norm_vis, eff_sid, eff_ch),
         ).fetchall()
         for r in rows:
             try:
@@ -1994,6 +2012,9 @@ class AstakosStore:
                         owner_user_id=eff_owner,
                         category=str(incoming_followup.get("category") or ""),
                         episode_key=str(incoming_followup.get("episode_key") or ""),
+                        visibility=vis,
+                        session_id=eff_sid,
+                        applicable_channel=app_ch,
                         replay_obs_dt=replay_obs_dt,
                     ):
                         return {"status": "rejected", "reason": "stale_delayed_replay_followup_episode"}

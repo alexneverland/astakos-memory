@@ -1134,6 +1134,110 @@ class TestCuratorOutageRecovery(unittest.TestCase):
         self.assertTrue(str(active[0]["valid_until"]).startswith("2026-12-27"))
         p.shutdown()
 
+    def test_cross_connection_erase_before_fence_aborts_replay_without_llm(self) -> None:
+        """Codex P1 #5062988445: revalidate claimed lease atomically when opening replay fence."""
+        calls = 0
+        state = {"mode": "fail"}
+
+        def llm(_sys: str, _usr: str) -> str:
+            nonlocal calls
+            calls += 1
+            if state["mode"] == "fail":
+                raise RuntimeError("503 unavailable")
+            return json.dumps({"ops": [{
+                "action": "ADD",
+                "content": "Should never recreate after cross-connection erase",
+                "memory_type": "fact",
+                "verification_state": "user_confirmed",
+            }]})
+
+        p = self._make_provider(llm)
+        self._run_turn(p, 1, "Turn to purge before fence")
+        seed = p._store.add_fact("Owner-1 erase target", ctx=p._ctx, now=self.clock.now)
+        self.clock.advance(minutes=5)
+        state["mode"] = "ok"
+
+        orig_reval = p._revalidate_recovery_item
+
+        def _erase_then_reval(item: Any) -> Any:
+            p2 = self._make_provider(lambda _s, _u: '{"ops": []}')
+            try:
+                er = p2._store.erase_fact(
+                    seed["id"], ctx=p._ctx, explicit_confirm=True,
+                    now=self.clock.now + timedelta(seconds=1),
+                )
+                self.assertEqual(er["status"], "erased")
+            finally:
+                p2.shutdown()
+            return orig_reval(item)
+
+        p._revalidate_recovery_item = _erase_then_reval  # type: ignore[method-assign]
+        before = calls
+        res = p.recover_pending_turns(max_items=1, now=self.clock.now)
+        self.assertEqual(calls, before)
+        self.assertEqual(res["stale"], 1)
+        self.assertEqual(len(self._queue_rows()), 0)
+        self.assertEqual(len(p._store.list_active(ctx=p._ctx)), 0)
+        p.shutdown()
+
+    def test_delayed_replay_followup_episode_respects_session_and_channel_scope(self) -> None:
+        """Codex P1 #5062988447: scope follow-up episode replay guard to visibility/session/channel."""
+        t0 = self.clock.now
+        t1 = t0 + timedelta(minutes=5)
+        t_replay = t0 + timedelta(minutes=15)
+        future_start = (t0 + timedelta(days=3)).isoformat()
+        p = self._make_provider(lambda _s, _u: '{"ops": []}')
+
+        ctx_b = AccessContext(
+            profile_id=p._ctx.profile_id, user_id="owner-1", session_id="sess-b",
+            gateway_session_key="agent:main:local:dm:owner-1", origin_channel="desktop", verified_channel="desktop",
+        )
+        ctx_a = AccessContext(
+            profile_id=p._ctx.profile_id, user_id="owner-1", session_id="sess-a",
+            gateway_session_key="agent:main:local:dm:owner-1", origin_channel="desktop", verified_channel="desktop",
+        )
+        # Closed follow-up episode "shared-ep" in session B
+        self.assertEqual(
+            p._store.add_fact(
+                "Session B follow-up closed",
+                ctx=ctx_b, visibility="session", memory_type="fact",
+                verification_state="user_confirmed",
+                structured_value={"followup_v1": {
+                    "category": "task", "status": "completed", "responsibility": "owner",
+                    "episode_key": "shared-ep",
+                }},
+                now=t1,
+            )["status"],
+            "added",
+        )
+        # Delayed pending follow-up with same episode_key in session A -> must succeed
+        res_a = p._store.add_fact(
+            "Session A follow-up scheduled",
+            ctx=ctx_a, visibility="session", memory_type="fact",
+            verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "shared-ep", "check_at": future_start,
+            }},
+            now=t_replay, replay_observed_at=t0,
+        )
+        self.assertEqual(res_a["status"], "added")
+
+        # Same-scope closed episode in session B -> must stay rejected
+        res_b = p._store.add_fact(
+            "Session B old delayed follow-up",
+            ctx=ctx_b, visibility="session", memory_type="fact",
+            verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "shared-ep", "check_at": future_start,
+            }},
+            now=t_replay, replay_observed_at=t0,
+        )
+        self.assertEqual(res_b["status"], "rejected")
+        self.assertEqual(res_b["reason"], "stale_delayed_replay_followup_episode")
+        p.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

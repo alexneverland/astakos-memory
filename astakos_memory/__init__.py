@@ -1298,7 +1298,7 @@ class AstakosMemoryProvider(MemoryProvider):
                         committed_followup = None
 
                 try:
-                    with store.curator_write_fence():
+                    with store.curator_write_fence(expected_recovery_lease=(item_id, lease_token)):
                         res = curator.curate_turn(
                             str(item.get("user_text") or ""),
                             str(item.get("assistant_text") or ""),
