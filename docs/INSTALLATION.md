@@ -54,3 +54,14 @@ memory:
 ```
 
 Start Hermes gateway and verify that `astakos_stats` is registered cleanly before migrating historical records.
+
+## 6. Upgrading from `v0.2.0-rc.7` (In-Place, Schema v3)
+
+- `v0.2.0-rc.8` keeps primary `schema_version = 3` and is paired with Astakos Follow-up Bridge `v0.1.0-rc.4` (schema v6) and Astakos Memory Explorer `v1.0.0-rc.2`.
+- Stop Hermes cleanly, back up `$HERMES_HOME/astakos_memory/` (SQLite `Connection.backup()`), and re-run `python scripts/install_plugin.py --hermes-home ~/.hermes`.
+- The standalone `v0.2.0-rc.7` installer omitted `hygiene.py`; `v0.2.0-rc.8` installs all 19 runtime files including `hygiene.py`, `recovery.py`, and `diagnostics.py`, and lazily adds auxiliary `curator_recovery_queue` / `fact_replay_chronology` tables on first startup without altering existing facts, history, or relationships.
+- After upgrading, run the read-only health check:
+  ```bash
+  python -m astakos_memory.diagnostics --hermes-home ~/.hermes
+  ```
+  Exit code `0` indicates `healthy` or `degraded` (check `ecosystem.warnings`); exit code `2` indicates a schema/path/database incompatibility.

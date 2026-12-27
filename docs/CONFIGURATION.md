@@ -19,6 +19,11 @@ All options have safe defaults and can also be overridden programmatically via `
 | `local_files_only` | `boolean` | `true` | Prevents network downloads at runtime once the ONNX model is cached in `$HERMES_HOME/cache/fastembed`. Set `false` for initial model download. |
 | `use_sqlite_vec` | `boolean` | `false` | Enables optional `sqlite-vec` table sync alongside exact cosine scoring. Keep `false` for best speed (13×–36× faster in benchmarks). |
 | `show_recall_notification` | `boolean` | `false` | Suppress routine recall-count notifications by default; set true to display them. Recall and counters remain active. |
+| `recovery_max_items` | `integer` | `64` | Maximum queued turns retained during transient curator outages (`1–256`). |
+| `recovery_ttl_hours` | `integer` | `72` | Maximum hours a queued outage turn is retained before expiry (`1–168`). |
+| `recovery_max_attempts` | `integer` | `5` | Maximum replay attempts per queued outage turn (`1–10`). |
+| `recovery_max_replay_per_turn` | `integer` | `2` | Maximum queued outage turns replayed per live turn (`1–8`). |
+| `native_memory_mirror_enabled` | `boolean` | `true` | One-way, zero-LLM mirror of foreground built-in `memory` tool writes into Astakos Memory. Parses `"false"`, `"0"`, `"no"`, and `"off"` as `false`. Never writes back to `MEMORY.md`/`USER.md`, and fails closed for non-foreground/synthetic/grouped-turn/unattested writes (see Hermes SDK gaps in `README.md`). |
 
 ## Example (`config.json`)
 

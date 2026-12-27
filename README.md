@@ -6,7 +6,7 @@ Local retrieval. Structured facts. Memory that can evolve.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB.svg)](pyproject.toml)
-[![Status: Release Candidate](https://img.shields.io/badge/status-0.2.0--rc.7-orange.svg)](CHANGELOG.md)
+[![Status: Release Candidate](https://img.shields.io/badge/status-0.2.0--rc.8-orange.svg)](CHANGELOG.md)
 [![Hermes Plugin](https://img.shields.io/badge/Hermes_Agent-Community_Plugin-6f42c1.svg)](docs/INSTALLATION.md)
 
 A multilingual, privacy-aware long-term `MemoryProvider` plugin for **Hermes Agent**. Astakos Memory replaces raw conversation dumps with **curated atomic knowledge**, **temporal version chains**, **structured one-hop entity relationships**, and **local hybrid lexical + semantic retrieval** tuned for Greek, Greeklish, English, and mixed-language workflows.
@@ -21,7 +21,7 @@ Astakos Memory is also the knowledge layer for [Astakos Follow-up Bridge](https:
 
 Memory works independently; the Bridge is optional. Both projects are independent community pre-releases, not official Hermes Marketplace listings.
 
-- [Latest pre-release](https://github.com/alexneverland/astakos-memory/releases/tag/v0.2.0-rc.7)
+- [Latest pre-release](https://github.com/alexneverland/astakos-memory/releases/tag/v0.2.0-rc.8)
 - [Install and configure](docs/INSTALLATION.md)
 - [Privacy and security](docs/PRIVACY-AND-SECURITY.md)
 
@@ -173,7 +173,7 @@ First-turn memory injection runs **entirely locally** with zero LLM calls:
 1. Start from the released source and follow the [installation prerequisites](docs/INSTALLATION.md). Use the actual Hermes Python environment; the standalone source installer copies plugin files but does not install dependencies.
 
    ```bash
-   git clone --branch v0.2.0-rc.7 https://github.com/alexneverland/astakos-memory.git
+   git clone --branch v0.2.0-rc.8 https://github.com/alexneverland/astakos-memory.git
    cd astakos-memory
    ```
 
@@ -234,7 +234,7 @@ Astakos Memory exposes twelve runtime tool schemas through the MemoryProvider:
 | `astakos_merge` | Consolidate compatible active facts into one canonical record with compatibility checks. |
 | `astakos_archive_stale` | Scoped archival of low-importance, stale, non-recalled facts (`dry_run` supported). |
 | `astakos_confirm_batch` | Propose lifecycle changes for a verified grouped Bridge reminder and apply them atomically only after the native host confirmation. |
-| `astakos_stats` | Scoped diagnostics: fact counts by status, relationship count, `secure_delete`, `pending_cleanup`, and curator telemetry. |
+| `astakos_stats` | Scoped zero-PII diagnostics: fact counts by status, relationship count, `secure_delete`, `pending_cleanup`, `curator_recovery`, curator telemetry, and unified `ecosystem` health/compatibility checks. |
 
 See [docs/MEMORY-TOOLS.md](docs/MEMORY-TOOLS.md) for parameters and examples, and [reminder context](docs/REMINDER-CONTEXT.md) for authorization, host compatibility and timing limits. Beta.10 includes explicit scheduling and batch confirmation; use the paired Bridge dev12 for the integrated reminder workflow. A committed reminder or approved batch does not guarantee delivery or exact notification time.
 
@@ -304,6 +304,7 @@ See [docs/BACKUP-AND-ROLLBACK.md](docs/BACKUP-AND-ROLLBACK.md).
 - `AstakosCurator` extraction quality depends on your chosen LLM provider's JSON compliance and multilingual reasoning accuracy.
 - Built-in NumPy exact cosine search is benchmarked up to ~3,000 active facts per profile; tens of thousands of facts per profile will increase read scan latency linearly.
 - Regex-based secret protection is defense-in-depth, not infallible DLP.
+- Native memory mirroring (`native_memory_mirror_enabled: true` by default) is strictly one-way for foreground built-in `memory` tool writes only. Due to current Hermes SDK limits, `build_memory_write_metadata()` omits caller identity (mitigated by requiring an active `_TurnSlot` in linked-owner/multiplexed mode), out-of-band native writes (`/memory approve`, slash commands, direct `MEMORY.md`/`USER.md` edits) bypass `on_memory_write()`, and no official SDK API suppresses native snapshots or propagates Astakos revocations/erasures back to `MEMORY.md`/`USER.md`.
 - Selective migration from external legacy stores imports records conservatively as `uncertain` (unless explicitly marked `user_confirmed` or `assistant_inferred` by the source) and flags compound records for manual split review rather than treating imports as blindly verified.
 
 ---

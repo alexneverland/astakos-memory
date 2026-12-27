@@ -4,6 +4,27 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-rc.8] - 2026-12-27
+
+Consolidated Phase 1 release (Phases 1.1–1.5). Paired with Astakos Follow-up Bridge `v0.1.0-rc.4` (schema v6) and Astakos Memory Explorer `v1.0.0-rc.2`. Primary Memory schema v3 unchanged; zero new mandatory dependencies; zero extra LLM calls during normal operation.
+
+- **Write-lock concurrency & stale-response protection (Phase 1.2, PR #41)**: Move curator LLM network inference outside SQLite write locks while preserving transaction ordering, stale-response rejection, and authorization boundaries.
+- **Standalone installer completeness fix (PR #42)**: Add missing `hygiene.py` to `scripts/install_plugin.py` `PLUGIN_FILES` (fixes `v0.2.0-rc.7` standalone install failure) and add runtime module completeness coverage. Also includes `recovery.py` and `diagnostics.py` (19/19 exact match).
+- **User-controlled `<private>...</private>` exclusion (Phase 1.3A, PR #43)**: Exclude marked passages fail-closed across curation, embeddings, recall traces, persistent storage, and Bridge follow-up capture while preserving non-private content from the same message. Astakos-specific only: does not prevent the original message from reaching Hermes's main conversation model or session history.
+- **Reversible revocation, authorized restoration & permanent erasure (Phase 1.3B, PR #44)**: Add `astakos_revoke`, `astakos_restore`, and `astakos_erase` (12 runtime tools total). Reuses `forget_fact()`/`purge_forgotten_facts()`, requires `explicit_confirm=True` for permanent erasure, leaves only content-free audit tombstones, enables SQLite `secure_delete`, keeps cross-DB embedding cache cleanup idempotent/recoverable, and prevents Bridge delivery for revoked/erased follow-ups without auto-reactivating completed/cancelled/dispatched reminders. Does not rewrite backups or Hermes session history.
+- **Bounded curator outage recovery (Phase 1.4, PR #45)**: Add bounded, privacy-screened `curator_recovery_queue` and `fact_replay_chronology` tables (schema v3 unchanged) for transient curator outages (`quota_exhausted`, `timeout`, `provider_unavailable`) with strict `allow_fallback=False`, exponential backoff, live `owner-links.json` revalidation, atomic lease fencing, chronological/episodic/follow-up overdue guards, erasure-time purging, and zero-PII `curator_recovery` diagnostics.
+- **One-way native memory mirroring & unified read-only diagnostics (Phase 1.5, PR #46)**:
+  - Add `AstakosMemoryProvider.on_memory_write(action, target, content, metadata=None)` (default `native_memory_mirror_enabled: true`, strict boolean parsing) for foreground built-in `memory` tool writes (`add`, `replace`/`patch`, `remove`), with strict origin/session/bot/private/synthetic/grouped-turn fences, fail-closed linked-owner `_TurnSlot` checks, cross-visibility non-resurrection (`sql_retrieval_filter`), replace deduplication, circular-ADD suppression, zero LLM calls, and zero reverse writes to `MEMORY.md`/`USER.md`.
+  - Add `astakos_memory/diagnostics.py` (reusing `store.get_diagnostics()`) and CLI `python -m astakos_memory.diagnostics --hermes-home <path> [--explorer-dir <path>]`; wire `astakos_stats` to return backward-compatible top-level keys plus zero-PII `ecosystem` health, version, recovery, compatibility, and configuration diagnostics.
+  - **Documented Hermes SDK gaps**: (1) `agent/background_review.py:835` (`build_memory_write_metadata()`) omits caller identity — mitigated by requiring an active `_TurnSlot` in linked-owner/multiplexed mode; (2) out-of-band writes (`/memory approve`, `/memory` slash commands, `agent/learning_mutations.py:93`, direct `MEMORY.md`/`USER.md` edits) bypass `on_memory_write()`; (3) no official SDK API exists to suppress native `MEMORY.md`/`USER.md` prompt snapshots or propagate Astakos revocations/erasures back to native files.
+- **Verification (Hermes Python `3.14.9`)**:
+  - Memory suite: `483/483 OK` (0 failed, 0 errored, 0 skipped).
+  - Paired Bridge suite (`BRIDGE_TEST_HERMES=1`, `ASTAKOS_REQUIRE_PAIRED_MEMORY=1`): `278/278 OK` (0 failed, 0 errored, 0 skipped).
+  - Explorer suite (`test_explorer`, `test_lifecycle_buckets`, `test_phase4_recall_traces`): `35/35 OK` (0 failed, 0 errored, 0 skipped).
+  - Hermes `scan_plugin`: `verdict=safe` (`5` pre-existing `unicode_escape_chain` baseline findings, `0` new).
+  - Offline MPNet benchmarks: `benchmark_multilingual.py` `16/16` positive, `0` leaks, `p50=29.48 ms`, `p95=64.3 ms`; `benchmark_two_hop.py --require-all` `8/8` pass (`two_hop_en` `p50=11.84 ms`, `two_hop_el` `p50=13.75 ms`, `two_hop_grl` `p50=11.74 ms`); `benchmark_vectors.py` NumPy `top5_agreement=1.0` (`p50=0.084/0.382/1.224 ms` at `200/1k/3k`).
+  - Isolated `v0.2.0-rc.7` → `v0.2.0-rc.8` in-place upgrade test: verified `schema_version=3`, active facts/history/relationships preserved, revoke/restore/erase, recovery tables, native mirror default, and zero-PII CLI (`exit 0`, `healthy`).
+
 ## [0.2.0-rc.7] - 2026-12-26
 
 Paired with Astakos Follow-up Bridge `v0.1.0-rc.4` and Astakos Memory Explorer `v1.0.0-rc.2`. Schema v3 unchanged, 9 tools unchanged, zero extra LLM calls, zero new dependencies.
