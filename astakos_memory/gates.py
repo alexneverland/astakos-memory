@@ -46,11 +46,14 @@ DEICTIC_CHANNEL_CUE_RE = re.compile(
 HISTORICAL_QUERY_RE = _HISTORICAL_QUERY_RE
 
 
-def _is_historical_query(query: str, normalized_query: Optional[str] = None, *, now: Optional[datetime] = None) -> bool:
+def _is_historical_query(
+    query: str, normalized_query: Optional[str] = None, *,
+    now: Optional[datetime] = None, date_order: Optional[str] = None,
+) -> bool:
     q_ref = normalized_query or query
     return bool(
-        extract_query_temporal_intent(q_ref, now=now)["is_historical"]
-        or (q_ref != query and extract_query_temporal_intent(query, now=now)["is_historical"])
+        extract_query_temporal_intent(q_ref, now=now, date_order=date_order)["is_historical"]
+        or (q_ref != query and extract_query_temporal_intent(query, now=now, date_order=date_order)["is_historical"])
     )
 
 _GREEK_PHONETIC_CHANNEL_MAP = {
@@ -352,6 +355,7 @@ def _check_precision_with_signals(
     bridge_entity: Optional[str] = None,
     anchor_content_low: str = "",
     now: Optional[datetime] = None,
+    date_order: Optional[str] = None,
 ) -> Tuple[bool, str, List[str]]:
     """Verify exact strong IDs, entity/inflection/alias, requested attribute/domain, and return fired signals."""
     q_ref = normalized_query or normalize_greeklish_query(query)
@@ -386,7 +390,7 @@ def _check_precision_with_signals(
             fired_signals.append("entity_match")
 
     # 3. Historical query abstention in automatic prefetch (explicit history goes through astakos_history)
-    if _is_historical_query(query, q_ref, now=now):
+    if _is_historical_query(query, q_ref, now=now, date_order=date_order):
         return False, "historical_query_abstained_in_prefetch", fired_signals
 
     # 4. Requested attribute family check
@@ -502,6 +506,7 @@ def select_prefetch_facts(
     max_bridge_targets: Optional[int] = None,
     trace_collector: Any = None,
     now: Optional[datetime] = None,
+    date_order: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Tuple[str, str]]]:
     """Authorize, filter channel/precision/confidence + structured 1-hop bridges, and dedup top-5."""
     import time as _time
@@ -541,7 +546,8 @@ def select_prefetch_facts(
             continue
 
         ok_prec, reason_prec, prec_signals = _check_precision_with_signals(
-            query, fact, normalized_query=q_norm, extra_entities=extra_entities, alias_map=alias_map, now=now
+            query, fact, normalized_query=q_norm, extra_entities=extra_entities, alias_map=alias_map,
+            now=now, date_order=date_order,
         )
         if not ok_prec:
             reason_s = f"precision:{reason_prec}"
@@ -582,7 +588,7 @@ def select_prefetch_facts(
     has_attr_or_dom = _query_requests_attribute_or_domain(q_folded) or _query_requests_attribute_or_domain(
         " ".join(folded_tokens(query))
     )
-    if bridge_cands and not _is_historical_query(query, q_norm, now=now):
+    if bridge_cands and not _is_historical_query(query, q_norm, now=now, date_order=date_order):
         # Rank valid bridges by (rel_confidence + bridge target dense_score)
         ranked_bridges = sorted(
             bridge_cands,
@@ -661,6 +667,7 @@ def select_prefetch_facts(
                 bridge_entity=bf["_bridge_entity"],
                 anchor_content_low=a_low,
                 now=now,
+                date_order=date_order,
             )
             if not ok_b_prec:
                 reason_s = f"bridge_precision:{reason_b_prec}"
@@ -831,6 +838,7 @@ def select_bounded_anchors(
     extra_entities: Optional[Set[str]] = None,
     alias_map: Optional[Dict[str, Set[str]]] = None,
     now: Optional[datetime] = None,
+    date_order: Optional[str] = None,
 ) -> List[str]:
     """Choose a unique named root before bounded relationship traversal.
 
@@ -838,7 +846,7 @@ def select_bounded_anchors(
     Do not traverse roots that the question did not identify.
     """
     q_norm = normalized_query or normalize_greeklish_query(query)
-    if _is_historical_query(query, q_norm, now=now):
+    if _is_historical_query(query, q_norm, now=now, date_order=date_order):
         return []
     q_ents = _extract_query_entities(q_norm, extra_entities=extra_entities, alias_map=alias_map)
     if not q_ents:
@@ -876,6 +884,7 @@ def select_bounded_facts(
     trace_collector: Any = None,
     trace_stage: str = "bounded",
     now: Optional[datetime] = None,
+    date_order: Optional[str] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Select one complete, unambiguous evidence chain or abstain.
 
@@ -885,7 +894,7 @@ def select_bounded_facts(
     """
     q_norm = normalized_query or normalize_greeklish_query(query)
     q_folded = " ".join(folded_tokens(q_norm))
-    if _is_historical_query(query, q_norm, now=now):
+    if _is_historical_query(query, q_norm, now=now, date_order=date_order):
         return []
     q_ents = _extract_query_entities(q_norm, extra_entities=extra_entities, alias_map=alias_map)
     if not q_ents:
@@ -923,6 +932,7 @@ def select_bounded_facts(
             alias_map=alias_map, bridge_entity=path["entity"],
             anchor_content_low=" ".join(f["content"] for f in chain[:-1]),
             now=now,
+            date_order=date_order,
         )
         if not ok_prec:
             if trace_collector is not None:

@@ -61,6 +61,20 @@ class _DeterministicEmbedder:
 
 
 class TestPhase2TemporalTextNorm(unittest.TestCase):
+    def test_numeric_date_requires_a_clear_order(self) -> None:
+        token = "03/04/2027"
+        self.assertEqual(extract_all_dates(token), [])
+        self.assertIsNone(parse_as_of_instant(token))
+        self.assertEqual(parse_as_of_instant(token, date_order="dmy").date().isoformat(), "2027-04-03")
+        self.assertEqual(parse_as_of_instant(token, date_order="mdy").date().isoformat(), "2027-03-04")
+        self.assertEqual(parse_as_of_instant("04/13/2027").date().isoformat(), "2027-04-13")
+        self.assertEqual(parse_as_of_instant("13/04/2027").date().isoformat(), "2027-04-13")
+        self.assertEqual(parse_as_of_instant("03.04.2027").date().isoformat(), "2027-04-03")
+        with self.assertRaisesRegex(ValueError, "Ambiguous calendar date"):
+            memory_validity("I am out of office on " + token, "temporary_state", None)
+        intent = extract_query_temporal_intent("Meeting on " + token, now=datetime(2027, 3, 5, tzinfo=timezone.utc))
+        self.assertEqual(intent["target_dates"], [])
+
     def test_day_words_plus_minus_two(self) -> None:
         now = datetime(2026, 12, 15, 10, 0, tzinfo=ATHENS_TZ)
         for txt, expected_day in (
@@ -214,6 +228,30 @@ class TestPhase2TemporalStoreAndProvider(unittest.TestCase):
             self.assertEqual(reason, "historical_query_abstained_in_prefetch", msg=q)
             kept, _ = select_prefetch_facts(q, [fact], verified_session_channel="desktop", now=now)
             self.assertEqual(kept, [], msg=q)
+
+    def test_history_and_expiry_use_the_profile_date_order(self) -> None:
+        now = datetime(2027, 2, 1, 10, tzinfo=ZoneInfo("America/New_York"))
+        for date_order, expected_day in ((None, None), ("dmy", "2027-04-03"), ("mdy", "2027-03-04")):
+            with self.subTest(date_order=date_order), tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "astakos_memory"
+                root.mkdir()
+                (root / "config.json").write_text(json.dumps({"date_order": date_order}), encoding="utf-8")
+                provider = self._make_provider(td, now)
+                try:
+                    response = json.loads(provider.handle_tool_call("astakos_history", {"as_of": "03/04/2027"}))
+                    added = provider._store.add_fact("The appointment is on 03/04/2027.", memory_type="event",
+                                                     now=now, ctx=provider._ctx)
+                    if expected_day is None:
+                        self.assertEqual(response["reason"], "ambiguous_as_of")
+                        self.assertEqual(added["status"], "rejected")
+                    else:
+                        local_as_of = datetime.fromisoformat(response["as_of"]).astimezone(now.tzinfo)
+                        self.assertEqual(local_as_of.date().isoformat(), expected_day)
+                        [event] = provider._store.list_active(now=now, ctx=provider._ctx)
+                        expiry = datetime.fromisoformat(event["valid_until"]).astimezone(now.tzinfo)
+                        self.assertEqual((expiry - timedelta(seconds=1)).date().isoformat(), expected_day)
+                finally:
+                    provider.shutdown()
 
     def test_as_of_history_supersession_and_delayed_replay(self) -> None:
         now = datetime(2026, 12, 15, 10, 0, tzinfo=ATHENS_TZ)

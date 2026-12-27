@@ -212,12 +212,35 @@ _TRANSIENT_STATE = re.compile(
 )
 
 
-def _parse_single_date_token(value: str) -> Optional[date]:
+def _slash_dates(value: str, date_order: Optional[str]) -> Set[date]:
+    first, second, year = (int(part) for part in value.split("/"))
+    pairs = ((first, second),) if date_order == "mdy" else ((second, first),)
+    if date_order is None:
+        pairs += ((first, second),)
+    dates: Set[date] = set()
+    for month, day in pairs:
+        try:
+            dates.add(date(year, month, day))
+        except ValueError:
+            continue
+    return dates
+
+
+def has_ambiguous_numeric_date(text: str, date_order: Optional[str] = None) -> bool:
+    return date_order is None and any(
+        "/" in value and len(_slash_dates(value, None)) > 1 for value in _DATE_ANCHOR.findall(text)
+    )
+
+
+def _parse_single_date_token(value: str, date_order: Optional[str] = None) -> Optional[date]:
     try:
         if "-" in value:
             dt = date.fromisoformat(value)
         elif "/" in value:
-            dt = datetime.strptime(value, "%d/%m/%Y").date()
+            dates = _slash_dates(value, date_order)
+            if len(dates) != 1:
+                return None
+            dt = dates.pop()
         else:
             dt = datetime.strptime(value, "%d.%m.%Y").date()
     except ValueError:
@@ -232,12 +255,14 @@ def is_recurring_event_text(text: str) -> bool:
     return bool(_RECURRING_EVENT_RE.search(fold_greek(text or "")))
 
 
-def extract_all_dates(text: str, *, now: Optional[datetime] = None) -> List[date]:
+def extract_all_dates(
+    text: str, *, now: Optional[datetime] = None, date_order: Optional[str] = None,
+) -> List[date]:
     """Extract sorted unique valid calendar dates from explicit anchors and optional relative day words."""
     body = fold_greek(text or "")
     found: Set[date] = set()
     for value in _DATE_ANCHOR.findall(body):
-        parsed = _parse_single_date_token(value)
+        parsed = _parse_single_date_token(value, date_order)
         if parsed is not None:
             found.add(parsed)
     if now is not None:
@@ -248,8 +273,10 @@ def extract_all_dates(text: str, *, now: Optional[datetime] = None) -> List[date
     return sorted(found)
 
 
-def parse_as_of_instant(value: Any, *, tz: Any = None, host_local_time: bool = False) -> Optional[datetime]:
-    """Parse an ISO datetime or date-only (YYYY-MM-DD, DD.MM.YYYY, DD/MM/YYYY) into a UTC datetime.
+def parse_as_of_instant(
+    value: Any, *, tz: Any = None, host_local_time: bool = False, date_order: Optional[str] = None,
+) -> Optional[datetime]:
+    """Parse ISO, dotted day-first, or a supported numeric slash date into a UTC datetime.
 
     Date-only inputs resolve to end-of-day (23:59:59.999999) in ``tz`` (or the host's DST-aware local
     timezone for that specific date when ``host_local_time=True`` and ``tz is None``) so all changes
@@ -262,7 +289,7 @@ def parse_as_of_instant(value: Any, *, tz: Any = None, host_local_time: bool = F
         return None
     eff_tz = None if (host_local_time and tz is None) else (tz if tz is not None else timezone.utc)
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|\d{1,2}\.\d{1,2}\.\d{4}", raw):
-        d = _parse_single_date_token(raw)
+        d = _parse_single_date_token(raw, date_order)
         if d is None:
             return None
         boundary = datetime.combine(d, time(23, 59, 59, 999999), tzinfo=eff_tz)
@@ -279,13 +306,18 @@ def parse_as_of_instant(value: Any, *, tz: Any = None, host_local_time: bool = F
     return dt.astimezone(timezone.utc)
 
 
-def extract_query_temporal_intent(query: str, *, now: Optional[datetime] = None) -> Dict[str, Any]:
+def extract_query_temporal_intent(
+    query: str, *, now: Optional[datetime] = None, date_order: Optional[str] = None,
+) -> Dict[str, Any]:
     """Classify whether a query is historical/as-of and extract explicit or relative target dates."""
     body = fold_greek(query or "")
     has_hist_cue = bool(_HISTORICAL_QUERY_RE.search(body))
     has_as_of_cue = bool(_AS_OF_CUE_RE.search(body))
-    explicit_dates = extract_all_dates(body, now=None)
-    all_dates = extract_all_dates(body, now=now)
+    explicit_dates = extract_all_dates(body, date_order=date_order)
+    all_dates = extract_all_dates(body, now=now, date_order=date_order)
+    if has_ambiguous_numeric_date(body, date_order):
+        explicit_dates = []
+        all_dates = []
     if now is not None:
         today = now.date()
         all_explicit_past = bool(explicit_dates) and all(d < today for d in explicit_dates)
@@ -303,10 +335,10 @@ def extract_query_temporal_intent(query: str, *, now: Optional[datetime] = None)
     }
 
 
-def _memory_day(text: str, today: date) -> Optional[date]:
+def _memory_day(text: str, today: date, date_order: Optional[str]) -> Optional[date]:
     dates = set()
     for value in _DATE_ANCHOR.findall(text):
-        parsed = _parse_single_date_token(value)
+        parsed = _parse_single_date_token(value, date_order)
         if parsed is not None:
             dates.add(parsed)
     if dates:
@@ -319,6 +351,7 @@ def memory_validity(
     content: str, memory_type: str, valid_until: Optional[str], *,
     now: Optional[datetime] = None, source_text: str = "", relation_type: str = "",
     host_local_time: bool = False, preserve_fact_type: bool = False, preserve_pending_lifecycle: bool = False,
+    date_order: Optional[str] = None,
 ) -> Tuple[str, Optional[str]]:
     """Return a write type and UTC expiry for a day-bound observation or temporary state."""
     local = now if now is not None else datetime.now()
@@ -328,17 +361,24 @@ def memory_validity(
     tz = None if host_local_time else local.tzinfo
     body = fold_greek(content)
     state = bool(_TRANSIENT_STATE.search(body))
-    day = _memory_day(body, local.date())
-    if day is None and source_text and state:
-        day = _memory_day(fold_greek(source_text), local.date())
+    ambiguous_day = has_ambiguous_numeric_date(body, date_order)
+    day = None if ambiguous_day else _memory_day(body, local.date(), date_order)
+    if day is None and source_text and state and not ambiguous_day:
+        source = fold_greek(source_text)
+        ambiguous_day = has_ambiguous_numeric_date(source, date_order)
+        if not ambiguous_day:
+            day = _memory_day(source, local.date(), date_order)
     is_temporary = memory_type == "temporary_state" or relation_type.strip().lower() == "temporary_state"
     if state and day is not None and memory_type in {"fact", "temporary_state"}:
         is_temporary = True
     if is_temporary and not (preserve_fact_type and memory_type == "fact" and not relation_type.strip()):
         memory_type = "temporary_state"
     recurring_event = memory_type == "event" and is_recurring_event_text(body)
+    if ambiguous_day and valid_until is None and not preserve_pending_lifecycle and not recurring_event:
+        if state or is_temporary or memory_type == "event":
+            raise ValueError("Ambiguous calendar date; use an ISO date or configure date_order")
     inferred_until = None
-    if not preserve_pending_lifecycle and not recurring_event and (
+    if not ambiguous_day and not preserve_pending_lifecycle and not recurring_event and (
         (day is not None and (is_temporary or memory_type == "event")) or (is_temporary and valid_until is None)
     ):
         boundary = datetime.combine((day or local.date()) + timedelta(days=1), time.min, tzinfo=tz)

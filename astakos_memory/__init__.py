@@ -89,6 +89,7 @@ from .text_norm import (
     contains_private_marker,
     contains_secret,
     fold_greek,
+    has_ambiguous_numeric_date,
     is_recurring_event_text,
     memory_validity,
     parse_as_of_instant,
@@ -275,7 +276,7 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
             "query": _prop("Topic, keywords, or question."),
             "slot_key": _prop("Optional canonical slot_key."),
             "entity": _prop("Optional entity filter."),
-            "as_of": _prop("Optional ISO datetime or date (YYYY-MM-DD, DD.MM.YYYY, DD/MM/YYYY) for point-in-time view."),
+            "as_of": _prop("Optional point-in-time ISO datetime or YYYY-MM-DD date. Ambiguous slash dates require a configured date order."),
             "limit": _prop("Max history entries (default 8).", "integer"),
         },
     ),
@@ -499,6 +500,7 @@ class AstakosMemoryProvider(MemoryProvider):
             recall_trace_max_per_profile=req_trace_max,
             recall_tracing_config_path=cfg_file,
             recall_trace_db_path=kwargs.get("recall_trace_db_path"),
+            date_order=kwargs.get("date_order", file_cfg.get("date_order")),
         )
         self._store._recovery_max_items = self._recovery_max_items
         self._store._recovery_ttl_hours = self._recovery_ttl_hours
@@ -958,13 +960,14 @@ class AstakosMemoryProvider(MemoryProvider):
             limit=5,
             trace_collector=collector,
             now=read_now,
+            date_order=self._store.date_order,
         )
         related_evidence = False
         relationship_hops = 1 if any(f.get("_bridge_via") for f in selected) else 0
         if not selected:
             anchor_ids = select_bounded_anchors(
                 query, direct_candidates, normalized_query=norm_query,
-                extra_entities=ents, alias_map=alias_map, now=read_now,
+                extra_entities=ents, alias_map=alias_map, now=read_now, date_order=self._store.date_order,
             )
             for hops in (1, 2) if anchor_ids else ():
                 paths = self._store.expand_bounded_relationships(
@@ -982,6 +985,7 @@ class AstakosMemoryProvider(MemoryProvider):
                     trace_collector=collector,
                     trace_stage=f"bounded_{hops}hop",
                     now=read_now,
+                    date_order=self._store.date_order,
                 )
                 if evidence is None:
                     break
@@ -2538,6 +2542,7 @@ class AstakosMemoryProvider(MemoryProvider):
                     content, mtype, args.get("valid_until"),
                     now=write_now,
                     host_local_time=use_host_tz,
+                    date_order=self._store.date_order,
                     preserve_fact_type=is_tracked_update or is_tracked_followup_fact(mtype, "", args.get("structured_value")),
                     preserve_pending_lifecycle=is_tracked_update or is_pending_tracked_followup(mtype, "", args.get("structured_value")),
                 )
@@ -2775,11 +2780,15 @@ class AstakosMemoryProvider(MemoryProvider):
             if raw_as_of is not None and str(raw_as_of).strip():
                 if not isinstance(raw_as_of, str):
                     return json.dumps({"status": "rejected", "reason": "invalid_as_of"}, ensure_ascii=False)
+                if has_ambiguous_numeric_date(raw_as_of, self._store.date_order):
+                    return json.dumps({"status": "rejected", "reason": "ambiguous_as_of", "date_format": "YYYY-MM-DD"},
+                                      ensure_ascii=False)
                 use_host_tz = self._clock is None
                 parsed_as_of = parse_as_of_instant(
                     raw_as_of,
                     tz=(None if use_host_tz else read_now.tzinfo),
                     host_local_time=use_host_tz,
+                    date_order=self._store.date_order,
                 )
                 if parsed_as_of is None:
                     return json.dumps({"status": "rejected", "reason": "invalid_as_of"}, ensure_ascii=False)

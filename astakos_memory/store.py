@@ -880,11 +880,13 @@ class AstakosStore:
         recall_trace_max_per_profile: Optional[int] = DEFAULT_MAX_TRACES_PER_PROFILE,
         recall_tracing_config_path: Optional[Path] = None,
         recall_trace_db_path: Optional[Path] = None,
+        date_order: Optional[str] = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.embedder = embedder
         self.profile_id = profile_id or canonical_profile_id(self.db_path.parent.parent)
+        self.date_order = date_order if date_order in ("dmy", "mdy") else None
         self.busy_timeout_ms = max(500, int(busy_timeout_ms))
         del recall_trace_db_path  # deprecated; optional recall_traces table lives in astakos_memory.db
         self._recall_tracing_enabled = False
@@ -2002,6 +2004,7 @@ class AstakosStore:
             if document is None:
                 mtype, valid_until = memory_validity(
                     clean, mtype, valid_until,
+                    date_order=self.date_order,
                     now=(replay_observed_at if replay_observed_at is not None else now),
                     relation_type=relation_type,
                     host_local_time=(False if replay_observed_at is not None else host_local_time),
@@ -2842,6 +2845,7 @@ class AstakosStore:
                 else:
                     eff_mtype, eff_until = memory_validity(
                         clean, eff_mtype, valid_until,
+                        date_order=self.date_order,
                         now=(replay_observed_at if replay_observed_at is not None else now),
                         relation_type=eff_relation,
                         host_local_time=(False if replay_observed_at is not None else host_local_time),
@@ -2880,7 +2884,9 @@ class AstakosStore:
                         return {"status": "rejected", "reason": "reschedule_requires_confirmed_episode_owner"}
                     if valid_until is None and old_type == "temporary_state":
                         # Use date inference without temporary_state's implicit midnight fallback.
-                        _, eff_until = memory_validity(clean, "event", None, now=now, host_local_time=host_local_time)
+                        _, eff_until = memory_validity(
+                            clean, "event", None, now=now, host_local_time=host_local_time, date_order=self.date_order,
+                        )
                     if eff_until is None or not _expiry_is_current(eff_until, now_iso):
                         return {"status": "rejected", "reason": "reschedule_requires_future_deadline"}
                 else:
@@ -3427,6 +3433,7 @@ class AstakosStore:
                 try:
                     child_type, child_until = memory_validity(
                         clean, requested_type, item.get("valid_until"),
+                        date_order=self.date_order,
                         now=(replay_observed_at if replay_observed_at is not None else now),
                         relation_type=str(item.get("relation_type", parent["relation_type"]) or ""),
                         host_local_time=(False if replay_observed_at is not None else host_local_time),
@@ -3628,7 +3635,8 @@ class AstakosStore:
         if len(distinct_ids) < 2:
             return {"status": "rejected", "reason": "need_at_least_two_sources"}
 
-        _, expiry = memory_validity(clean, "fact", None, now=now, host_local_time=host_local_time)
+        _, expiry = memory_validity(clean, "fact", None, now=now, host_local_time=host_local_time,
+                                    date_order=self.date_order)
         if expiry is not None:
             return {"status": "rejected", "reason": "cannot_merge_into_time_limited_fact"}
 
@@ -5959,8 +5967,11 @@ class AstakosStore:
                 trace_collector.add_strategy("exact_id")
         normalized_phrase = f" {' '.join(folded_tokens(norm_query))} " if norm_query != query and not strong_ids else ""
         raw_phrase = f" {' '.join(folded_tokens(query))} " if normalized_phrase else ""
-        raw_t_intent = extract_query_temporal_intent(query, now=now)
-        norm_t_intent = extract_query_temporal_intent(norm_query, now=now) if norm_query != query else raw_t_intent
+        raw_t_intent = extract_query_temporal_intent(query, now=now, date_order=self.date_order)
+        norm_t_intent = (
+            extract_query_temporal_intent(norm_query, now=now, date_order=self.date_order)
+            if norm_query != query else raw_t_intent
+        )
         is_hist_query = bool(raw_t_intent["is_historical"] or norm_t_intent["is_historical"])
         target_dates = set(raw_t_intent["target_dates"]) | set(norm_t_intent["target_dates"])
         now_tz = now.tzinfo or timezone.utc
@@ -6518,7 +6529,9 @@ class AstakosStore:
             eff_tz = None if (host_local_time and now is None) else (
                 now.tzinfo if (now is not None and now.tzinfo is not None) else timezone.utc
             )
-            as_of_dt = parse_as_of_instant(str(as_of), tz=eff_tz, host_local_time=host_local_time)
+            as_of_dt = parse_as_of_instant(
+                str(as_of), tz=eff_tz, host_local_time=host_local_time, date_order=self.date_order,
+            )
             if as_of_dt is None:
                 raise ValueError("invalid_as_of")
         read_filter = sql_retrieval_filter if restrict_channel else sql_read_filter
