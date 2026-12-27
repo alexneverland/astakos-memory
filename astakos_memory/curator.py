@@ -2284,6 +2284,10 @@ class AstakosCurator:
                             results[orig_idx] = {"action": "ADD", "status": "rejected", "reason": "followup_channel_scope_conflict"}
                             continue
                         add_ch = eff_ctx.verified_channel
+                if proposed_checkin and vis != "user_private":
+                    had_auth_reject = True
+                    results[orig_idx] = {"action": action, "status": "rejected", "reason": "checkin_requires_private_scope"}
+                    continue
                 # Fail-closed visibility widening guard & circular reinjection guard:
                 # 1. Recalled content alone can never widen visibility of an active restricted fact.
                 # 2. Block ADD proposals that circularly repeat already-recalled/shortlisted facts

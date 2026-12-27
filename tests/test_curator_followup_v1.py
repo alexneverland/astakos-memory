@@ -170,6 +170,19 @@ class CuratorFollowupV1Tests(unittest.TestCase):
         [fact] = self.store.list_active(ctx=self.ctx, now=self._now())
         self.assertFalse(fact["structured_value"])
 
+    def test_outcome_checkin_does_not_inherit_session_only_event(self) -> None:
+        now = self._now()
+        content = "I booked a drawing workshop for 2026-12-13."
+        event = self.store.add_fact(content, ctx=self.ctx, now=now, memory_type="event", visibility="session")
+        op = {"action": "ADD", "content": content, "memory_type": "fact",
+              "verification_state": "user_confirmed", "visibility": "user_private",
+              "structured_value": {"followup_v1": {"category": "outcome_checkin", "status": "pending",
+                                   "responsibility": "owner", "episode_key": "drawing_workshop"}}}
+        curator = AstakosCurator(self.store, llm_fn=lambda *_: json.dumps({"ops": [op]}))
+        captured = curator.curate_turn(content, "Acknowledged.", ctx=self.ctx, now=now)
+        self.assertEqual(captured["results"][0]["reason"], "checkin_requires_private_scope")
+        self.assertEqual([fact["id"] for fact in self.store.list_active(ctx=self.ctx, now=now)], [event["id"]])
+
     def test_natural_question_stored_in_existing_curator_call(self) -> None:
         envelope = {"responsibility": "owner", "category": "task", "status": "pending", "episode_key": "test-watercolors",
                     "notification_title": "Painting supplies",
