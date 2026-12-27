@@ -808,6 +808,8 @@ def validate_curator_op(
             rep_entry = {**rep, "content": rep_content}
             if "structured_value" in rep_entry:
                 clean_sv = sanitize_structured_value_for_curator(rep_entry["structured_value"])
+                if (project_followup_for_shortlist(clean_sv) or {}).get("category") == "outcome_checkin":
+                    return None, "checkin_requires_dedicated_fact"
                 rep_vstate = str(rep_entry.get("verification_state") or "user_confirmed").strip().lower()
                 if clean_sv is not None and rep_vstate != "user_confirmed":
                     clean_sv.pop("followup_v1", None)
@@ -829,6 +831,8 @@ def validate_curator_op(
         merged_op = {**op, "action": "MERGE", "source_ids": clean_sids, "content": content}
         if "structured_value" in merged_op:
             clean_sv = sanitize_structured_value_for_curator(merged_op["structured_value"])
+            if (project_followup_for_shortlist(clean_sv) or {}).get("category") == "outcome_checkin":
+                return None, "checkin_requires_dedicated_fact"
             if clean_sv is None:
                 merged_op.pop("structured_value", None)
             else:
@@ -2001,9 +2005,10 @@ class AstakosCurator:
             vis = str(op.get("visibility") or op.get("scope") or def_vis).strip().lower()
             if vis not in VISIBILITIES:
                 vis = def_vis
-            proposed_followup = project_followup_for_shortlist(op.get("structured_value")) if action == "ADD" else None
-            if proposed_followup and proposed_followup.get("category") == "outcome_checkin":
-                if def_vis == "session" or (op.get("visibility") or op.get("scope") or "user_private") != "user_private":
+            proposed_checkin = (project_followup_for_shortlist(op.get("structured_value")) or {}).get("category") == "outcome_checkin"
+            requested_vis = op.get("visibility") or op.get("scope")
+            if action == "ADD" and proposed_checkin:
+                if def_vis == "session" or requested_vis not in {None, "user_private"}:
                     had_auth_reject = True
                     results[orig_idx] = {"action": action, "status": "rejected", "reason": "checkin_requires_private_scope"}
                     continue
@@ -2119,6 +2124,14 @@ class AstakosCurator:
                 action = "UPDATE"
 
             if action == "UPDATE":
+                private_checkin = proposed_checkin or (tracked or {}).get("category") == "outcome_checkin"
+                if private_checkin and (
+                    not replaces_id or target.get("visibility") != "user_private"
+                    or requested_vis not in {None, "user_private"}
+                ):
+                    had_auth_reject = True
+                    results[orig_idx] = {"action": action, "status": "rejected", "reason": "checkin_requires_private_scope"}
+                    continue
                 if (
                     target
                     and target.get("verification_state") in {"assistant_inferred", "uncertain"}
@@ -2171,7 +2184,7 @@ class AstakosCurator:
                     ctx=eff_ctx,
                     replaces_id=replaces_id,
                     expected_revision=target.get("revision") if "relationships" in op or lesson or episodic
-                    or project_followup_for_shortlist(target.get("structured_value")) else None,
+                    or proposed_checkin or tracked else None,
                     slot_key=slot_key,
                     expected_slot_versions=slot_versions if not replaces_id else None,
                     reschedule=reschedule,

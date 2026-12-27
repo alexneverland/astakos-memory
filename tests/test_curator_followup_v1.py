@@ -163,6 +163,12 @@ class CuratorFollowupV1Tests(unittest.TestCase):
                                              default_scope="session")
         self.assertEqual(session_result["results"][0]["reason"], "checkin_requires_private_scope")
         self.assertEqual(self.store.list_active(ctx=self.ctx, now=self._now()), [])
+        target = self.store.add_fact(op["content"], ctx=self.ctx, now=self._now(), visibility="global")
+        op.update({"action": "UPDATE", "replaces_id": target["id"]})
+        update_result = curator.curate_turn(op["content"], "Acknowledged.", ctx=self.ctx, now=self._now())
+        self.assertEqual(update_result["results"][0]["reason"], "checkin_requires_private_scope")
+        [fact] = self.store.list_active(ctx=self.ctx, now=self._now())
+        self.assertFalse(fact["structured_value"])
 
     def test_natural_question_stored_in_existing_curator_call(self) -> None:
         envelope = {"responsibility": "owner", "category": "task", "status": "pending", "episode_key": "test-watercolors",
