@@ -4,6 +4,16 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-rc.9] - 2026-12-27
+
+Consolidated Phase 2 release, paired with Astakos Follow-up Bridge `v0.1.0-rc.5` and Explorer `v1.0.0-rc.2`. Schema v3 retained; additive `fact_feedback` table, no new dependencies or extra LLM calls.
+
+- Explainable recall, guarded deduplication, query-scored relationships and soft context budget (PR #48).
+- Temporal intent, as-of history, recurring events, delayed replay and date-aware retrieval (PR #49).
+- Verified owner feedback, correction and trust guards, bounded ranking feedback and privacy deletion (PR #50).
+- Local reranker evaluated and intentionally skipped: no measured recall gain, higher resource cost.
+- Require valid revision and follow-up envelope for tracked schedule corrections; prevent stale schedule cloning (PR #51).
+
 ## [0.2.0-rc.8] - 2026-12-27
 
 Consolidated Phase 1 release (Phases 1.1–1.5). Paired with Astakos Follow-up Bridge `v0.1.0-rc.4` (schema v6) and Astakos Memory Explorer `v1.0.0-rc.2`. Primary Memory schema v3 unchanged; zero new mandatory dependencies; zero extra LLM calls during normal operation.

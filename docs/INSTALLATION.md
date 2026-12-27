@@ -65,3 +65,7 @@ Start Hermes gateway and verify that `astakos_stats` is registered cleanly befor
   python -m astakos_memory.diagnostics --hermes-home ~/.hermes
   ```
   Exit code `0` indicates `healthy` or `degraded` (check `ecosystem.warnings`); exit code `2` indicates a schema/path/database incompatibility.
+
+## 7. Upgrading from v0.2.0-rc.8 to v0.2.0-rc.9
+
+Use the same stopped-host backup and installer procedure above. Schema v3 remains unchanged; the additive fact_feedback table is created on startup. Upgrade Memory before Bridge v0.1.0-rc.5; keep Explorer v1.0.0-rc.2. Verify the paired lifecycle and read-only diagnostics before resuming normal operation.
