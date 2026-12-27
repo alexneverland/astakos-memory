@@ -35,6 +35,7 @@ from .authz import (
 from .embedder import Embedder
 from .followup import FOLLOWUP_COMPLETED, FOLLOWUP_RESOLVED, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
+    FEEDBACK_KINDS,
     build_phonetic_vocab_from_texts,
     contains_private_marker,
     contains_secret,
@@ -121,7 +122,10 @@ _EPISODIC_RELATION_TYPES = frozenset({"follow_up", "state_update", "temporary_st
 _LITERAL_DATE_RE = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b")
 _CORRECTION_RE = re.compile(
     r"\b(?:πλεον|αλλαξε|αντι\s+για|δεν\s+ειναι\s+πια|μεταφερθηκε|σταματησε|"
-    r"changed\s+to|now\s+uses|switched\s+to|instead\s+of|no\s+longer|replaced\s+with)\b"
+    r"λαθοσ|δεν\s+ειναι\s+σωστ\w*|διορθωσ\w*|δεν\s+ισχυει|παλιωσ\w*|"
+    r"lathos|den\s+einai\s+s(?:w|o)st\w*|den\s+isxyei|den\s+ischyei|diorthos\w*|"
+    r"changed\s+to|now\s+uses|switched\s+to|instead\s+of|no\s+longer|replaced\s+with|"
+    r"wrong|incorrect|inaccurate|not\s+true|outdated|no\s+longer\s+valid|actually)\b"
 )
 
 
@@ -1518,6 +1522,22 @@ class AstakosStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_revoked_rels_fact ON revoked_relationships(fact_id)"
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fact_feedback (
+                    fact_id            TEXT PRIMARY KEY,
+                    profile_id         TEXT NOT NULL,
+                    helpful_count      INTEGER NOT NULL DEFAULT 0,
+                    irrelevant_count   INTEGER NOT NULL DEFAULT 0,
+                    last_feedback_kind TEXT NOT NULL DEFAULT '',
+                    last_feedback_at   TEXT NOT NULL DEFAULT '',
+                    last_feedback_by   TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_fact_feedback_profile ON fact_feedback(profile_id, last_feedback_at)"
+            )
             init_recovery_schema(conn)
 
         self._write_tx("init_schema", _migrate)
@@ -2700,7 +2720,17 @@ class AstakosStore:
                     t_ts = self._fact_latest_ts(t, conn)
                     if t_ts is not None and t_ts > replay_obs_dt:
                         return {"status": "rejected", "reason": "stale_delayed_replay"}
-                if vstate == "assistant_inferred" and t.get("verification_state") == "user_confirmed":
+                    fb_ts_row = conn.execute(
+                        "SELECT last_feedback_at FROM fact_feedback WHERE fact_id = ?",
+                        (t["id"],),
+                    ).fetchone()
+                    if fb_ts_row and str(fb_ts_row[0] or "").strip():
+                        try:
+                            if _expiry_instant(str(fb_ts_row[0])) > replay_obs_dt:
+                                return {"status": "rejected", "reason": "stale_delayed_replay"}
+                        except (ValueError, TypeError, OverflowError):
+                            pass
+                if vstate in {"assistant_inferred", "uncertain"} and t.get("verification_state") in {"user_confirmed", "verified"}:
                     return {"status": "rejected", "reason": "inferred_cannot_overwrite_user_confirmed"}
 
             primary = targets[0]
@@ -3927,6 +3957,7 @@ class AstakosStore:
             # promote revoked relationships to forgotten so restoration stays forbidden.
             conn.execute("DELETE FROM revoked_relationships WHERE fact_id = ?", (fact_id,))
             conn.execute("DELETE FROM fact_revocations WHERE fact_id = ?", (fact_id,))
+            conn.execute("DELETE FROM fact_feedback WHERE fact_id = ?", (fact_id,))
             conn.execute(
                 "UPDATE facts SET status = 'forgotten', valid_until = COALESCE(valid_until, ?), updated_at = ? WHERE id = ?",
                 (now_iso, now_iso, fact_id),
@@ -3953,6 +3984,192 @@ class AstakosStore:
             "revision": next_rev,
             "retired_relationships": len(active_rel_rows),
         }
+
+    def record_feedback(
+        self,
+        fact_id: str,
+        kind: str,
+        *,
+        ctx: Optional[AccessContext] = None,
+        session_id: str = "",
+        replacement_content: Optional[str] = None,
+        expected_revision: Optional[int] = None,
+        reason: str = "",
+        source: str = "tool",
+        now: Optional[datetime] = None,
+        host_local_time: bool = False,
+        replay_observed_at: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Apply explicit, authorized owner feedback distinguishing helpful/incorrect/outdated/irrelevant."""
+        clean_id = str(fact_id or "").strip() if isinstance(fact_id, str) else ""
+        clean_kind = str(kind or "").strip().lower()
+        if not clean_id:
+            return {"status": "rejected", "reason": "invalid_fact_id"}
+        if clean_kind not in FEEDBACK_KINDS:
+            return {"status": "rejected", "reason": "invalid_feedback_kind"}
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
+            return {"status": "rejected", "reason": "invalid_expected_revision"}
+        eff_ctx = ctx or self._ctx(session_id=session_id)
+        if not eff_ctx.is_primary_context or not eff_ctx.user_id or eff_ctx.user_id.startswith("bot:"):
+            return {"status": "rejected", "reason": "owner_feedback_required"}
+        repl = replacement_content.strip() if isinstance(replacement_content, str) and replacement_content.strip() else None
+        if clean_kind in {"incorrect", "outdated"} and repl is not None:
+            return self.update_fact(
+                repl,
+                ctx=eff_ctx,
+                replaces_id=clean_id,
+                expected_revision=expected_revision,
+                verification_state="user_confirmed",
+                source=source,
+                now=now,
+                host_local_time=host_local_time,
+                replay_observed_at=replay_observed_at,
+            )
+        replay_obs_dt = self._to_utc_dt(replay_observed_at)
+        now_iso = _utc_now(now)
+        safe_reason = str(reason or f"feedback_{clean_kind}")[:200]
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            clause, params = sql_retrieval_filter(eff_ctx, alias="")
+            row = conn.execute(f"SELECT * FROM facts WHERE id = ? AND {clause}", (clean_id, *params)).fetchone()
+            if not row:
+                return {"status": "rejected", "reason": "target_not_found_or_unauthorized"}
+            fact = self._row_to_dict(row)
+            ok_m, m_reason = can_mutate_target(eff_ctx, fact)
+            if not ok_m or not _source_channel_allowed(eff_ctx, fact.get("applicable_channel")):
+                return {"status": "rejected", "reason": m_reason or "channel_denied"}
+            if fact.get("status") != "active":
+                return {"status": "rejected", "reason": f"target_not_active:{fact.get('status')}"}
+            if expected_revision is not None and int(fact.get("revision") or 1) != int(expected_revision):
+                return {"status": "rejected", "reason": "stale_revision", "expected": expected_revision, "actual": fact.get("revision")}
+            if replay_obs_dt is not None:
+                f_ts = self._fact_latest_ts(fact, conn)
+                if f_ts is not None and f_ts > replay_obs_dt:
+                    return {"status": "rejected", "reason": "stale_delayed_replay"}
+                fb_ts_row = conn.execute(
+                    "SELECT last_feedback_at FROM fact_feedback WHERE fact_id = ?",
+                    (clean_id,),
+                ).fetchone()
+                if fb_ts_row and str(fb_ts_row[0] or "").strip():
+                    try:
+                        if _expiry_instant(str(fb_ts_row[0])) > replay_obs_dt:
+                            return {"status": "rejected", "reason": "stale_delayed_replay"}
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+
+            if clean_kind == "incorrect":
+                meta = self._deactivate_fact_on_conn(
+                    conn, fact,
+                    eff_ctx=eff_ctx,
+                    target_status="revoked",
+                    record_revocation=True,
+                    log_action="REVOKE",
+                    reason=safe_reason,
+                    source=source,
+                    now_iso=now_iso,
+                )
+                return {
+                    "status": "revoked",
+                    "id": clean_id,
+                    "revocation_id": meta["revocation_id"],
+                    "revision": meta["revision"],
+                    "retired_relationships": meta["retired_relationships"],
+                }
+
+            eff_fb_ts = replay_obs_dt.isoformat() if replay_obs_dt is not None else now_iso
+            if clean_kind == "helpful":
+                cur_vstate = str(fact.get("verification_state") or "user_confirmed").strip().lower()
+                next_vstate = cur_vstate
+                next_rev = int(fact.get("revision") or 1)
+                if cur_vstate in {"assistant_inferred", "uncertain"} and not has_document(fact.get("structured_value") or {}):
+                    next_vstate = "user_confirmed"
+                    next_rev += 1
+                    conn.execute(
+                        "UPDATE facts SET verification_state = ?, revision = ?, updated_at = ? WHERE id = ?",
+                        (next_vstate, next_rev, now_iso, clean_id),
+                    )
+                    if replay_obs_dt is not None:
+                        self._set_fact_chronology(conn, [clean_id], eff_fb_ts)
+                conn.execute(
+                    """
+                    INSERT INTO fact_feedback (
+                        fact_id, profile_id, helpful_count, irrelevant_count,
+                        last_feedback_kind, last_feedback_at, last_feedback_by
+                    ) VALUES (?, ?, 1, 0, 'helpful', ?, ?)
+                    ON CONFLICT(fact_id) DO UPDATE SET
+                        helpful_count = MIN(5, fact_feedback.helpful_count + 1),
+                        irrelevant_count = 0,
+                        last_feedback_kind = 'helpful',
+                        last_feedback_at = excluded.last_feedback_at,
+                        last_feedback_by = excluded.last_feedback_by
+                    """,
+                    (clean_id, eff_ctx.profile_id, eff_fb_ts, eff_ctx.user_id),
+                )
+                self._log(conn, "FEEDBACK_HELPFUL", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=clean_id, slot_key=fact.get("slot_key"), reason=safe_reason, source=source, ts=now_iso)
+                return {"status": "updated", "id": clean_id, "revision": next_rev, "verification_state": next_vstate, "feedback_kind": "helpful"}
+
+            if clean_kind == "outdated":
+                if is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")):
+                    return {"status": "rejected", "reason": "tracked_followup_requires_explicit_resolution"}
+                next_rev = int(fact.get("revision") or 1) + 1
+                eff_until = _earliest_expiry(fact.get("valid_until"), now_iso)
+                conn.execute(
+                    "UPDATE facts SET status = 'archived', valid_until = ?, revision = ?, updated_at = ? WHERE id = ?",
+                    (eff_until, next_rev, now_iso, clean_id),
+                )
+                self._retire_relationships_for_sources(conn, [clean_id], new_status="archived", now_iso=now_iso)
+                self._set_fact_chronology(conn, [clean_id], eff_fb_ts if replay_obs_dt is not None else None)
+                if isinstance(self.vector_backend, SqliteVecBackend):
+                    self.vector_backend.sync_delete(conn, [clean_id])
+                conn.execute(
+                    """
+                    INSERT INTO fact_feedback (
+                        fact_id, profile_id, helpful_count, irrelevant_count,
+                        last_feedback_kind, last_feedback_at, last_feedback_by
+                    ) VALUES (?, ?, 0, 0, 'outdated', ?, ?)
+                    ON CONFLICT(fact_id) DO UPDATE SET
+                        last_feedback_kind = 'outdated',
+                        last_feedback_at = excluded.last_feedback_at,
+                        last_feedback_by = excluded.last_feedback_by
+                    """,
+                    (clean_id, eff_ctx.profile_id, eff_fb_ts, eff_ctx.user_id),
+                )
+                self._log(conn, "FEEDBACK_OUTDATED", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=clean_id, slot_key=fact.get("slot_key"), reason=safe_reason, source=source, ts=now_iso)
+                return {"status": "archived", "id": clean_id, "revision": next_rev, "valid_until": eff_until, "feedback_kind": "outdated"}
+
+            # clean_kind == "irrelevant": never mutates content, status, or relationships
+            conn.execute(
+                """
+                INSERT INTO fact_feedback (
+                    fact_id, profile_id, helpful_count, irrelevant_count,
+                    last_feedback_kind, last_feedback_at, last_feedback_by
+                ) VALUES (?, ?, 0, 1, 'irrelevant', ?, ?)
+                ON CONFLICT(fact_id) DO UPDATE SET
+                    irrelevant_count = MIN(5, fact_feedback.irrelevant_count + 1),
+                    helpful_count = MAX(0, fact_feedback.helpful_count - 1),
+                    last_feedback_kind = 'irrelevant',
+                    last_feedback_at = excluded.last_feedback_at,
+                    last_feedback_by = excluded.last_feedback_by
+                """,
+                (clean_id, eff_ctx.profile_id, eff_fb_ts, eff_ctx.user_id),
+            )
+            fb_row = conn.execute(
+                "SELECT helpful_count, irrelevant_count FROM fact_feedback WHERE fact_id = ?",
+                (clean_id,),
+            ).fetchone()
+            self._log(conn, "FEEDBACK_IRRELEVANT", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=clean_id, slot_key=fact.get("slot_key"), reason=safe_reason, source=source, ts=now_iso)
+            return {
+                "status": "recorded",
+                "id": clean_id,
+                "feedback_kind": "irrelevant",
+                "helpful_count": int(fb_row["helpful_count"]) if fb_row else 0,
+                "irrelevant_count": int(fb_row["irrelevant_count"]) if fb_row else 1,
+            }
+
+        res = self._write_tx("record_feedback", _tx)
+        if res.get("status") in {"archived", "revoked"}:
+            self._numpy_backend.invalidate()
+        return res
 
     def forget_fact(
         self,
@@ -4393,6 +4610,7 @@ class AstakosStore:
 
         conn.execute(f"DELETE FROM revoked_relationships WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_revocations WHERE fact_id IN ({ph})", tuple(ids))
+        conn.execute(f"DELETE FROM fact_feedback WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_replay_chronology WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM entity_relationships WHERE source_fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_entity_aliases WHERE fact_id IN ({ph})", tuple(ids))
@@ -5664,6 +5882,7 @@ class AstakosStore:
             trace_collector.set_stage_timing("query_prep_ms", (_t_score - _t_prep) * 1000.0)
 
         cache_token = self._current_cache_token(eff_ctx, [str(r["id"]) for r in active if r.get("id")])
+        feedback_map: Dict[str, Tuple[int, int]] = {}
         with self._lock:
             dense_scores = self.vector_backend.score_query(
                 q_vecs,
@@ -5673,6 +5892,11 @@ class AstakosStore:
                 cache_token=cache_token,
                 conn=self._conn,
             )
+            for fb_r in self._conn.execute(
+                "SELECT fact_id, helpful_count, irrelevant_count FROM fact_feedback WHERE profile_id = ?",
+                (eff_ctx.profile_id,),
+            ).fetchall():
+                feedback_map[str(fb_r[0])] = (int(fb_r[1] or 0), int(fb_r[2] or 0))
         if trace_collector is not None:
             trace_collector.add_strategy("dense")
 
@@ -5773,6 +5997,22 @@ class AstakosStore:
                 if _fact_dates(fact) & target_dates:
                     score += 0.15
                     fact["_temporal_match"] = True
+            vstate_low = str(fact.get("verification_state") or "user_confirmed").strip().lower()
+            if vstate_low in {"user_confirmed", "verified"}:
+                score += 0.03
+            elif vstate_low == "assistant_inferred":
+                score -= 0.02
+            elif vstate_low == "uncertain":
+                score -= 0.04
+            hlp_cnt, irr_cnt = feedback_map.get(str(fact["id"]), (0, 0))
+            if hlp_cnt > 0:
+                score += min(3, hlp_cnt) * 0.03
+                fact["_feedback_boosted"] = True
+            if irr_cnt > 0:
+                score -= min(3, irr_cnt) * 0.12
+                fact["_feedback_demoted"] = True
+            fact["_feedback_helpful_count"] = hlp_cnt
+            fact["_feedback_irrelevant_count"] = irr_cnt
             fact["fts_rank"] = f_rank
             fact["exact_id_hits"] = exact_hits
             fact["score"] = score
@@ -5828,7 +6068,13 @@ class AstakosStore:
 
         # Gather authorized target candidates per anchor under lock (no embedding work under lock)
         per_anchor_raw: List[Tuple[Dict[str, Any], List[Tuple[Dict[str, Any], Dict[str, Any]]]]] = []
+        feedback_map: Dict[str, Tuple[int, int]] = {}
         with self._lock:
+            for fb_r in self._conn.execute(
+                "SELECT fact_id, helpful_count, irrelevant_count FROM fact_feedback WHERE profile_id = ?",
+                (eff_ctx.profile_id,),
+            ).fetchall():
+                feedback_map[str(fb_r[0])] = (int(fb_r[1] or 0), int(fb_r[2] or 0))
             for anchor in anchors:
                 current_anchor = active_by_id[anchor["id"]]
                 subj_id = current_anchor.get("entity_id") or canonical_entity_id(current_anchor.get("entity") or "")
@@ -5900,6 +6146,13 @@ class AstakosStore:
                         b_copy["dense_score"] = best_d
                     c_low = (b_copy.get("content") or "").lower()
                     b_copy["exact_id_hits"] = sum(1 for sid in strong_ids if sid in c_low)
+                hlp_cnt, irr_cnt = feedback_map.get(tid, (0, 0))
+                b_copy["_feedback_helpful_count"] = hlp_cnt
+                b_copy["_feedback_irrelevant_count"] = irr_cnt
+                if hlp_cnt > 0:
+                    b_copy["_feedback_boosted"] = True
+                if irr_cnt > 0:
+                    b_copy["_feedback_demoted"] = True
                 b_copy["_bridge_via"] = anchor["id"]
                 b_copy["_bridge_anchor_entity"] = anchor.get("entity") or rel["subject_name"]
                 b_copy["_bridge_entity"] = rel["object_name"]
@@ -5991,6 +6244,20 @@ class AstakosStore:
             self._conn.execute("BEGIN")
             try:
                 active = self.list_active(ctx=ctx, now=now, include_code=False)
+                fb_map: Dict[str, Tuple[int, int]] = {}
+                for fb_r in self._conn.execute(
+                    "SELECT fact_id, helpful_count, irrelevant_count FROM fact_feedback WHERE profile_id = ?",
+                    (ctx.profile_id,),
+                ).fetchall():
+                    fb_map[str(fb_r[0])] = (int(fb_r[1] or 0), int(fb_r[2] or 0))
+                for fact in active:
+                    hlp_cnt, irr_cnt = fb_map.get(str(fact["id"]), (0, 0))
+                    fact["_feedback_helpful_count"] = hlp_cnt
+                    fact["_feedback_irrelevant_count"] = irr_cnt
+                    if hlp_cnt > 0:
+                        fact["_feedback_boosted"] = True
+                    if irr_cnt > 0:
+                        fact["_feedback_demoted"] = True
                 by_id = {f["id"]: f for f in active}
                 by_entity: Dict[str, List[Dict[str, Any]]] = {}
                 for fact in active:

@@ -77,6 +77,17 @@ Measured apples-to-apples using identical fixtures and insertion order with cach
 | Forbidden / private / cross-channel leaks | `0` | **`0`** |
 | Latency `p50` / `p95` | `50.23 / 182.26 ms` | `54.39 / 155.47 ms` |
 
+## 5. Phase 2.3 Memory Feedback Benchmark (12 Cases)
+
+Script: [`scripts/benchmark_phase2_feedback.py`](../scripts/benchmark_phase2_feedback.py)
+
+Measured with cached offline `sentence-transformers/paraphrase-multilingual-mpnet-base-v2` (768-dim) embeddings, zero network egress, and zero LLM calls. Covers clean declarative EN/EL/Greeklish corrections (`ADD`→`UPDATE` preserving history), `user_confirmed` vs `assistant_inferred` tie-break, `helpful`/`incorrect`/`outdated`/`irrelevant` distinctions, per-fact irrelevance isolation, context-specific recall when a previously irrelevant fact is directly relevant later, silence preservation, circular `recall_count` immunity, and bot/foreign feedback rejection.
+
+| Metric | `db7d951` Baseline (11-case) | Phase 2.3 Final (12-case) |
+| --- | ---: | ---: |
+| Cases passed | `3 / 11` | **`12 / 12`** |
+| Latency `p50` / `p95` | `84.01 / 151.63 ms` | `60.22 / 112.61 ms` |
+
 ## Running Benchmarks Yourself
 
 ```bash
@@ -91,4 +102,7 @@ python scripts/benchmark_phase2_recall.py
 
 # Phase 2.2 temporal intelligence benchmark (offline cached MPNet):
 python scripts/benchmark_phase2_temporal.py
+
+# Phase 2.3 memory feedback benchmark (offline cached MPNet):
+python scripts/benchmark_phase2_feedback.py
 ```

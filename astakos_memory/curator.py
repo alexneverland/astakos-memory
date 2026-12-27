@@ -48,6 +48,7 @@ from .store import (
     looks_like_memory_correction,
 )
 from .text_norm import (
+    FEEDBACK_KINDS,
     contains_private_marker,
     contains_secret,
     fold_greek,
@@ -56,6 +57,7 @@ from .text_norm import (
     greek_stem,
     greek_stems,
     is_low_signal_memory_text,
+    looks_like_feedback_request,
     looks_like_forget_request,
     looks_like_short_confirmation,
     memory_validity,
@@ -71,12 +73,12 @@ logger = logging.getLogger(__name__)
 
 LLMCallable = Callable[[str, str], Optional[str]]
 
-_ALLOWED_ACTIONS = frozenset({"NOOP", "ADD", "UPDATE", "SPLIT_UPDATE", "MERGE", "FORGET"})
+_ALLOWED_ACTIONS = frozenset({"NOOP", "ADD", "UPDATE", "SPLIT_UPDATE", "MERGE", "FORGET", "FEEDBACK"})
 _ALLOWED_OP_KEYS = frozenset({
     "action", "replaces_id", "source_ids", "replacement_facts", "slot_key", "entity", "aliases",
     "attribute", "domain", "structured_value", "memory_type", "content", "scope", "visibility",
     "applicable_channel", "importance", "confidence", "verification_state", "valid_until",
-    "relation_type", "state_markers", "relationships", "lesson_evidence",
+    "relation_type", "state_markers", "relationships", "lesson_evidence", "feedback_kind",
 })
 _TRANSIENT_MARKERS = ("timeout", "timed out", "429", "rate limit", "temporarily unavailable", "502", "503", "504", "connection")
 _QUOTA_MARKERS = ("quota", "insufficient_quota", "billing", "credit")
@@ -100,8 +102,9 @@ Allowed actions:
 - "SPLIT_UPDATE": Partial fix of compound shortlist fact ("replaces_id" + "replacement_facts"), keeping other clauses active.
 - "MERGE": Join >=2 compatible shortlist facts ("source_ids", "content"); never distinct dated events.
 - "FORGET": ONLY explicit user forget/delete ("replaces_id").
+- "FEEDBACK": Explicit owner only ("replaces_id", "feedback_kind": "helpful|irrelevant|outdated|incorrect", opt "content"); silence is "NOOP".
 
-Allowed keys (no "fact","origin_channel","id","revision","reason"): action (req), content (ADD/UPDATE/MERGE), replaces_id, source_ids, replacement_facts, slot_key, entity, aliases, attribute, domain, structured_value, memory_type, visibility, applicable_channel, importance, confidence, verification_state, valid_until, relation_type, state_markers, relationships, lesson_evidence.
+Allowed keys (no "fact","origin_channel","id","revision","reason"): action (req), content (ADD/UPDATE/MERGE), replaces_id, source_ids, replacement_facts, slot_key, entity, aliases, attribute, domain, structured_value, memory_type, visibility, applicable_channel, importance, confidence, verification_state, valid_until, relation_type, state_markers, relationships, lesson_evidence, feedback_kind.
 
 Strict rules:
 - One self-contained statement in "content" per ADD/UPDATE/MERGE/replacement; never mix dated event with hypothetical outcome.
@@ -621,7 +624,7 @@ def _parse_ops_json(raw: Optional[str]) -> Tuple[Optional[List[Dict[str, Any]]],
 # and follow-up normalization remain compatible with existing curator outputs.
 _TEXT_FIELDS = frozenset({"action", "content", "replaces_id", "slot_key", "entity",
     "attribute", "domain", "memory_type", "scope", "visibility", "applicable_channel",
-    "verification_state", "valid_until", "relation_type", "lesson_evidence"})
+    "verification_state", "valid_until", "relation_type", "lesson_evidence", "feedback_kind"})
 _LIST_FIELDS = frozenset({"source_ids", "aliases", "state_markers", "replacement_facts"})
 
 
@@ -764,6 +767,20 @@ def validate_curator_op(
         if not (allow_forget or looks_like_forget_request(user_text)):
             return None, "forget_requires_explicit_user_intent"
         return {"action": "FORGET", "replaces_id": rid}, ""
+
+    if action == "FEEDBACK":
+        rid = str(op.get("replaces_id") or "").strip()
+        fkind = str(op.get("feedback_kind") or "").strip().lower()
+        if not rid or rid not in allowed_ids:
+            return None, "unauthorized_or_unknown_target_id"
+        if fkind not in FEEDBACK_KINDS:
+            return None, "invalid_feedback_kind"
+        if not looks_like_feedback_request(user_text, fkind):
+            return None, "feedback_requires_explicit_user_intent"
+        out_fb: Dict[str, Any] = {"action": "FEEDBACK", "replaces_id": rid, "feedback_kind": fkind}
+        if isinstance(op.get("content"), str) and op["content"].strip():
+            out_fb["content"] = op["content"].strip()
+        return out_fb, ""
 
     if action == "SPLIT_UPDATE":
         rid = str(op.get("replaces_id") or "").strip()
@@ -1906,6 +1923,34 @@ class AstakosCurator:
                 results[orig_idx] = {"action": "FORGET", "id": op["replaces_id"], "status": "forgotten" if ok else "rejected"}
                 continue
 
+            if action == "FEEDBACK":
+                if not eff_ctx.is_primary_context or not eff_ctx.user_id or eff_ctx.user_id.startswith("bot:"):
+                    had_auth_reject = True
+                    results[orig_idx] = {"action": "FEEDBACK", "id": op["replaces_id"], "status": "rejected", "reason": "owner_feedback_required"}
+                    continue
+                fb_kind = op["feedback_kind"]
+                fb_repl = op.get("content") if fb_kind in {"incorrect", "outdated"} else None
+                res = self.store.record_feedback(
+                    op["replaces_id"],
+                    fb_kind,
+                    ctx=eff_ctx,
+                    replacement_content=fb_repl,
+                    expected_revision=target.get("revision"),
+                    reason=f"curator_feedback_{fb_kind}",
+                    source="curator",
+                    now=now,
+                    host_local_time=host_local_time,
+                    replay_observed_at=replay_observed_at,
+                )
+                if res.get("status") in {"updated", "revoked", "archived", "recorded"}:
+                    wrote_count += 1
+                elif res.get("reason") == "stale_revision":
+                    had_stale = True
+                elif "denied" in str(res.get("reason")) or "unauthorized" in str(res.get("reason")) or "required" in str(res.get("reason")):
+                    had_auth_reject = True
+                results[orig_idx] = {"action": "FEEDBACK", **res}
+                continue
+
             if action in {"ADD", "UPDATE", "SPLIT_UPDATE"} and not is_rel_enrichment:
                 replacements = op["replacement_facts"] if action == "SPLIT_UPDATE" else [op]
                 try:
@@ -2048,7 +2093,16 @@ class AstakosCurator:
                 and not lesson
                 and replaces_id is None
                 and slot_key
-                and looks_like_memory_correction(op["content"])
+                and (
+                    looks_like_memory_correction(op["content"])
+                    or (
+                        bool(eff_ctx.user_id)
+                        and not eff_ctx.user_id.startswith("bot:")
+                        and eff_ctx.is_primary_context
+                        and op["verification_state"] == "user_confirmed"
+                        and looks_like_memory_correction(user_text)
+                    )
+                )
                 and op["memory_type"] not in _MULTI_VALUE_TYPES
                 and op_rel not in _EPISODIC_RELATION_TYPES
             ):
@@ -2057,6 +2111,15 @@ class AstakosCurator:
                 action = "UPDATE"
 
             if action == "UPDATE":
+                if (
+                    target
+                    and target.get("verification_state") in {"assistant_inferred", "uncertain"}
+                    and op.get("verification_state") == "user_confirmed"
+                    and (not eff_ctx.is_primary_context or not eff_ctx.user_id or eff_ctx.user_id.startswith("bot:"))
+                ):
+                    had_auth_reject = True
+                    results[orig_idx] = {"action": "UPDATE", "status": "rejected", "reason": "owner_confirmation_required"}
+                    continue
                 if is_rel_enrichment:
                     res = self.store.enrich_relationships(
                         replaces_id, target["revision"], op.get("relationships"),

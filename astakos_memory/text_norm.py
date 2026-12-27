@@ -532,6 +532,60 @@ def looks_like_short_confirmation(text: str) -> bool:
     return bool(_SHORT_CONFIRMATION_RE.match(fold_greek((text or "").strip())))
 
 
+FEEDBACK_KINDS = frozenset({"helpful", "irrelevant", "outdated", "incorrect"})
+
+_FEEDBACK_HELPFUL_RE = re.compile(
+    r"\b(?:"
+    r"σωστ[αο]|αυτο\s+ισχυει|επιβεβαιων\w*|κρατα\s+το|χρησιμ\w*|"
+    r"swsta|sosta|afto\s+isxyei|auto\s+isxyei|krata\s+to|epivevaiwn\w*|xrisim\w*|"
+    r"that'?s?\s+right|correct|confirmed?|confirm\s+(?:it|that|this)|helpful|useful|keep\s+(?:it|that)"
+    r")\b",
+    re.I,
+)
+_FEEDBACK_INCORRECT_RE = re.compile(
+    r"\b(?:"
+    r"λαθοσ|δεν\s+ειναι\s+σωστ\w*|ανακριβ\w*|ψευδ\w*|διορθωσ\w*|"
+    r"lathos|den\s+einai\s+s(?:w|o)st\w*|diorthos\w*|anakriv\w*|"
+    r"wrong|incorrect|inaccurate|not\s+true|mistake|actually"
+    r")\b",
+    re.I,
+)
+_FEEDBACK_OUTDATED_RE = re.compile(
+    r"\b(?:"
+    r"δεν\s+ισχυει|παλιωσ\w*|παλιο\s+πια|εχει\s+αλλαξει|ξεπερασμεν\w*|"
+    r"den\s+isxyei|den\s+ischyei|paliws\w*|palios\w*|exei\s+allaxei|"
+    r"outdated|no\s+longer\s+valid|no\s+longer\s+true|stale|obsolete|expired\s+now"
+    r")\b",
+    re.I,
+)
+_FEEDBACK_IRRELEVANT_RE = re.compile(
+    r"\b(?:"
+    r"ασχετ\w*|μην\s+το\s+φερνεισ|δεν\s+εχει\s+σχεση|αχρηστ\w*\s+εδω|"
+    r"asxet\w*|aschet\w*|min\s+to\s+ferneis|den\s+exei\s+sxesi|"
+    r"irrelevant|not\s+relevant|unrelated|off[\s-]?topic|not\s+helpful\s+here"
+    r")\b",
+    re.I,
+)
+_FEEDBACK_PATTERNS: Dict[str, re.Pattern[str]] = {
+    "helpful": _FEEDBACK_HELPFUL_RE,
+    "incorrect": _FEEDBACK_INCORRECT_RE,
+    "outdated": _FEEDBACK_OUTDATED_RE,
+    "irrelevant": _FEEDBACK_IRRELEVANT_RE,
+}
+
+
+def looks_like_feedback_request(text: str, kind: str) -> bool:
+    """True only when user text explicitly expresses the given feedback kind (never matches silence)."""
+    k = str(kind or "").strip().lower()
+    pat = _FEEDBACK_PATTERNS.get(k)
+    if pat is None:
+        return False
+    cleaned = fold_greek((text or "").strip())
+    if not cleaned:
+        return False
+    return bool(pat.search(cleaned))
+
+
 def looks_like_forget_request(text: str) -> bool:
     """True when the user explicitly asks to forget or delete a memory."""
     return bool(_FORGET_INTENT_RE.search(fold_greek(text or "")))

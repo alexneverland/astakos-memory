@@ -118,6 +118,7 @@ _SAFE_REASON_PREFIXES: Tuple[Tuple[str, str], ...] = (
     ("bridge:missing_anchor", "bridge_missing_anchor"),
     ("bridge", "bridge_gate"),
     ("below_confidence_floor", "below_confidence_floor"),
+    ("feedback_irrelevant_suppressed", "feedback_irrelevant_suppressed"),
     ("dedup_canonical_slot", "dedup_canonical_slot"),
     ("dedup_stem_overlap", "dedup_stem_overlap"),
     ("dedup_subsumed", "dedup_subsumed"),
@@ -149,6 +150,9 @@ _ALLOWED_SIGNALS = frozenset({
     "exact_id",
     "greeklish_entity_boost",
     "temporal_match",
+    "owner_verified",
+    "feedback_helpful",
+    "feedback_demoted",
     "entity_match",
     "attribute_match",
     "domain_match",
@@ -164,6 +168,9 @@ _SIGNAL_SUMMARIES: Dict[str, str] = {
     "exact_id": "exact literal identifier match",
     "greeklish_entity_boost": "Greeklish entity phrase boost",
     "temporal_match": "explicit or relative future date match",
+    "owner_verified": "owner-confirmed or verified memory",
+    "feedback_helpful": "boosted by explicit owner helpful feedback",
+    "feedback_demoted": "demoted by explicit owner irrelevance feedback",
     "entity_match": "query entity match",
     "attribute_match": "requested attribute match",
     "domain_match": "requested domain match",
@@ -200,6 +207,7 @@ _REASON_SUMMARIES: Dict[str, str] = {
     "channel_metadata_mismatch": "channel-bound fact not attested for active channel",
     "authz_denied": "failed authorization check",
     "below_confidence_floor": "below semantic and lexical confidence floor",
+    "feedback_irrelevant_suppressed": "suppressed by repeated owner irrelevance feedback",
     "dedup_canonical_slot": "deduplicated by canonical slot_key",
     "dedup_stem_overlap": "deduplicated by multilingual stem overlap",
     "dedup_subsumed": "subsumed by a richer fact",
@@ -740,6 +748,12 @@ class RecallTraceCollector:
                 signals.append("greeklish_entity_boost")
             if item.get("_temporal_match"):
                 signals.append("temporal_match")
+            if str(item.get("verification_state") or "").strip().lower() in {"user_confirmed", "verified"}:
+                signals.append("owner_verified")
+            if item.get("_feedback_boosted"):
+                signals.append("feedback_helpful")
+            if item.get("_feedback_demoted"):
+                signals.append("feedback_demoted")
             if is_bridge:
                 signals.append("bounded_2hop" if int(hop) >= 2 else ("bounded_1hop" if stage_clean == "bounded_1hop" else "relationship_1hop"))
             for extra_sig in self._extra_signals.get(fid, ()):
