@@ -55,6 +55,7 @@ from .recall_trace import (
     PreparedRecallTrace,
     RecallTraceCollector,
     _is_plausible_native_actor_id,
+    build_recall_explanation,
     clamp_max_traces,
     cleanup_legacy_v1_trace_files,
     drop_recall_trace_schema,
@@ -5737,6 +5738,7 @@ class AstakosStore:
                     entity_phrase = f" {' '.join(entity_tokens)} "
                     if entity_phrase in normalized_phrase and entity_phrase not in raw_phrase:
                         score += 0.20
+                        fact["_greeklish_entity_boost"] = True
             fact["fts_rank"] = f_rank
             fact["exact_id_hits"] = exact_hits
             fact["score"] = score
@@ -5757,6 +5759,7 @@ class AstakosStore:
         ctx: Optional[AccessContext] = None,
         session_id: str = "",
         now: Optional[datetime] = None,
+        normalized_query: str = "",
         max_anchors: int = 3,
         max_bridges: int = 4,
         trace_collector: Optional[RecallTraceCollector] = None,
@@ -5781,15 +5784,16 @@ class AstakosStore:
             if eid:
                 active_by_ent.setdefault(eid, []).append(f)
 
+        cand_by_id = {str(c["id"]): c for c in candidates}
         anchors = [
             c for c in candidates[:max_anchors]
             if float(c.get("dense_score") or 0.0) >= 0.30 or c.get("fts_rank") is not None or int(c.get("exact_id_hits") or 0) > 0
         ]
-        bridges: List[Dict[str, Any]] = []
-        seen_bridges: Set[Tuple[str, str]] = set()
         if trace_collector is not None and anchors:
             trace_collector.add_strategy("structured_1hop")
 
+        # Gather authorized target candidates per anchor under lock (no embedding work under lock)
+        per_anchor_raw: List[Tuple[Dict[str, Any], List[Tuple[Dict[str, Any], Dict[str, Any]]]]] = []
         with self._lock:
             for anchor in anchors:
                 current_anchor = active_by_id[anchor["id"]]
@@ -5813,43 +5817,103 @@ class AstakosStore:
                     and can_expand_relationship(eff_ctx, {**dict(row), "polarity": "positive"})[0]
                 ]
                 negated = {_relationship_key(rel) for rel in visible if rel["polarity"] == "negated"}
+                pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+                seen_tgt: Set[str] = set()
                 for rel in visible:
                     if rel["polarity"] != "positive" or rel["confidence"] <= 0 or _relationship_key(rel) in negated:
                         continue
                     obj_id = rel["object_entity_id"]
                     for target_fact in active_by_ent.get(obj_id, []):
-                        bkey = (anchor["id"], target_fact["id"])
-                        if target_fact["id"] == anchor["id"] or bkey in seen_bridges:
+                        tid = str(target_fact["id"])
+                        if tid == str(anchor["id"]) or tid in seen_tgt:
                             continue
-                        b_copy = dict(target_fact)
-                        # NEVER fake dense_score from anchor! Preserve target fact's own dense score or compute once
-                        if float(b_copy.get("dense_score") or 0.0) <= 0.0 and target_fact.get("_vec") is not None:
-                            qv = self.embedder.embed_query(query)
-                            if qv.shape == target_fact["_vec"].shape and str(target_fact.get("embed_model") or "") == self.embedder.model_name:
-                                b_copy["dense_score"] = float(qv @ target_fact["_vec"])
-                        b_copy["_bridge_via"] = anchor["id"]
-                        b_copy["_bridge_anchor_entity"] = anchor.get("entity") or rel["subject_name"]
-                        b_copy["_bridge_entity"] = rel["object_name"]
-                        b_copy["_bridge_predicate"] = rel["predicate"]
-                        b_copy["_bridge_rel_confidence"] = float(rel["confidence"])
-                        bridges.append(b_copy)
-                        seen_bridges.add(bkey)
-                        if trace_collector is not None:
-                            trace_collector.record_traversed_edge(
-                                rel_id=str(rel.get("id") or ""),
-                                source_fact_id=str(rel.get("source_fact_id") or ""),
-                                anchor_fact_id=str(anchor.get("id") or ""),
-                                target_fact_id=str(target_fact.get("id") or ""),
-                                direction="outgoing",
-                                hop_depth=1,
-                                stage="structured_1hop",
-                                selected=False,
-                            )
-                        if len(bridges) >= max_bridges:
-                            if trace_collector is not None:
-                                trace_collector.record_candidates(bridges, stage="structured_1hop", is_bridge=True, hop=1)
-                                trace_collector.set_stage_timing("structured_expand_ms", (time.perf_counter() - _t_exp) * 1000.0)
-                            return list(candidates) + bridges
+                        seen_tgt.add(tid)
+                        pairs.append((rel, target_fact))
+                        if len(pairs) >= 32:
+                            break
+                    if len(pairs) >= 32:
+                        break
+                if pairs:
+                    per_anchor_raw.append((anchor, pairs))
+
+        if not per_anchor_raw:
+            if trace_collector is not None:
+                trace_collector.set_stage_timing("structured_expand_ms", (time.perf_counter() - _t_exp) * 1000.0)
+            return list(candidates)
+
+        # Compute query embeddings lazily at most once outside the SQLite lock
+        strong_ids = extract_strong_ids(query)
+        q_vecs = None
+        scored_per_anchor: List[List[Dict[str, Any]]] = []
+        for anchor, pairs in per_anchor_raw:
+            ranked_items: List[Tuple[Tuple[int, float, float, str], Dict[str, Any], Dict[str, Any]]] = []
+            for rel, target_fact in pairs:
+                b_copy = dict(target_fact)
+                tid = str(target_fact["id"])
+                direct_hit = cand_by_id.get(tid)
+                if direct_hit is not None:
+                    b_copy["dense_score"] = float(direct_hit.get("dense_score") or 0.0)
+                    b_copy["fts_rank"] = direct_hit.get("fts_rank")
+                    b_copy["exact_id_hits"] = int(direct_hit.get("exact_id_hits") or 0)
+                else:
+                    vec = target_fact.get("_vec")
+                    if float(b_copy.get("dense_score") or 0.0) <= 0.0 and vec is not None and str(target_fact.get("embed_model") or "") == self.embedder.model_name:
+                        if q_vecs is None:
+                            q_vecs = [self.embedder.embed_query(query)]
+                            if normalized_query and normalized_query != query:
+                                q_vecs.append(self.embedder.embed_query(normalized_query))
+                        best_d = max((float(qv @ vec) for qv in q_vecs if qv.shape == vec.shape), default=0.0)
+                        b_copy["dense_score"] = best_d
+                    c_low = (b_copy.get("content") or "").lower()
+                    b_copy["exact_id_hits"] = sum(1 for sid in strong_ids if sid in c_low)
+                b_copy["_bridge_via"] = anchor["id"]
+                b_copy["_bridge_anchor_entity"] = anchor.get("entity") or rel["subject_name"]
+                b_copy["_bridge_entity"] = rel["object_name"]
+                b_copy["_bridge_predicate"] = rel["predicate"]
+                b_copy["_bridge_rel_confidence"] = float(rel["confidence"])
+                sort_key = (
+                    -1 if int(b_copy.get("exact_id_hits") or 0) > 0 else 0,
+                    -float(b_copy.get("dense_score") or 0.0),
+                    -float(rel["confidence"]),
+                    tid,
+                )
+                ranked_items.append((sort_key, rel, b_copy))
+            ranked_items.sort(key=lambda item: item[0])
+            scored_per_anchor.append([(anchor, rel, b_copy) for _, rel, b_copy in ranked_items])
+
+        # Interleave round-robin across anchors so multiple anchors each surface their top bridge edge
+        bridges: List[Dict[str, Any]] = []
+        seen_bridges: Set[Tuple[str, str]] = set()
+        round_idx = 0
+        while len(bridges) < max_bridges:
+            progressed = False
+            for bucket in scored_per_anchor:
+                if round_idx >= len(bucket):
+                    continue
+                progressed = True
+                anchor, rel, b_copy = bucket[round_idx]
+                bkey = (str(anchor["id"]), str(b_copy["id"]))
+                if bkey in seen_bridges:
+                    continue
+                seen_bridges.add(bkey)
+                bridges.append(b_copy)
+                if trace_collector is not None:
+                    trace_collector.record_traversed_edge(
+                        rel_id=str(rel.get("id") or ""),
+                        source_fact_id=str(rel.get("source_fact_id") or ""),
+                        anchor_fact_id=str(anchor.get("id") or ""),
+                        target_fact_id=str(b_copy.get("id") or ""),
+                        direction="outgoing",
+                        hop_depth=1,
+                        stage="structured_1hop",
+                        selected=False,
+                    )
+                if len(bridges) >= max_bridges:
+                    break
+            if not progressed:
+                break
+            round_idx += 1
+
         if trace_collector is not None:
             if bridges:
                 trace_collector.record_candidates(bridges, stage="structured_1hop", is_bridge=True, hop=1)
@@ -6174,6 +6238,58 @@ class AstakosStore:
                 (eff_ctx.profile_id, limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_recent_recall_explanations(
+        self,
+        *,
+        ctx: Optional[AccessContext] = None,
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """Read-only, fail-closed deterministic explanations for recent owner recall traces (zero LLM, zero PII)."""
+        eff_ctx = ctx or self._ctx()
+        if not eff_ctx.profile_id or not eff_ctx.is_primary_context or _is_plausible_native_actor_id(eff_ctx.user_id):
+            return []
+        eff_limit = max(1, min(50, int(limit or 10)))
+        vch = str(eff_ctx.verified_channel or "").strip().lower()
+        with self._lock:
+            self._ensure_open()
+            if not has_recall_trace_table(self._conn):
+                return []
+            rows = self._conn.execute(
+                """
+                SELECT * FROM recall_traces
+                WHERE profile_id = ? AND owner_user_id = ?
+                  AND (COALESCE(authorized_channel, '') = '' OR (? != '' AND authorized_channel = ?))
+                ORDER BY seq DESC
+                LIMIT ?
+                """,
+                (eff_ctx.profile_id, eff_ctx.user_id, vch, vch, eff_limit),
+            ).fetchall()
+            if not rows:
+                return []
+            f_clause, f_params = sql_retrieval_filter(eff_ctx, alias="")
+            live_fids = {
+                str(r[0]) for r in self._conn.execute(
+                    f"SELECT id FROM facts WHERE ({f_clause}) AND status NOT IN ('forgotten', 'revoked')",
+                    f_params,
+                ).fetchall()
+            }
+            live_rids = {
+                str(r[0]) for r in self._conn.execute(
+                    f"SELECT id FROM entity_relationships WHERE ({f_clause}) AND status NOT IN ('forgotten', 'revoked')",
+                    f_params,
+                ).fetchall()
+            }
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            expl = build_recall_explanation(
+                dict(r),
+                authorized_fact_ids=live_fids,
+                authorized_rel_ids=live_rids,
+            )
+            if expl is not None:
+                out.append(expl)
+        return out
 
     def get_diagnostics(self, *, ctx: Optional[AccessContext] = None, now: Optional[datetime] = None) -> Dict[str, Any]:
         """P2 safe diagnostics scoped strictly to authorized records unless is_profile_admin=True (zero PII)."""

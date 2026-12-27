@@ -45,6 +45,25 @@ Measured with 768-dimensional unit-normalized vectors and `top_k=5`:
 - Negative abstention rate: **`1.0` (`0` false positives, `0` leaks)**
 - Prefetch latency: **`p50 = 28.13 ms`**, **`p95 = 60.09 ms`**
 
+## 3. Phase 2.1 Explainable & Token-Efficient Recall Benchmark (13 Cases)
+
+Script: [`scripts/benchmark_phase2_recall.py`](../scripts/benchmark_phase2_recall.py)
+
+Measured with identical synthetic corpora and cached offline `sentence-transformers/paraphrase-multilingual-mpnet-base-v2` (768-dim) embeddings. Token counts below are **character-based estimates (`chars / 4`)**, not exact tokenizer counts.
+
+| Metric | `v0.2.0-rc.8` Baseline | Phase 2.1 Candidate |
+| --- | ---: | ---: |
+| Positive cases passed | `11 / 13` | **`13 / 13`** |
+| Cases fully passed | `9 / 13` | **`13 / 13`** |
+| Preservation controls (ports / episodes / `followup_v1`) | `1 / 3` | **`3 / 3`** |
+| Forbidden / private / cross-channel leaks | `0` | **`0`** |
+| Duplicate / redundant injected facts | `2` | **`0`** |
+| Irrelevant 1-hop bridge fan-out facts | `2` | **`0`** |
+| Total rendered chars (all 13 cases) | `4,500` | `4,428` (`-442` on the 11 non-lost cases; `+370` restored episodes & `followup_v1`) |
+| Estimated tokens (`chars / 4`, not tokenizer-exact) | `1,125.0` | `1,107.0` |
+| Latency `p50` / `p95` | `33.1 / 58.91 ms` | `33.2 / 64.38 ms` |
+| Rich trace explanation coverage | `0.0` | **`1.0`** |
+
 ## Running Benchmarks Yourself
 
 ```bash
@@ -53,4 +72,7 @@ python scripts/benchmark_vectors.py --skip-mpnet
 
 # Full multilingual MPNet benchmark (uses local cache or downloads ~1.1 GB model once):
 python scripts/benchmark_multilingual.py --allow-download
+
+# Phase 2.1 relevance, context efficiency & explainability benchmark (offline cached MPNet):
+python scripts/benchmark_phase2_recall.py
 ```
