@@ -451,6 +451,89 @@ class TestPhase2MemoryFeedbackStoreAndCurator(unittest.TestCase):
             finally:
                 p2.shutdown()
 
+    def test_plain_text_feedback_and_slot_only_update_reject_stale_followup_clone(self) -> None:
+        now = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as td:
+            p = self._make_provider(td, now)
+            try:
+                old_sv = {
+                    "followup_v1": {
+                        "category": "appointment",
+                        "status": "scheduled",
+                        "responsibility": "owner",
+                        "episode_key": "dentist-tue",
+                        "start_at": "2026-12-22T10:00:00+02:00",
+                    }
+                }
+                fu = p._store.add_fact(
+                    "Dentist appointment on Tuesday Dec 22 at 10:00.",
+                    entity="Dentist",
+                    slot_key="followup.dentist",
+                    structured_value=old_sv,
+                    memory_type="fact",
+                    verification_state="user_confirmed",
+                    ctx=p._ctx,
+                    now=now,
+                )
+                self.assertEqual(fu["status"], "added")
+
+                # 1. Plain-text record_feedback replacement without followup_v1 must not clone stale schedule
+                r_fb = p._store.record_feedback(
+                    fu["id"],
+                    "incorrect",
+                    replacement_content="Dentist moved to Friday Dec 25 at 14:00.",
+                    source="curator",
+                    ctx=p._ctx,
+                    now=now + timedelta(minutes=5),
+                )
+                self.assertEqual(r_fb["status"], "rejected")
+                self.assertEqual(r_fb["reason"], "tracked_followup_requires_revision_and_envelope")
+
+                # 2. Slot-only update (replaces_id=None) without followup_v1 must not clone stale schedule
+                r_slot = p._store.update_fact(
+                    "Dentist moved to Friday Dec 25 at 14:00.",
+                    slot_key="followup.dentist",
+                    source="curator",
+                    ctx=p._ctx,
+                    now=now + timedelta(minutes=5),
+                )
+                self.assertEqual(r_slot["status"], "rejected")
+                self.assertEqual(r_slot["reason"], "tracked_followup_requires_revision_and_envelope")
+
+                # Positive control: explicit replaces_id with updated followup_v1 succeeds
+                new_sv = {
+                    "followup_v1": {
+                        "category": "appointment",
+                        "status": "scheduled",
+                        "responsibility": "owner",
+                        "episode_key": "dentist-tue",
+                        "start_at": "2026-12-25T14:00:00+02:00",
+                    }
+                }
+                r_ok = p._store.update_fact(
+                    "Dentist moved to Friday Dec 25 at 14:00.",
+                    replaces_id=fu["id"],
+                    expected_revision=fu["revision"],
+                    slot_key="followup.dentist",
+                    structured_value=new_sv,
+                    source="curator",
+                    ctx=p._ctx,
+                    now=now + timedelta(minutes=6),
+                )
+                self.assertEqual(r_ok["status"], "updated")
+
+                # Positive control: record_feedback("incorrect") without replacement still revokes cleanly
+                r_rev = p._store.record_feedback(
+                    r_ok["id"],
+                    "incorrect",
+                    source="curator",
+                    ctx=p._ctx,
+                    now=now + timedelta(minutes=7),
+                )
+                self.assertEqual(r_rev["status"], "revoked")
+            finally:
+                p.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

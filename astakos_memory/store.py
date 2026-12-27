@@ -2522,6 +2522,7 @@ class AstakosStore:
         now: Optional[datetime] = None,
         host_local_time: bool = False,
         replay_observed_at: Optional[datetime] = None,
+        require_followup_envelope_if_tracked: bool = False,
     ) -> Dict[str, Any]:
         """Supersede an active target. Only a trusted, explicit reschedule may replace an episode's deadline."""
         eff_ctx = ctx or self._ctx(session_id=session_id, origin_channel=origin_channel)
@@ -2760,6 +2761,20 @@ class AstakosStore:
                         or patch.get("episode_key") != tracked["episode_key"]
                         or (memory_type and memory_type != "fact") or relation_type):
                     return {"status": "rejected", "reason": "tracked_followup_requires_revision_and_envelope"}
+            if (
+                (require_followup_envelope_if_tracked or not replaces_id)
+                and primary.get("verification_state") == "user_confirmed"
+                and is_pending_tracked_followup(
+                    primary.get("memory_type"), primary.get("relation_type"), old_struct
+                )
+                and not sanitize_followup_v1(
+                    struct_val.get("followup_v1"),
+                    base=old_struct.get("followup_v1") if isinstance(old_struct, dict) else None,
+                    allow_null_schedule=True,
+                    allow_partial_update=True,
+                )
+            ):
+                return {"status": "rejected", "reason": "tracked_followup_requires_revision_and_envelope"}
             if not isinstance(old_struct, dict) and not replace_structured_value:
                 return {"status": "rejected", "reason": "invalid_existing_structured_value"}
             eff_struct = struct_val if replace_structured_value else _patch_structured(old_struct, struct_val)
@@ -4024,6 +4039,7 @@ class AstakosStore:
                 now=now,
                 host_local_time=host_local_time,
                 replay_observed_at=replay_observed_at,
+                require_followup_envelope_if_tracked=True,
             )
         replay_obs_dt = self._to_utc_dt(replay_observed_at)
         now_iso = _utc_now(now)
