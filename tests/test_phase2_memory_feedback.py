@@ -308,6 +308,43 @@ class TestPhase2MemoryFeedbackStoreAndCurator(unittest.TestCase):
             finally:
                 p.shutdown()
 
+    def test_irrelevant_feedback_suppresses_1hop_bridge_and_replay_chronology_enforced(self) -> None:
+        now = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as td:
+            p = self._make_provider(td, now)
+            try:
+                # 1. Repeatedly irrelevant 1-hop bridge target must stay suppressed in prefetch
+                tgt_bad = p._store.add_fact("Server Atlas SSH port is 2201.", entity="Atlas", attribute="port", ctx=p._ctx, now=now)
+                p._store.add_fact(
+                    "Project Vortex is hosted on server Atlas.",
+                    entity="Vortex",
+                    ctx=p._ctx,
+                    now=now,
+                    relationships=[{"predicate": "hosted_on", "object": "Atlas"}],
+                )
+                p._store.record_feedback(tgt_bad["id"], "irrelevant", ctx=p._ctx, now=now)
+                p._store.record_feedback(tgt_bad["id"], "irrelevant", ctx=p._ctx, now=now)
+                out = p.prefetch("What SSH port is used for project Vortex?", session_id=p._ctx.session_id)
+                self.assertNotIn("2201", out)
+
+                # 2. Delayed replay feedback cannot revoke, archive, or overwrite newer owner state/feedback
+                fresh = p._store.add_fact("Cedar SSH port is 2222.", entity="Cedar", attribute="port", ctx=p._ctx, now=now)
+                p._store.record_feedback(fresh["id"], "helpful", ctx=p._ctx, now=now + timedelta(hours=2))
+                older_obs = now - timedelta(days=2)
+                for kind in ("incorrect", "outdated", "irrelevant", "helpful"):
+                    r = p._store.record_feedback(
+                        fresh["id"],
+                        kind,
+                        ctx=p._ctx,
+                        now=now + timedelta(hours=3),
+                        replay_observed_at=older_obs,
+                    )
+                    self.assertEqual(r["status"], "rejected", msg=kind)
+                    self.assertEqual(r["reason"], "stale_delayed_replay", msg=kind)
+                self.assertIsNotNone(p._store._active_fact_by_id(fresh["id"], p._ctx, now=now + timedelta(hours=3)))
+            finally:
+                p.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

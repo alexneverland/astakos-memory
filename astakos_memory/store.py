@@ -4015,15 +4015,7 @@ class AstakosStore:
                 host_local_time=host_local_time,
                 replay_observed_at=replay_observed_at,
             )
-        if clean_kind == "incorrect":
-            return self.revoke_fact(
-                clean_id,
-                ctx=eff_ctx,
-                expected_revision=expected_revision,
-                reason=reason or "feedback_incorrect",
-                source=source,
-                now=now,
-            )
+        replay_obs_dt = self._to_utc_dt(replay_observed_at)
         now_iso = _utc_now(now)
         safe_reason = str(reason or f"feedback_{clean_kind}")[:200]
 
@@ -4040,6 +4032,39 @@ class AstakosStore:
                 return {"status": "rejected", "reason": f"target_not_active:{fact.get('status')}"}
             if expected_revision is not None and int(fact.get("revision") or 1) != int(expected_revision):
                 return {"status": "rejected", "reason": "stale_revision", "expected": expected_revision, "actual": fact.get("revision")}
+            if replay_obs_dt is not None:
+                f_ts = self._fact_latest_ts(fact, conn)
+                if f_ts is not None and f_ts > replay_obs_dt:
+                    return {"status": "rejected", "reason": "stale_delayed_replay"}
+                fb_ts_row = conn.execute(
+                    "SELECT last_feedback_at FROM fact_feedback WHERE fact_id = ?",
+                    (clean_id,),
+                ).fetchone()
+                if fb_ts_row and str(fb_ts_row[0] or "").strip():
+                    try:
+                        if _expiry_instant(str(fb_ts_row[0])) > replay_obs_dt:
+                            return {"status": "rejected", "reason": "stale_delayed_replay"}
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+
+            if clean_kind == "incorrect":
+                meta = self._deactivate_fact_on_conn(
+                    conn, fact,
+                    eff_ctx=eff_ctx,
+                    target_status="revoked",
+                    record_revocation=True,
+                    log_action="REVOKE",
+                    reason=safe_reason,
+                    source=source,
+                    now_iso=now_iso,
+                )
+                return {
+                    "status": "revoked",
+                    "id": clean_id,
+                    "revocation_id": meta["revocation_id"],
+                    "revision": meta["revision"],
+                    "retired_relationships": meta["retired_relationships"],
+                }
 
             if clean_kind == "helpful":
                 cur_vstate = str(fact.get("verification_state") or "user_confirmed").strip().lower()
@@ -4129,7 +4154,7 @@ class AstakosStore:
             }
 
         res = self._write_tx("record_feedback", _tx)
-        if res.get("status") == "archived":
+        if res.get("status") in {"archived", "revoked"}:
             self._numpy_backend.invalidate()
         return res
 
@@ -6030,7 +6055,13 @@ class AstakosStore:
 
         # Gather authorized target candidates per anchor under lock (no embedding work under lock)
         per_anchor_raw: List[Tuple[Dict[str, Any], List[Tuple[Dict[str, Any], Dict[str, Any]]]]] = []
+        feedback_map: Dict[str, Tuple[int, int]] = {}
         with self._lock:
+            for fb_r in self._conn.execute(
+                "SELECT fact_id, helpful_count, irrelevant_count FROM fact_feedback WHERE profile_id = ?",
+                (eff_ctx.profile_id,),
+            ).fetchall():
+                feedback_map[str(fb_r[0])] = (int(fb_r[1] or 0), int(fb_r[2] or 0))
             for anchor in anchors:
                 current_anchor = active_by_id[anchor["id"]]
                 subj_id = current_anchor.get("entity_id") or canonical_entity_id(current_anchor.get("entity") or "")
@@ -6102,6 +6133,13 @@ class AstakosStore:
                         b_copy["dense_score"] = best_d
                     c_low = (b_copy.get("content") or "").lower()
                     b_copy["exact_id_hits"] = sum(1 for sid in strong_ids if sid in c_low)
+                hlp_cnt, irr_cnt = feedback_map.get(tid, (0, 0))
+                b_copy["_feedback_helpful_count"] = hlp_cnt
+                b_copy["_feedback_irrelevant_count"] = irr_cnt
+                if hlp_cnt > 0:
+                    b_copy["_feedback_boosted"] = True
+                if irr_cnt > 0:
+                    b_copy["_feedback_demoted"] = True
                 b_copy["_bridge_via"] = anchor["id"]
                 b_copy["_bridge_anchor_entity"] = anchor.get("entity") or rel["subject_name"]
                 b_copy["_bridge_entity"] = rel["object_name"]
@@ -6193,6 +6231,20 @@ class AstakosStore:
             self._conn.execute("BEGIN")
             try:
                 active = self.list_active(ctx=ctx, now=now, include_code=False)
+                fb_map: Dict[str, Tuple[int, int]] = {}
+                for fb_r in self._conn.execute(
+                    "SELECT fact_id, helpful_count, irrelevant_count FROM fact_feedback WHERE profile_id = ?",
+                    (ctx.profile_id,),
+                ).fetchall():
+                    fb_map[str(fb_r[0])] = (int(fb_r[1] or 0), int(fb_r[2] or 0))
+                for fact in active:
+                    hlp_cnt, irr_cnt = fb_map.get(str(fact["id"]), (0, 0))
+                    fact["_feedback_helpful_count"] = hlp_cnt
+                    fact["_feedback_irrelevant_count"] = irr_cnt
+                    if hlp_cnt > 0:
+                        fact["_feedback_boosted"] = True
+                    if irr_cnt > 0:
+                        fact["_feedback_demoted"] = True
                 by_id = {f["id"]: f for f in active}
                 by_entity: Dict[str, List[Dict[str, Any]]] = {}
                 for fact in active:

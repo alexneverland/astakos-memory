@@ -932,6 +932,12 @@ def select_bounded_facts(
             if trace_collector is not None:
                 trace_collector.record_rejection(target["id"], "bounded_low_confidence", stage=trace_stage)
             continue
+        t_irr = int(target.get("_feedback_irrelevant_count") or 0)
+        t_hlp = int(target.get("_feedback_helpful_count") or 0)
+        if int(target.get("exact_id_hits") or 0) == 0 and t_irr >= 2 and t_hlp < t_irr:
+            if trace_collector is not None:
+                trace_collector.record_rejection(target["id"], "feedback_irrelevant_suppressed", stage=trace_stage)
+            continue
         roots.add(anchor.get("entity_id") or fold_greek(anchor.get("entity") or ""))
         score = dense + 0.4 * float(path["confidence"])
         edge_keys = (
