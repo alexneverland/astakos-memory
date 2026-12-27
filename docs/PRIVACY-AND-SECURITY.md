@@ -66,6 +66,12 @@ Astakos Memory keeps `schema_meta.schema_version = '3'` (no coordinated Bridge o
 - **Erasure coupling & content-free deduplication**: `erase_fact()` and `purge_forgotten_facts()` atomically increment `recovery_erasure_epoch` and hard-delete matching pending/in-flight queued turns (`observed_at <= now_iso`) inside the same transaction under `PRAGMA secure_delete=ON`. Concurrent in-flight replays abort via `StaleCuratorResponse`. Completed, expired, rejected, and erased-purged turns leave only an opaque hashed `turn_id` in `recovery_seen_turns` (bounded to 512 rows per profile and pruned by TTL).
 - **Honest Limitations**: Screened pending turn excerpts remain on local SQLite disk until recovered, expired, rejected, or erased. As with `erase_fact()`, `secure_delete=ON` reduces residual plaintext but does not guarantee forensic erasure, and backups / Hermes `state.db` are never rewritten.
 
+## Native Memory Mirroring & Unified Diagnostics (Phase 1.5)
+
+- **Fail-closed trust boundaries on `on_memory_write()`**: Mirrors only `write_origin == "assistant_tool"` and `execution_context == "foreground"` (rejecting `background_review`, `side_question`, background contexts, bot turns, mismatched `session_id`, and unattested linked-owner calls without an active turn slot). Screens all `content` / `previous_content` for secrets and `<private>` markers, skips turns marked `user_all_private`, and never resurrects revoked/forgotten entries or overwrites `user_confirmed` Astakos facts. Can be disabled via `native_memory_mirror_enabled: false`.
+- **No reverse writes or dual-write corruption**: Astakos never modifies `MEMORY.md` or `USER.md`. Because Hermes lacks an SDK API to suppress native prompt snapshots or propagate Astakos erasures back to native files, users who permanently erase a fact in Astakos must separately remove any copy in `MEMORY.md` / `USER.md`.
+- **Read-only, zero-PII unified diagnostics**: `astakos_memory/diagnostics.py` opens foreign/standalone databases with `mode=ro`, `PRAGMA query_only=ON`, and `PRAGMA trusted_schema=OFF`, uses symlink-safe checks (`_safe_profile_file_status`), inspects `MEMORY.md`/`USER.md` for existence only (never content), and emits only versions, schema numbers, integrity flags, channel names, and aggregate counters—never fact text, credentials, `.env` values, or native actor/owner IDs.
+
 ## Grouped reminder confirmation
 
 Grouped turns deny ordinary Memory writes and share their mutation verdict with

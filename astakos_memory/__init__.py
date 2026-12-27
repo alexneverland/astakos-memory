@@ -72,9 +72,10 @@ from .hygiene import (
     strip_injected_memory_blocks,
 )
 from .store import (
-    AstakosStore, StaleCuratorResponse, _expiry_is_current, _utc_now,
-    is_reserved_lesson_write, lifecycle_schedule_allowed,
+    AstakosStore, NATIVE_MEMORY_PROVENANCE_SOURCE, StaleCuratorResponse, _expiry_is_current, _utc_now,
+    is_reserved_lesson_write, lifecycle_schedule_allowed, native_memory_provenance_ref,
 )
+from .diagnostics import _parse_bool_flag, collect_unified_diagnostics
 from .recall_trace import (
     DEFAULT_MAX_TRACES_PER_PROFILE,
     RecallTraceCollector,
@@ -87,6 +88,7 @@ from .recall_trace import (
 from .text_norm import (
     contains_private_marker,
     contains_secret,
+    fold_greek,
     memory_validity,
     payload_contains_private_marker,
     redact_secrets,
@@ -162,6 +164,7 @@ class _TurnSlot:
     recalled_tool_items: List[RecalledMemoryItem] = field(default_factory=list)
     memory_read_tools_used: List[str] = field(default_factory=list)
     user_all_private: bool = False
+    user_is_synthetic: bool = False
 
 
 def _schema(name: str, description: str, properties: Dict[str, Any], required: tuple = ()) -> Dict[str, Any]:
@@ -342,6 +345,8 @@ class AstakosMemoryProvider(MemoryProvider):
         self._default_visibility: str = "global"
         self._shared_owner_channels = False
         self._show_recall_notification = False
+        self._native_memory_mirror_enabled = True
+        self._provider_config_snapshot: Dict[str, Any] = {}
         self._recall_tracing_enabled = False
         self._recall_trace_max_per_profile = DEFAULT_MAX_TRACES_PER_PROFILE
         self._last_recall_status: Optional[RecallStatus] = None
@@ -416,6 +421,10 @@ class AstakosMemoryProvider(MemoryProvider):
 
         self._show_recall_notification = kwargs.get("show_recall_notification", file_cfg.get("show_recall_notification", False)) is True
         self._shared_owner_channels = file_cfg.get("shared_owner_channels", False) is True
+        self._native_memory_mirror_enabled = _parse_bool_flag(
+            kwargs.get("native_memory_mirror_enabled", file_cfg.get("native_memory_mirror_enabled", True)),
+            True,
+        )
         self._recovery_max_items = clamp_recovery_max_items(kwargs.get("recovery_max_items", file_cfg.get("recovery_max_items", DEFAULT_MAX_QUEUE_ITEMS)))
         self._recovery_ttl_hours = clamp_recovery_ttl_hours(kwargs.get("recovery_ttl_hours", file_cfg.get("recovery_ttl_hours", DEFAULT_TTL_HOURS)))
         self._recovery_max_attempts = clamp_recovery_max_attempts(kwargs.get("recovery_max_attempts", file_cfg.get("recovery_max_attempts", DEFAULT_MAX_ATTEMPTS)))
@@ -493,6 +502,17 @@ class AstakosMemoryProvider(MemoryProvider):
             allow_fallback=bool(kwargs.get("allow_fallback", file_cfg.get("allow_fallback", False))),
         )
         self._curator = AstakosCurator(self._store, llm_fn=kwargs.get("llm_fn"), config=curator_cfg)
+        self._provider_config_snapshot = {
+            "curator_provider": curator_cfg.provider,
+            "curator_model": curator_cfg.model,
+            "allow_fallback": bool(curator_cfg.allow_fallback),
+            "model_name": model_name,
+            "local_files_only": local_only,
+            "use_sqlite_vec": use_vec,
+            "shared_owner_channels": bool(self._shared_owner_channels),
+            "recall_tracing_enabled": bool(self._recall_tracing_enabled),
+            "native_memory_mirror_enabled": bool(self._native_memory_mirror_enabled),
+        }
         self._closed = False
         self._last_recall_status = None
         self._turn_slot_var.set(None)
@@ -619,6 +639,7 @@ class AstakosMemoryProvider(MemoryProvider):
             {"key": "recovery_ttl_hours", "description": "Maximum hours a queued outage turn is retained (1-168)", "default": DEFAULT_TTL_HOURS, "type": "integer"},
             {"key": "recovery_max_attempts", "description": "Maximum replay attempts per queued outage turn (1-10)", "default": DEFAULT_MAX_ATTEMPTS, "type": "integer"},
             {"key": "recovery_max_replay_per_turn", "description": "Maximum queued outage turns replayed per live turn (1-8)", "default": DEFAULT_MAX_REPLAY_PER_TURN, "type": "integer"},
+            {"key": "native_memory_mirror_enabled", "description": "One-way mirror of foreground built-in memory tool writes into Astakos Memory (zero LLM calls)", "default": True, "type": "boolean"},
         ]
 
     def save_config(self, values: Dict[str, Any], hermes_home: str) -> None:
@@ -754,6 +775,14 @@ class AstakosMemoryProvider(MemoryProvider):
         raw_meta = kwargs.get("display_metadata")
         display_metadata = dict(raw_meta) if isinstance(raw_meta, Mapping) else None
         cleaned_msg, msg_had_private = strip_private_blocks(str(message or ""))
+        user_is_synthetic, _ = classify_synthetic_user_turn(
+            str(message or ""),
+            turn_author={"is_bot": is_bot} if is_bot else None,
+            turn_origin=turn_origin,
+            display_kind=display_kind,
+            display_metadata=display_metadata,
+            agent_context=turn_ctx.agent_context,
+        )
         slot = _TurnSlot(
             ctx=turn_ctx,
             has_author=bool(clean_aid) and not is_bot,
@@ -764,6 +793,7 @@ class AstakosMemoryProvider(MemoryProvider):
             display_kind=display_kind,
             display_metadata=display_metadata,
             user_all_private=bool(msg_had_private and not cleaned_msg.strip()),
+            user_is_synthetic=bool(user_is_synthetic),
         )
         self._turn_slot_var.set(slot)
         linked = self._turn_ctx()
@@ -1734,6 +1764,280 @@ class AstakosMemoryProvider(MemoryProvider):
                         if self._last_session_user.get(sess_key) == tctx.user_id:
                             self._previous_assistant_by_identity[ident_key] = clean_prev_asst[:800]
 
+    def on_memory_write(
+        self,
+        action: str,
+        target: str,
+        content: str,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """One-way, fail-closed mirror of foreground built-in ``memory`` tool writes (0 LLM calls).
+
+        Never modifies ``MEMORY.md`` / ``USER.md`` and never mirrors non-foreground origins
+        (such as ``background_review`` or ``side_question``), bot turns, private turns, secrets,
+        or revoked/forgotten facts.
+        """
+        with self._lock:
+            if self._closed or not self._store or not self._ctx or not self._native_memory_mirror_enabled:
+                return
+            store = self._store
+            base_ctx = self._ctx
+            linked_owners = set(self._linked_owners)
+
+        act = str(action or "").strip().lower()
+        tgt = str(target or "").strip().lower()
+        if act not in {"add", "replace", "remove"} or tgt not in {"memory", "user"}:
+            return
+
+        meta = metadata if isinstance(metadata, Mapping) else {}
+        scope_ver = str(meta.get("scope_version") or "").strip()
+
+        # Strict origin gate (Hermes SDK Gap #1: build_memory_write_metadata lacks caller identity)
+        write_origin = str(meta.get("write_origin") or "").strip().lower()
+        exec_ctx = str(meta.get("execution_context") or "").strip().lower()
+        if write_origin != "assistant_tool" or exec_ctx != "foreground":
+            store.record_native_mirror_event("skipped_origin", target=tgt, scope_version=scope_ver)
+            return
+
+        slot = self._turn_slot_var.get()
+        meta_sid = str(meta.get("session_id") or "").strip()
+        if slot is not None:
+            if slot.is_bot:
+                store.record_native_mirror_event("skipped_authz", target=tgt, scope_version=scope_ver)
+                return
+            if meta_sid and slot.ctx.session_id and meta_sid != slot.ctx.session_id:
+                store.record_native_mirror_event("skipped_authz", target=tgt, scope_version=scope_ver)
+                return
+            if slot.user_all_private:
+                store.record_native_mirror_event("skipped_privacy", target=tgt, scope_version=scope_ver)
+                return
+            if slot.user_is_synthetic or classify_synthetic_user_turn(
+                "",
+                turn_origin=slot.turn_origin,
+                display_kind=slot.display_kind,
+                display_metadata=slot.display_metadata,
+                agent_context=slot.ctx.agent_context,
+            )[0]:
+                store.record_native_mirror_event("skipped_origin", target=tgt, scope_version=scope_ver)
+                return
+            if not turn_allows_ordinary_write(slot.batch_turn):
+                store.record_native_mirror_event("skipped_authz", target=tgt, scope_version=scope_ver)
+                return
+            tctx = self._turn_ctx(session_id=slot.ctx.session_id)
+        else:
+            if linked_owners or base_ctx.is_multiplexed:
+                store.record_native_mirror_event("skipped_authz", target=tgt, scope_version=scope_ver)
+                return
+            if meta_sid and base_ctx.session_id and meta_sid != base_ctx.session_id:
+                store.record_native_mirror_event("skipped_authz", target=tgt, scope_version=scope_ver)
+                return
+            tctx = self._turn_ctx(session_id=meta_sid or base_ctx.session_id)
+
+        if not tctx.is_primary_context:
+            store.record_native_mirror_event("skipped_authz", target=tgt, scope_version=scope_ver)
+            return
+        if linked_owners and (not tctx.user_id or tctx.user_id not in linked_owners):
+            store.record_native_mirror_event("skipped_authz", target=tgt, scope_version=scope_ver)
+            return
+
+        if tctx.user_id:
+            vis = "user_private"
+        elif tctx.session_id:
+            vis = "session"
+        else:
+            store.record_native_mirror_event("skipped_authz", target=tgt, scope_version=scope_ver)
+            return
+
+        new_text = " ".join(str(content or "").split())
+        prev_text = " ".join(str(meta.get("previous_content") or "").split())
+        if (
+            contains_private_marker(new_text)
+            or contains_secret(new_text)
+            or contains_private_marker(prev_text)
+            or contains_secret(prev_text)
+        ):
+            store.record_native_mirror_event("skipped_privacy", target=tgt, scope_version=scope_ver)
+            return
+
+        mtype = "preference" if tgt == "user" else "fact"
+        domain = f"hermes_native_{tgt}"
+
+        def _mark_recalled_in_slot(text: str) -> None:
+            if slot is None or not text or slot.ctx.session_id != tctx.session_id:
+                return
+            if "memory" not in slot.memory_read_tools_used:
+                slot.memory_read_tools_used.append("memory")
+            if len(slot.recalled_tool_items) < 50:
+                slot.recalled_tool_items.append(RecalledMemoryItem(
+                    content=text,
+                    status="active",
+                    memory_type=mtype,
+                    visibility=vis,
+                    provenance_source=NATIVE_MEMORY_PROVENANCE_SOURCE,
+                    owner_user_id=tctx.user_id,
+                ))
+
+        def _do_add(text: str, ref: str) -> None:
+            if store.has_deactivated_native_fact(
+                tctx,
+                provenance_refs=[ref],
+                content_folded=fold_greek(text),
+                visibility=vis,
+                session_id=tctx.session_id,
+            ):
+                store.record_native_mirror_event("skipped_dedup_or_revoked", target=tgt, scope_version=scope_ver)
+                return
+            existing = store.find_native_mirrored_fact(
+                tctx,
+                provenance_ref=ref,
+                visibility=vis,
+                session_id=tctx.session_id,
+            )
+            if existing is not None:
+                store.record_native_mirror_event("skipped_dedup_or_revoked", target=tgt, scope_version=scope_ver)
+                _mark_recalled_in_slot(text)
+                return
+            res = store.add_fact(
+                text,
+                ctx=tctx,
+                visibility=vis,
+                applicable_channel=None,
+                origin_channel=tctx.origin_channel,
+                memory_type=mtype,
+                domain=domain,
+                provenance_source=NATIVE_MEMORY_PROVENANCE_SOURCE,
+                provenance_ref=ref,
+                verification_state="assistant_inferred",
+                importance=0.75,
+                confidence=0.8,
+                source=NATIVE_MEMORY_PROVENANCE_SOURCE,
+                now=self._now(),
+            )
+            st = res.get("status")
+            if st in {"added", "updated"}:
+                store.record_native_mirror_event("added", target=tgt, scope_version=scope_ver)
+                _mark_recalled_in_slot(text)
+            else:
+                store.record_native_mirror_event("skipped_dedup_or_revoked", target=tgt, scope_version=scope_ver)
+
+        with self._write_lock:
+            with self._lock:
+                if self._closed or self._store is not store:
+                    return
+            if act == "add":
+                if not new_text:
+                    store.record_native_mirror_event("skipped_unmatched", target=tgt, scope_version=scope_ver)
+                    return
+                _do_add(new_text, native_memory_provenance_ref(tgt, new_text))
+                return
+
+            if act == "replace":
+                if not prev_text or not new_text:
+                    store.record_native_mirror_event("skipped_unmatched", target=tgt, scope_version=scope_ver)
+                    return
+                prev_ref = native_memory_provenance_ref(tgt, prev_text)
+                new_ref = native_memory_provenance_ref(tgt, new_text)
+                if prev_ref == new_ref:
+                    store.record_native_mirror_event("skipped_dedup_or_revoked", target=tgt, scope_version=scope_ver)
+                    return
+                old = store.find_native_mirrored_fact(
+                    tctx,
+                    provenance_ref=prev_ref,
+                    visibility=vis,
+                    session_id=tctx.session_id,
+                )
+                if old is not None:
+                    if old.get("verification_state") == "user_confirmed":
+                        store.record_native_mirror_event("skipped_authz", target=tgt, scope_version=scope_ver)
+                        return
+                    if store.has_deactivated_native_fact(
+                        tctx,
+                        provenance_refs=[new_ref],
+                        content_folded=fold_greek(new_text),
+                        visibility=vis,
+                        session_id=tctx.session_id,
+                    ):
+                        store.record_native_mirror_event("skipped_dedup_or_revoked", target=tgt, scope_version=scope_ver)
+                        return
+                    existing_new = store.find_native_mirrored_fact(
+                        tctx,
+                        provenance_ref=new_ref,
+                        visibility=vis,
+                        session_id=tctx.session_id,
+                    )
+                    if existing_new is not None and existing_new["id"] != old["id"]:
+                        rev = store.revoke_fact(
+                            old["id"],
+                            ctx=tctx,
+                            expected_revision=old["revision"],
+                            reason="hermes_native_memory_replace_dedup",
+                            source=NATIVE_MEMORY_PROVENANCE_SOURCE,
+                            now=self._now(),
+                        )
+                        if rev.get("status") == "revoked":
+                            store.record_native_mirror_event("replaced", target=tgt, scope_version=scope_ver)
+                            _mark_recalled_in_slot(new_text)
+                        else:
+                            store.record_native_mirror_event("skipped_dedup_or_revoked", target=tgt, scope_version=scope_ver)
+                        return
+                    res = store.update_fact(
+                        new_text,
+                        ctx=tctx,
+                        replaces_id=old["id"],
+                        expected_revision=old["revision"],
+                        memory_type=old["memory_type"],
+                        domain=domain,
+                        provenance_source=NATIVE_MEMORY_PROVENANCE_SOURCE,
+                        provenance_ref=new_ref,
+                        verification_state="assistant_inferred",
+                        source=NATIVE_MEMORY_PROVENANCE_SOURCE,
+                        now=self._now(),
+                    )
+                    if res.get("status") == "updated":
+                        store.record_native_mirror_event("replaced", target=tgt, scope_version=scope_ver)
+                        _mark_recalled_in_slot(new_text)
+                    else:
+                        store.record_native_mirror_event("skipped_dedup_or_revoked", target=tgt, scope_version=scope_ver)
+                    return
+                if store.has_deactivated_native_fact(
+                    tctx,
+                    provenance_refs=[prev_ref, new_ref],
+                    content_folded=fold_greek(new_text),
+                    visibility=vis,
+                    session_id=tctx.session_id,
+                ):
+                    store.record_native_mirror_event("skipped_dedup_or_revoked", target=tgt, scope_version=scope_ver)
+                    return
+                _do_add(new_text, new_ref)
+                return
+
+            # remove: revoke ONLY an active mirrored native fact with authoritative previous_content
+            if not prev_text:
+                store.record_native_mirror_event("skipped_unmatched", target=tgt, scope_version=scope_ver)
+                return
+            prev_ref = native_memory_provenance_ref(tgt, prev_text)
+            old = store.find_native_mirrored_fact(
+                tctx,
+                provenance_ref=prev_ref,
+                visibility=vis,
+                session_id=tctx.session_id,
+            )
+            if old is None or old.get("verification_state") == "user_confirmed":
+                store.record_native_mirror_event("skipped_unmatched", target=tgt, scope_version=scope_ver)
+                return
+            rev = store.revoke_fact(
+                old["id"],
+                ctx=tctx,
+                expected_revision=old["revision"],
+                reason="hermes_native_memory_remove",
+                source=NATIVE_MEMORY_PROVENANCE_SOURCE,
+                now=self._now(),
+            )
+            if rev.get("status") == "revoked":
+                store.record_native_mirror_event("removed", target=tgt, scope_version=scope_ver)
+            else:
+                store.record_native_mirror_event("skipped_unmatched", target=tgt, scope_version=scope_ver)
+
     def on_session_switch(
         self,
         new_session_id: str,
@@ -2464,7 +2768,17 @@ class AstakosMemoryProvider(MemoryProvider):
         if tool_name == "astakos_stats":
             if slot is not None and slot.ctx.session_id == tctx.session_id and "astakos_stats" not in slot.memory_read_tools_used:
                 slot.memory_read_tools_used.append("astakos_stats")
-            return json.dumps(self._store.get_diagnostics(ctx=tctx), ensure_ascii=False)
+            return json.dumps(
+                collect_unified_diagnostics(
+                    store=self._store,
+                    ctx=tctx,
+                    hermes_home=self._hermes_home,
+                    provider_config=self._provider_config_snapshot,
+                    hermes_host_present=_HERMES_HOST_PRESENT,
+                    now=self._now(),
+                ),
+                ensure_ascii=False,
+            )
 
         return json.dumps({"error": f"Unknown tool: {tool_name}"})
 
