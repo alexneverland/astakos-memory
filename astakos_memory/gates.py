@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from .authz import APPLICABLE_CHANNELS, AccessContext, can_read_fact
+from .authz import APPLICABLE_CHANNELS, AccessContext, can_read_fact, normalize_visibility
+from .store import _is_episode, _structured_equal
 from .text_norm import (
     extract_strong_ids,
     fold_greek,
@@ -331,6 +332,77 @@ def _extract_query_entities(
     return out
 
 
+def _check_precision_with_signals(
+    query: str,
+    fact: Dict[str, Any],
+    *,
+    normalized_query: Optional[str] = None,
+    extra_entities: Optional[Set[str]] = None,
+    alias_map: Optional[Dict[str, Set[str]]] = None,
+    bridge_entity: Optional[str] = None,
+    anchor_content_low: str = "",
+) -> Tuple[bool, str, List[str]]:
+    """Verify exact strong IDs, entity/inflection/alias, requested attribute/domain, and return fired signals."""
+    q_ref = normalized_query or normalize_greeklish_query(query)
+    q_folded = " ".join(folded_tokens(q_ref))
+    # Some cues (e.g. "zoni oras") are recognized in Greeklish but can be
+    # only partially transliterated by the normalization heuristics.
+    q_raw_folded = " ".join(folded_tokens(query))
+    c_folded = fact.get("content_folded") or fold_greek(fact.get("content") or "")
+    c_toks = " ".join(folded_tokens(c_folded))
+    fired_signals: List[str] = []
+
+    # 1. Exact IDs / paths / slugs
+    c_low = (fact.get("content") or "").lower()
+    a_low = (anchor_content_low or "").lower()
+    sids = extract_strong_ids(query)
+    for sid in sids:
+        if sid not in c_low and not (bridge_entity and sid in a_low):
+            return False, "missing_exact_identifier", fired_signals
+    if sids:
+        fired_signals.append("exact_id")
+
+    # 2. Entity / inflection / alias check
+    if bridge_entity:
+        if not _entities_match(bridge_entity, fact, alias_map=alias_map):
+            return False, "missing_bridge_entity", fired_signals
+        fired_signals.append("entity_match")
+    else:
+        q_ents = _extract_query_entities(q_ref, extra_entities=extra_entities, alias_map=alias_map)
+        if q_ents:
+            if not any(_entities_match(qe, fact, alias_map=alias_map) for qe in q_ents):
+                return False, "missing_query_entity", fired_signals
+            fired_signals.append("entity_match")
+
+    # 3. Historical query abstention in automatic prefetch (explicit history goes through astakos_history)
+    if HISTORICAL_QUERY_RE.search(q_folded):
+        return False, "historical_query_abstained_in_prefetch", fired_signals
+
+    # 4. Requested attribute family check
+    f_attr = fold_greek(fact.get("attribute") or "")
+    matched_attr = False
+    for fam_name, q_pat, c_pat, structured_names in ATTRIBUTE_FAMILIES:
+        if q_pat.search(q_folded) or q_pat.search(q_raw_folded):
+            if not (c_pat.search(c_toks) or f_attr in structured_names):
+                return False, f"missing_requested_attribute:{fam_name}", fired_signals
+            matched_attr = True
+    if matched_attr:
+        fired_signals.append("attribute_match")
+
+    # 5. Closed functional domain check
+    f_dom = fold_greek(fact.get("domain") or "")
+    matched_dom = False
+    for dom_name, q_pat, c_pat in DOMAIN_USE_CASES:
+        if q_pat.search(q_folded) or q_pat.search(q_raw_folded):
+            if not (c_pat.search(c_toks) or dom_name in f_dom):
+                return False, f"missing_requested_domain:{dom_name}", fired_signals
+            matched_dom = True
+    if matched_dom:
+        fired_signals.append("domain_match")
+
+    return True, "", fired_signals
+
+
 def check_precision(
     query: str,
     fact: Dict[str, Any],
@@ -342,50 +414,49 @@ def check_precision(
     anchor_content_low: str = "",
 ) -> Tuple[bool, str]:
     """Verify exact strong IDs, entity/inflection/alias, requested attribute/domain, and historical polarity."""
-    q_ref = normalized_query or normalize_greeklish_query(query)
-    q_folded = " ".join(folded_tokens(q_ref))
-    # Some cues (e.g. "zoni oras") are recognized in Greeklish but can be
-    # only partially transliterated by the normalization heuristics.
-    q_raw_folded = " ".join(folded_tokens(query))
-    c_folded = fact.get("content_folded") or fold_greek(fact.get("content") or "")
-    c_toks = " ".join(folded_tokens(c_folded))
+    ok, reason, _ = _check_precision_with_signals(
+        query,
+        fact,
+        normalized_query=normalized_query,
+        extra_entities=extra_entities,
+        alias_map=alias_map,
+        bridge_entity=bridge_entity,
+        anchor_content_low=anchor_content_low,
+    )
+    return ok, reason
 
-    # 1. Exact IDs / paths / slugs
-    c_low = (fact.get("content") or "").lower()
-    a_low = (anchor_content_low or "").lower()
-    for sid in extract_strong_ids(query):
-        if sid not in c_low and not (bridge_entity and sid in a_low):
-            return False, "missing_exact_identifier"
 
-    # 2. Entity / inflection / alias check
-    if bridge_entity:
-        if not _entities_match(bridge_entity, fact, alias_map=alias_map):
-            return False, "missing_bridge_entity"
-    else:
-        q_ents = _extract_query_entities(q_ref, extra_entities=extra_entities, alias_map=alias_map)
-        if q_ents:
-            if not any(_entities_match(qe, fact, alias_map=alias_map) for qe in q_ents):
-                return False, "missing_query_entity"
+_LITERAL_VALUE_RE = re.compile(r"\b\d+(?:[:./-]\d+)*\b")
 
-    # 3. Historical query abstention in automatic prefetch (explicit history goes through astakos_history)
-    if HISTORICAL_QUERY_RE.search(q_folded):
-        return False, "historical_query_abstained_in_prefetch"
 
-    # 4. Requested attribute family check
-    f_attr = fold_greek(fact.get("attribute") or "")
-    for fam_name, q_pat, c_pat, structured_names in ATTRIBUTE_FAMILIES:
-        if q_pat.search(q_folded) or q_pat.search(q_raw_folded):
-            if not (c_pat.search(c_toks) or f_attr in structured_names):
-                return False, f"missing_requested_attribute:{fam_name}"
+def _literal_value_tokens(text: str) -> Set[str]:
+    low = (text or "").lower()
+    return set(_LITERAL_VALUE_RE.findall(low)) | set(extract_strong_ids(text or ""))
 
-    # 5. Closed functional domain check
-    f_dom = fold_greek(fact.get("domain") or "")
-    for dom_name, q_pat, c_pat in DOMAIN_USE_CASES:
-        if q_pat.search(q_folded) or q_pat.search(q_raw_folded):
-            if not (c_pat.search(c_toks) or dom_name in f_dom):
-                return False, f"missing_requested_domain:{dom_name}"
 
-    return True, ""
+def _content_stems(text: str) -> Set[str]:
+    return {t for t in greek_stems(text or "") if len(t) >= 3 and t not in _OVERLAP_STOPWORDS}
+
+
+def _dedup_eligible(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Canonical identity/lifecycle guard: never merge distinct episodes, structured values, or scopes."""
+    if _is_episode(a.get("memory_type"), str(a.get("relation_type") or "")):
+        return False
+    if _is_episode(b.get("memory_type"), str(b.get("relation_type") or "")):
+        return False
+    if not _structured_equal(a.get("structured_value"), b.get("structured_value")):
+        return False
+    if normalize_visibility(a.get("visibility"), a.get("scope")) != normalize_visibility(b.get("visibility"), b.get("scope")):
+        return False
+    if (a.get("applicable_channel") or "").strip().lower() != (b.get("applicable_channel") or "").strip().lower():
+        return False
+    if (a.get("valid_until") or "").strip() != (b.get("valid_until") or "").strip():
+        return False
+    e1 = str(a.get("entity_id") or fold_greek(a.get("entity") or "")).strip()
+    e2 = str(b.get("entity_id") or fold_greek(b.get("entity") or "")).strip()
+    if e1 and e2 and e1 != e2:
+        return False
+    return True
 
 
 def _query_requests_attribute_or_domain(query_folded: str) -> bool:
@@ -409,6 +480,7 @@ def select_prefetch_facts(
     alias_map: Optional[Dict[str, Set[str]]] = None,
     min_dense: float = 0.36,
     limit: int = 5,
+    max_bridge_targets: Optional[int] = None,
     trace_collector: Any = None,
 ) -> Tuple[List[Dict[str, Any]], List[Tuple[str, str]]]:
     """Authorize, filter channel/precision/confidence + structured 1-hop bridges, and dedup top-5."""
@@ -448,7 +520,7 @@ def select_prefetch_facts(
             direct_rejected.append((fact["id"], reason_s))
             continue
 
-        ok_prec, reason_prec = check_precision(
+        ok_prec, reason_prec, prec_signals = _check_precision_with_signals(
             query, fact, normalized_query=q_norm, extra_entities=extra_entities, alias_map=alias_map
         )
         if not ok_prec:
@@ -460,7 +532,7 @@ def select_prefetch_facts(
         dense = float(fact.get("dense_score") or 0.0)
         exact = int(fact.get("exact_id_hits") or 0)
         fts_rk = fact.get("fts_rank")
-        c_stems = {t for t in greek_stems(fact.get("content") or "") if len(t) >= 3 and t not in _OVERLAP_STOPWORDS}
+        c_stems = _content_stems(fact.get("content") or "")
         overlap = len({t for t in q_stems if len(t) >= 3 and t not in _OVERLAP_STOPWORDS} & c_stems)
 
         if exact == 0 and dense < min_dense and not (fts_rk is not None and overlap >= 2):
@@ -469,8 +541,13 @@ def select_prefetch_facts(
             direct_rejected.append((fact["id"], reason_s))
             continue
 
+        if trace_collector is not None and hasattr(trace_collector, "add_candidate_signal"):
+            for sig in prec_signals:
+                trace_collector.add_candidate_signal(fact["id"], sig)
         kept.append(fact)
         kept_ids.add(fact["id"])
+
+    direct_kept_count = len(kept)
 
     # Structured 1-hop relationship bridges
     has_attr_or_dom = _query_requests_attribute_or_domain(q_folded) or _query_requests_attribute_or_domain(
@@ -482,6 +559,18 @@ def select_prefetch_facts(
             bridge_cands,
             key=lambda b: -(float(b.get("_bridge_rel_confidence") or 0.8) * 0.4 + float(b.get("dense_score") or 0.0)),
         )
+        per_anchor_cap = (
+            max_bridge_targets
+            if max_bridge_targets is not None
+            else (1 if (not has_attr_or_dom and direct_kept_count > 0) else 2)
+        )
+        total_bridge_cap = (
+            max_bridge_targets
+            if max_bridge_targets is not None
+            else (per_anchor_cap if (has_attr_or_dom or direct_kept_count == 0) else max(2, per_anchor_cap))
+        )
+        per_anchor_added: Dict[str, int] = {}
+        total_bridges_added = 0
         for bf in ranked_bridges:
             anchor = by_id.get(bf["_bridge_via"])
             if anchor is None:
@@ -534,7 +623,7 @@ def select_prefetch_facts(
                 bridge_rejected.append((bf["id"], reason_s))
                 continue
 
-            ok_b_prec, reason_b_prec = check_precision(
+            ok_b_prec, reason_b_prec, b_prec_signals = _check_precision_with_signals(
                 query,
                 bf,
                 normalized_query=q_norm,
@@ -550,11 +639,21 @@ def select_prefetch_facts(
                 continue
 
             b_dense = float(bf.get("dense_score") or 0.0)
-            b_stems = {t for t in greek_stems(bf.get("content") or "") if len(t) >= 3 and t not in _OVERLAP_STOPWORDS}
+            b_stems = _content_stems(bf.get("content") or "")
             b_overlap = len({t for t in q_stems if len(t) >= 3 and t not in _OVERLAP_STOPWORDS} & b_stems)
             if not (has_attr_or_dom or b_dense >= min_dense or (bf.get("fts_rank") is not None and b_overlap >= 2)):
                 rejected.append((bf["id"], "bridge_no_attribute_or_confidence"))
                 bridge_rejected.append((bf["id"], "bridge_no_attribute_or_confidence"))
+                continue
+
+            anc_id_s = str(anchor["id"])
+            anc_ent_key = str(anchor.get("entity_id") or fold_greek(anchor.get("entity") or "") or anc_id_s)
+            if bf["id"] not in kept_ids and (
+                per_anchor_added.get(anc_ent_key, 0) >= per_anchor_cap
+                or total_bridges_added >= total_bridge_cap
+            ):
+                rejected.append((bf["id"], "bridge_fanout_cutoff"))
+                bridge_rejected.append((bf["id"], "bridge_fanout_cutoff"))
                 continue
 
             added_anchor = anchor["id"] not in kept_ids
@@ -565,34 +664,75 @@ def select_prefetch_facts(
             if added_target:
                 kept.append(bf)
                 kept_ids.add(bf["id"])
-            accepted_bridge_paths.append((str(anchor["id"]), str(bf["id"]), added_anchor, added_target))
+                per_anchor_added[anc_ent_key] = per_anchor_added.get(anc_ent_key, 0) + 1
+                total_bridges_added += 1
+            if trace_collector is not None and hasattr(trace_collector, "add_candidate_signal"):
+                for sig in b_prec_signals:
+                    trace_collector.add_candidate_signal(bf["id"], sig)
+                trace_collector.add_candidate_signal(bf["id"], "relationship_1hop")
+            accepted_bridge_paths.append((anc_id_s, str(bf["id"]), added_anchor, added_target))
 
-    # Semantic deduplication across kept facts
+    # Canonical-guarded multilingual deduplication & subsumption across kept facts
+    protected_anchor_ids: Set[str] = {str(f.get("_bridge_via")) for f in kept if f.get("_bridge_via")}
     deduped: List[Dict[str, Any]] = []
-    dedup_toks: List[Set[str]] = []
+    dedup_meta: List[Tuple[Set[str], Set[str], Set[str]]] = []  # (raw_toks, stems, literal_toks)
+    dedup_rejs: List[Tuple[str, str]] = []
     for fact in kept:
         toks = set(folded_tokens(fact.get("content") or ""))
         if not toks:
             continue
-        is_dup = False
-        for existing in dedup_toks:
-            inter = len(toks & existing)
-            union = max(len(toks | existing), 1)
-            if inter / union >= 0.72:
-                is_dup = True
+        stems = _content_stems(fact.get("content") or "")
+        lits = _literal_value_tokens(fact.get("content") or "")
+        f_slot = str(fact.get("slot_key") or "").strip()
+        dup_reason: Optional[str] = None
+        replace_idx: Optional[int] = None
+
+        for idx, existing in enumerate(deduped):
+            if not _dedup_eligible(fact, existing):
+                continue
+            ex_toks, ex_stems, ex_lits = dedup_meta[idx]
+            ex_slot = str(existing.get("slot_key") or "").strip()
+            if f_slot and ex_slot and f_slot == ex_slot:
+                dup_reason = "dedup_canonical_slot"
                 break
-        if is_dup:
-            if trace_collector is not None:
-                trace_collector.record_rejection(fact["id"], "dedup_jaccard", stage="gate_select")
+            raw_union = max(len(toks | ex_toks), 1)
+            if len(toks & ex_toks) / raw_union >= 0.72 and lits == ex_lits:
+                dup_reason = "dedup_jaccard"
+                break
+            if stems and ex_stems:
+                stem_union = max(len(stems | ex_stems), 1)
+                if len(stems & ex_stems) / stem_union >= 0.72 and lits == ex_lits:
+                    dup_reason = "dedup_stem_overlap"
+                    break
+                inter_len = len(stems & ex_stems)
+                if len(stems) >= 3 and len(ex_stems) > len(stems) and (inter_len / len(stems)) >= 0.90 and lits <= ex_lits:
+                    if str(fact["id"]) not in protected_anchor_ids:
+                        dup_reason = "dedup_subsumed"
+                        break
+                if len(ex_stems) >= 3 and len(stems) > len(ex_stems) and (inter_len / len(ex_stems)) >= 0.90 and ex_lits <= lits:
+                    if str(existing["id"]) not in protected_anchor_ids:
+                        replace_idx = idx
+                        break
+
+        if dup_reason is not None:
+            dedup_rejs.append((str(fact["id"]), dup_reason))
             continue
-        if len(deduped) >= limit:
-            if trace_collector is not None:
-                trace_collector.record_rejection(fact["id"], "limit_cutoff", stage="gate_select")
+        if replace_idx is not None:
+            old_fact = deduped[replace_idx]
+            dedup_rejs.append((str(old_fact["id"]), "dedup_subsumed"))
+            deduped[replace_idx] = fact
+            dedup_meta[replace_idx] = (toks, stems, lits)
             continue
         deduped.append(fact)
-        dedup_toks.append(toks)
-        if len(deduped) >= limit and trace_collector is None:
-            break
+        dedup_meta.append((toks, stems, lits))
+
+    if len(deduped) > limit:
+        for extra in deduped[limit:]:
+            dedup_rejs.append((str(extra["id"]), "limit_cutoff"))
+        deduped = deduped[:limit]
+    if trace_collector is not None:
+        for fid_d, r_d in dedup_rejs:
+            trace_collector.record_rejection(fid_d, r_d, stage="gate_select")
 
     if trace_collector is not None:
         deduped_ids = {str(f["id"]) for f in deduped}
@@ -614,6 +754,8 @@ def select_prefetch_facts(
                     rescued_fact_ids.add(tgt_id)
         for fid, reason in direct_rejected:
             if str(fid) in rescued_fact_ids:
+                if hasattr(trace_collector, "add_candidate_signal"):
+                    trace_collector.add_candidate_signal(fid, "bridge_anchor_rescued")
                 trace_collector.record_rejection(
                     fid, reason, stage="direct_rescued_by_bridge", rescued=True
                 )
@@ -724,13 +866,14 @@ def select_bounded_facts(
             )[0] for f in chain
         ):
             continue
-        if not check_precision(
+        ok_prec, reason_prec, prec_signals = _check_precision_with_signals(
             query, target, normalized_query=q_norm, extra_entities=extra_entities,
             alias_map=alias_map, bridge_entity=path["entity"],
             anchor_content_low=" ".join(f["content"] for f in chain[:-1]),
-        )[0]:
+        )
+        if not ok_prec:
             if trace_collector is not None:
-                trace_collector.record_rejection(target["id"], "precision", stage=trace_stage)
+                trace_collector.record_rejection(target["id"], f"precision:{reason_prec}", stage=trace_stage)
             continue
         dense = float(target.get("dense_score") or 0)
         if not has_attr_or_dom and dense < min_dense:
@@ -756,6 +899,10 @@ def select_bounded_facts(
     if not accepted:
         return []
     _, chosen_chain, chosen_edge_keys = next(iter(accepted.values()))
-    if trace_collector is not None and chosen_edge_keys:
-        trace_collector.mark_selected_edge_keys(chosen_edge_keys, stage=trace_stage)
+    if trace_collector is not None:
+        if chosen_edge_keys:
+            trace_collector.mark_selected_edge_keys(chosen_edge_keys, stage=trace_stage)
+        if hasattr(trace_collector, "add_candidate_signal") and chosen_chain:
+            for ch_fact in chosen_chain:
+                trace_collector.add_candidate_signal(ch_fact["id"], trace_stage)
     return chosen_chain

@@ -106,22 +106,119 @@ _SAFE_REASON_PREFIXES: Tuple[Tuple[str, str], ...] = (
     ("bridge_anchor_entity_mismatch", "bridge_anchor_entity_mismatch"),
     ("bridge_anchor_low_confidence", "bridge_anchor_low_confidence"),
     ("bridge_no_attribute_or_confidence", "bridge_no_attribute_or_confidence"),
+    ("bridge_precision:missing_exact_identifier", "bridge_precision_missing_exact_id"),
+    ("bridge_precision:missing_bridge_entity", "bridge_precision_missing_bridge_entity"),
+    ("bridge_precision:missing_requested_attribute", "bridge_precision_missing_attribute"),
+    ("bridge_precision:missing_requested_domain", "bridge_precision_missing_domain"),
+    ("bridge_precision:historical_query_abstained_in_prefetch", "bridge_precision_historical_abstain"),
     ("bridge_precision", "bridge_precision"),
-    ("bridge_channel", "bridge_channel"),
+    ("bridge_channel", "bridge_channel_mismatch"),
     ("bridge_authz", "bridge_authz"),
+    ("bridge_fanout_cutoff", "bridge_fanout_cutoff"),
     ("bridge:missing_anchor", "bridge_missing_anchor"),
     ("bridge", "bridge_gate"),
     ("below_confidence_floor", "below_confidence_floor"),
+    ("dedup_canonical_slot", "dedup_canonical_slot"),
+    ("dedup_stem_overlap", "dedup_stem_overlap"),
+    ("dedup_subsumed", "dedup_subsumed"),
     ("dedup_jaccard", "dedup_jaccard"),
+    ("context_budget_cutoff", "context_budget_cutoff"),
     ("limit_cutoff", "limit_cutoff"),
     ("bounded_ambiguous", "bounded_ambiguous"),
     ("bounded_overflow", "bounded_overflow"),
     ("bounded_low_confidence", "bounded_low_confidence"),
     ("bounded_no_paths", "bounded_no_paths"),
-    ("authz", "authz"),
+    ("authz", "authz_denied"),
+    ("channel:channel_mismatch_explicit", "channel_mismatch_explicit"),
+    ("channel:channel_mismatch_session", "channel_mismatch_session"),
+    ("channel:channel_unverified_or_absent", "channel_unverified"),
+    ("channel:channel_metadata_unlabeled_in_text", "channel_metadata_mismatch"),
     ("channel", "channel"),
+    ("precision:missing_exact_identifier", "precision_missing_exact_id"),
+    ("precision:missing_query_entity", "precision_missing_entity"),
+    ("precision:missing_bridge_entity", "precision_missing_bridge_entity"),
+    ("precision:missing_requested_attribute", "precision_missing_attribute"),
+    ("precision:missing_requested_domain", "precision_missing_domain"),
+    ("precision:historical_query_abstained_in_prefetch", "precision_historical_abstain"),
     ("precision", "precision"),
 )
+
+_ALLOWED_SIGNALS = frozenset({
+    "semantic_dense",
+    "lexical_fts",
+    "exact_id",
+    "greeklish_entity_boost",
+    "entity_match",
+    "attribute_match",
+    "domain_match",
+    "relationship_1hop",
+    "bounded_1hop",
+    "bounded_2hop",
+    "bridge_anchor_rescued",
+})
+
+_SIGNAL_SUMMARIES: Dict[str, str] = {
+    "semantic_dense": "semantic similarity match",
+    "lexical_fts": "FTS5 lexical match",
+    "exact_id": "exact literal identifier match",
+    "greeklish_entity_boost": "Greeklish entity phrase boost",
+    "entity_match": "query entity match",
+    "attribute_match": "requested attribute match",
+    "domain_match": "requested domain match",
+    "relationship_1hop": "1-hop relationship bridge",
+    "bounded_1hop": "bounded 1-hop evidence chain",
+    "bounded_2hop": "bounded 2-hop evidence chain",
+    "bridge_anchor_rescued": "anchor retained to support a valid bridge",
+}
+
+_REASON_SUMMARIES: Dict[str, str] = {
+    "precision_missing_exact_id": "missing exact identifier from query",
+    "precision_missing_entity": "does not match queried entity",
+    "precision_missing_bridge_entity": "does not match bridged target entity",
+    "precision_missing_attribute": "missing requested attribute",
+    "precision_missing_domain": "missing requested domain",
+    "precision_historical_abstain": "historical query deferred to astakos_history",
+    "bridge_precision_missing_exact_id": "bridge target missing exact identifier",
+    "bridge_precision_missing_bridge_entity": "bridge target entity mismatch",
+    "bridge_precision_missing_attribute": "bridge target missing requested attribute",
+    "bridge_precision_missing_domain": "bridge target missing requested domain",
+    "bridge_precision_historical_abstain": "bridge skipped for historical query",
+    "bridge_anchor_channel": "bridge anchor failed channel check",
+    "bridge_anchor_missing_exact_id": "bridge anchor missing exact identifier",
+    "bridge_anchor_entity_mismatch": "bridge anchor entity mismatch",
+    "bridge_anchor_low_confidence": "bridge anchor below confidence floor",
+    "bridge_no_attribute_or_confidence": "bridge target lacked requested attribute and confidence",
+    "bridge_channel_mismatch": "bridge target failed channel boundary",
+    "bridge_authz": "bridge failed authorization check",
+    "bridge_fanout_cutoff": "excluded by 1-hop bridge fan-out cap",
+    "bridge_missing_anchor": "bridge anchor unavailable",
+    "channel_mismatch_explicit": "explicit query channel mismatch",
+    "channel_mismatch_session": "active session channel mismatch",
+    "channel_unverified": "channel unverified or absent",
+    "channel_metadata_mismatch": "channel-bound fact not attested for active channel",
+    "authz_denied": "failed authorization check",
+    "below_confidence_floor": "below semantic and lexical confidence floor",
+    "dedup_canonical_slot": "deduplicated by canonical slot_key",
+    "dedup_stem_overlap": "deduplicated by multilingual stem overlap",
+    "dedup_subsumed": "subsumed by a richer fact",
+    "dedup_jaccard": "deduplicated by lexical overlap",
+    "context_budget_cutoff": "excluded by prefetch character budget",
+    "limit_cutoff": "excluded by result count cap",
+    "bounded_ambiguous": "bounded traversal abstained on ambiguity",
+    "bounded_overflow": "bounded traversal exceeded path budget",
+    "bounded_low_confidence": "bounded chain target below confidence floor",
+    "bounded_no_paths": "no valid bounded relationship paths",
+}
+
+_DEDUP_REASONS = frozenset({
+    "dedup_canonical_slot",
+    "dedup_stem_overlap",
+    "dedup_subsumed",
+    "dedup_jaccard",
+})
+
+_VALID_ELIGIBILITY_VIS = frozenset({"global", "session", "user_private"})
+_VALID_ELIGIBILITY_VER = frozenset({"user_confirmed", "assistant_inferred", "uncertain"})
 
 _ALLOWED_REASON_RE = re.compile(r"^[a-z0-9_]{1,48}$")
 _ALLOWED_STRATEGY_RE = re.compile(r"^[a-z0-9_]{1,32}$")
@@ -584,6 +681,7 @@ class RecallTraceCollector:
         self.bridge_path_to_rel_id: Dict[Tuple[str, str], str] = {}
         self.bounded_path_edge_keys: Dict[Tuple[str, int], List[EdgeKey]] = {}
         self._direct_score_map: Dict[str, Dict[str, Any]] = {}
+        self._extra_signals: Dict[str, List[str]] = {}
 
     def add_strategy(self, name: str) -> None:
         clean = str(name or "").strip().lower()
@@ -596,6 +694,22 @@ class RecallTraceCollector:
             val = _safe_float(elapsed_ms)
             if val is not None and val >= 0.0:
                 self.stage_timings_ms[stage] = round(val, 3)
+
+    def add_candidate_signal(self, fact_id: str, signal: str) -> None:
+        """Attach an allowlisted opaque retrieval signal to a candidate entry."""
+        fid = _safe_id(fact_id)
+        sig = str(signal or "").strip().lower()
+        if not fid or sig not in _ALLOWED_SIGNALS:
+            return
+        bucket = self._extra_signals.setdefault(fid, [])
+        if sig not in bucket:
+            bucket.append(sig)
+        for entry in self.candidates:
+            if entry.get("fact_id") == fid:
+                sigs = entry.setdefault("signals", [])
+                if sig not in sigs:
+                    sigs.append(sig)
+                break
 
     def record_candidates(
         self,
@@ -610,16 +724,41 @@ class RecallTraceCollector:
             fid = _safe_id(item.get("id"))
             if not fid or fid in self._seen_candidate_ids:
                 continue
+            dense_val = _safe_float(item.get("dense_score"))
+            fts_val = _safe_int(item.get("fts_rank"))
+            exact_val = _safe_int(item.get("exact_id_hits")) or 0
+            signals: List[str] = []
+            if dense_val is not None and dense_val >= 0.30:
+                signals.append("semantic_dense")
+            if fts_val is not None:
+                signals.append("lexical_fts")
+            if exact_val > 0:
+                signals.append("exact_id")
+            if item.get("_greeklish_entity_boost"):
+                signals.append("greeklish_entity_boost")
+            if is_bridge:
+                signals.append("bounded_2hop" if int(hop) >= 2 else ("bounded_1hop" if stage_clean == "bounded_1hop" else "relationship_1hop"))
+            for extra_sig in self._extra_signals.get(fid, ()):
+                if extra_sig not in signals:
+                    signals.append(extra_sig)
+            raw_vis = str(item.get("visibility") or "global").strip().lower()
+            vis = raw_vis if raw_vis in _VALID_ELIGIBILITY_VIS else "global"
+            raw_ch = str(item.get("applicable_channel") or "").strip().lower()
+            ch_state = "verified_match" if raw_ch else "neutral"
+            raw_ver = str(item.get("verification_state") or "uncertain").strip().lower()
+            ver = raw_ver if raw_ver in _VALID_ELIGIBILITY_VER else "uncertain"
             entry = {
                 "fact_id": fid,
                 "rank": rank_idx if not is_bridge else None,
                 "score": _safe_float(item.get("score")),
-                "dense_score": _safe_float(item.get("dense_score")),
-                "fts_rank": _safe_int(item.get("fts_rank")),
-                "exact_id_hits": _safe_int(item.get("exact_id_hits")) or 0,
+                "dense_score": dense_val,
+                "fts_rank": fts_val,
+                "exact_id_hits": exact_val,
                 "is_bridge": bool(is_bridge),
                 "hop": int(hop),
                 "stage": stage_clean,
+                "signals": signals,
+                "eligibility": {"vis": vis, "channel": ch_state, "verified": ver},
             }
             if not is_bridge:
                 self._direct_score_map[fid] = entry
@@ -759,8 +898,24 @@ class RecallTraceCollector:
         sel_set = set(sel)
 
         # Partition selected items BEFORE truncating so winning facts/paths are never evicted by exploration order.
-        sel_cands = [c for c in self.candidates if c.get("fact_id") in sel_set]
-        other_cands = [c for c in self.candidates if c.get("fact_id") not in sel_set]
+        rescued_set = {str(r.get("fact_id") or "") for r in self.rejections if r.get("rescued") and r.get("fact_id")}
+        annotated_cands: List[Dict[str, Any]] = []
+        for c in self.candidates:
+            fid = str(c.get("fact_id") or "")
+            merged_sigs = list(c.get("signals") or [])
+            for extra_sig in self._extra_signals.get(fid, ()):
+                if extra_sig not in merged_sigs:
+                    merged_sigs.append(extra_sig)
+            if fid in sel_set:
+                decision = "rescued" if fid in rescued_set else "selected"
+            else:
+                decision = "rejected"
+            copy_c = dict(c)
+            copy_c["signals"] = merged_sigs
+            copy_c["decision"] = decision
+            annotated_cands.append(copy_c)
+        sel_cands = [c for c in annotated_cands if c.get("fact_id") in sel_set]
+        other_cands = [c for c in annotated_cands if c.get("fact_id") not in sel_set]
         cands = (sel_cands + other_cands)[:MAX_CANDIDATES]
 
         rejs = list(self.rejections[:MAX_REJECTIONS])
@@ -1499,3 +1654,138 @@ def insert_recall_trace_on_conn(
             except Exception:
                 pass
         return False
+
+
+def build_recall_explanation(
+    row: Dict[str, Any],
+    *,
+    authorized_fact_ids: Optional[Set[str]] = None,
+    authorized_rel_ids: Optional[Set[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build a deterministic, zero-LLM, zero-PII explanation view from a persisted recall_traces row.
+
+    When ``authorized_fact_ids`` / ``authorized_rel_ids`` are supplied, live-filters out any
+    revoked, forgotten, erased, or unauthorized references.
+    """
+    try:
+        strategies = json.loads(row.get("strategies_json") or "[]")
+        raw_cands = json.loads(row.get("candidates_json") or "[]")
+        raw_rejs = json.loads(row.get("rejections_json") or "[]")
+        raw_edges = json.loads(row.get("traversed_edges_json") or "[]")
+        raw_sels = json.loads(row.get("selected_fact_ids_json") or "[]")
+        timings = json.loads(row.get("stage_timings_ms_json") or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not (
+        _is_valid_list_of_dicts(raw_cands)
+        and _is_valid_list_of_dicts(raw_rejs)
+        and _is_valid_list_of_dicts(raw_edges)
+        and _is_valid_list_of_strs(raw_sels)
+        and isinstance(strategies, list)
+        and isinstance(timings, dict)
+    ):
+        return None
+
+    def _fact_ok(fid: str) -> bool:
+        return authorized_fact_ids is None or fid in authorized_fact_ids
+
+    def _rel_ok(rid: str) -> bool:
+        return authorized_rel_ids is None or rid in authorized_rel_ids
+
+    sels = [fid for fid in raw_sels if _fact_ok(fid)]
+    sel_set = set(sels)
+    rejs_out: List[Dict[str, Any]] = []
+    deduped_count = 0
+    fanout_excluded_count = 0
+    budget_excluded_count = 0
+    rescued_count = 0
+
+    for r in raw_rejs:
+        fid = str(r.get("fact_id") or "")
+        if fid and not _fact_ok(fid):
+            continue
+        code = str(r.get("reason_code") or "filtered")
+        rescued = bool(r.get("rescued"))
+        if rescued:
+            rescued_count += 1
+        elif code in _DEDUP_REASONS:
+            deduped_count += 1
+        elif code == "bridge_fanout_cutoff":
+            fanout_excluded_count += 1
+        elif code == "context_budget_cutoff":
+            budget_excluded_count += 1
+        rejs_out.append({
+            "fact_id": fid,
+            "reason_code": code,
+            "reason_label": _REASON_SUMMARIES.get(code, code.replace("_", " ")),
+            "stage": str(r.get("stage") or "gate_select"),
+            "rescued": rescued,
+        })
+
+    cands_out: List[Dict[str, Any]] = []
+    for c in raw_cands:
+        fid = str(c.get("fact_id") or "")
+        if not fid or not _fact_ok(fid):
+            continue
+        sigs = [str(s) for s in (c.get("signals") or []) if s in _ALLOWED_SIGNALS]
+        sig_labels = [_SIGNAL_SUMMARIES[s] for s in sigs if s in _SIGNAL_SUMMARIES]
+        decision = str(c.get("decision") or ("selected" if fid in sel_set else "rejected"))
+        if fid in sel_set and decision == "rejected":
+            decision = "selected"
+        elif fid not in sel_set and decision in {"selected", "rescued"}:
+            decision = "rejected"
+        if decision in {"selected", "rescued"}:
+            summary = f"{decision}: " + (", ".join(sig_labels) if sig_labels else "eligible candidate")
+        else:
+            cand_rejs = [r["reason_label"] for r in rejs_out if r["fact_id"] == fid and not r["rescued"]]
+            summary = "rejected: " + ("; ".join(dict.fromkeys(cand_rejs)) if cand_rejs else "not selected")
+        cands_out.append({
+            "fact_id": fid,
+            "rank": c.get("rank"),
+            "score": c.get("score"),
+            "dense_score": c.get("dense_score"),
+            "fts_rank": c.get("fts_rank"),
+            "exact_id_hits": int(c.get("exact_id_hits") or 0),
+            "is_bridge": bool(c.get("is_bridge")),
+            "hop": int(c.get("hop") or 0),
+            "stage": str(c.get("stage") or "dense_fts"),
+            "signals": sigs,
+            "signal_labels": sig_labels,
+            "eligibility": c.get("eligibility") if isinstance(c.get("eligibility"), dict) else None,
+            "decision": decision,
+            "summary": summary,
+        })
+
+    edges_out = [
+        e for e in raw_edges
+        if _rel_ok(str(e.get("rel_id") or ""))
+        and _fact_ok(str(e.get("source_fact_id") or ""))
+        and (not e.get("anchor_fact_id") or _fact_ok(str(e.get("anchor_fact_id"))))
+        and (not e.get("target_fact_id") or _fact_ok(str(e.get("target_fact_id"))))
+    ]
+
+    return {
+        "trace_id": str(row.get("trace_id") or ""),
+        "ts_utc": str(row.get("ts_utc") or ""),
+        "entry_point": str(row.get("entry_point") or "prefetch"),
+        "scoring_version": str(row.get("scoring_version") or "hybrid_v1"),
+        "strategies": [str(s) for s in strategies if isinstance(s, str)],
+        "context_inclusion": row.get("context_inclusion"),
+        "total_latency_ms": float(row.get("total_latency_ms") or 0.0),
+        "stage_timings_ms": timings,
+        "summary_counts": {
+            "candidate_count": len(cands_out),
+            "selected_count": len(sels),
+            "rejected_count": sum(1 for r in rejs_out if not r["rescued"]),
+            "rescued_count": rescued_count,
+            "deduped_count": deduped_count,
+            "fanout_excluded_count": fanout_excluded_count,
+            "budget_excluded_count": budget_excluded_count,
+            "traversed_edges": len(edges_out),
+            "selected_edges": sum(1 for e in edges_out if e.get("selected")),
+        },
+        "selected_fact_ids": sels,
+        "candidates": cands_out,
+        "rejections": rejs_out,
+        "traversed_edges": edges_out,
+    }

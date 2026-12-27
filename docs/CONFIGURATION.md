@@ -24,6 +24,7 @@ All options have safe defaults and can also be overridden programmatically via `
 | `recovery_max_attempts` | `integer` | `5` | Maximum replay attempts per queued outage turn (`1–10`). |
 | `recovery_max_replay_per_turn` | `integer` | `2` | Maximum queued outage turns replayed per live turn (`1–8`). |
 | `native_memory_mirror_enabled` | `boolean` | `true` | One-way, zero-LLM mirror of foreground built-in `memory` tool writes into Astakos Memory. Parses `"false"`, `"0"`, `"no"`, and `"off"` as `false`. Never writes back to `MEMORY.md`/`USER.md`, and fails closed for non-foreground/synthetic/grouped-turn/unattested writes (see Hermes SDK gaps in `README.md`). |
+| `max_prefetch_chars` | `integer` | `1600` | Soft character budget for rendered first-turn prefetch memory context (`400–8000`). Always retains the `#1` atomic display unit (or complete bounded chain); trailing units exceeding the budget are logged as `context_budget_cutoff` in recall traces. |
 
 ## Example (`config.json`)
 
