@@ -4,6 +4,14 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-rc.10] - 2026-12-27
+
+Phase 3.1 natural outcome check-ins, paired with Astakos Follow-up Bridge `v0.1.0-rc.6` and Explorer `v1.0.0-rc.2`. Schema v3 retained, no new dependencies or extra LLM calls.
+
+- Capture confirmed, owner-private unresolved plans with an outcome check-in envelope using the existing curator call (PR #53).
+- Preserve existing explicit reminders, episode identity, verified owner boundaries, cross-channel resolution and private scope on updates.
+- Remaining optional features are deferred in [the roadmap](docs/ROADMAP.md).
+
 ## [0.2.0-rc.9] - 2026-12-27
 
 Consolidated Phase 2 release, paired with Astakos Follow-up Bridge `v0.1.0-rc.5` and Explorer `v1.0.0-rc.2`. Schema v3 retained; additive `fact_feedback` table, no new dependencies or extra LLM calls.
