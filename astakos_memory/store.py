@@ -6252,18 +6252,37 @@ class AstakosStore:
         if as_of_dt is not None:
             filtered: List[Dict[str, Any]] = []
             for r in items:
-                starts: List[datetime] = []
-                for col in ("valid_from", "observed_at"):
-                    raw_s = str(r.get(col) or "").strip()
-                    if not raw_s:
-                        continue
+                vf_dt: Optional[datetime] = None
+                cr_dt: Optional[datetime] = None
+                obs_dt: Optional[datetime] = None
+                raw_vf = str(r.get("valid_from") or "").strip()
+                raw_cr = str(r.get("created_at") or "").strip()
+                raw_obs = str(r.get("observed_at") or "").strip()
+                if raw_vf:
                     try:
-                        starts.append(_expiry_instant(raw_s))
+                        vf_dt = _expiry_instant(raw_vf)
                     except (ValueError, TypeError, OverflowError):
+                        pass
+                if raw_cr:
+                    try:
+                        cr_dt = _expiry_instant(raw_cr)
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+                if raw_obs:
+                    try:
+                        obs_dt = _expiry_instant(raw_obs)
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+                # An explicitly future-starting fact (valid_from > created_at) must NOT be
+                # pulled earlier by observed_at; only delayed-replay facts (valid_from <= created_at)
+                # fall back to min(valid_from, observed_at).
+                if vf_dt is not None and cr_dt is not None and vf_dt > cr_dt:
+                    eff_start = vf_dt
+                else:
+                    starts = [dt for dt in (vf_dt, obs_dt) if dt is not None]
+                    if not starts:
                         continue
-                if not starts:
-                    continue
-                eff_start = min(starts)
+                    eff_start = min(starts)
                 vu_raw = str(r.get("valid_until") or "").strip()
                 vu_dt: Optional[datetime] = None
                 if vu_raw:

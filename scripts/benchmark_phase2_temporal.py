@@ -232,11 +232,40 @@ def build_cases() -> List[Dict[str, Any]]:
         ok = leaked == 0 and "2202" in joined
         return {"ok": ok, "forbidden_leaks": leaked, "stale_leaks": 0}
 
+    def _future_valid_from(p: AstakosMemoryProvider) -> Dict[str, Any]:
+        created = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        future_start = datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc)
+        r = p._store.add_fact(
+            "Cedar migrates to eu-central-1.",
+            entity="Cedar",
+            slot_key="cedar.migration",
+            ctx=p._ctx,
+            now=created,
+        )
+        with p._store._lock:
+            p._store._conn.execute(
+                "UPDATE facts SET valid_from = ?, observed_at = ?, created_at = ? WHERE id = ?",
+                (future_start.isoformat(), created.isoformat(), created.isoformat(), r["id"]),
+            )
+            p._store._conn.commit()
+        before = json.loads(p.handle_tool_call("astakos_history", {"slot_key": "cedar.migration", "as_of": "2026-12-15"}))
+        after = json.loads(p.handle_tool_call("astakos_history", {"slot_key": "cedar.migration", "as_of": "2027-01-15"}))
+        before_rows = before.get("history") or []
+        after_rows = after.get("history") or []
+        ok = (
+            before.get("as_of") is not None
+            and len(before_rows) == 0
+            and len(after_rows) == 1
+            and "eu-central-1" in after_rows[0]["content"]
+        )
+        return {"ok": ok, "before_count": len(before_rows), "after_count": len(after_rows), "stale_leaks": 1 if before_rows else 0}
+
     return [
         {"name": "as_of_en_supersession", "lang": "en", "category": "as_of", "clock_dt": now_dt, "eval_fn": _as_of_check("What was Cedar SSH port?", "2026-06-15", "2202", ["2201", "2203"])},
         {"name": "as_of_el_dotted_date", "lang": "el", "category": "as_of", "clock_dt": now_dt, "eval_fn": _as_of_check("Ποια ήταν η θύρα SSH του Cedar;", "15.06.2026", "2202", ["2201", "2203"])},
         {"name": "as_of_grl_supersession", "lang": "grl", "category": "as_of", "clock_dt": now_dt, "eval_fn": _as_of_check("ti port eixe o Cedar?", "2026-06-15", "2202", ["2201", "2203"])},
         {"name": "as_of_delayed_replay_observed_at", "lang": "en", "category": "replay", "clock_dt": now_dt, "eval_fn": _delayed_replay},
+        {"name": "as_of_future_valid_from_excluded", "lang": "en", "category": "boundary", "clock_dt": now_dt, "eval_fn": _future_valid_from},
         {"name": "prefetch_abstain_en_last_year", "lang": "en", "category": "abstain", "clock_dt": now_dt, "eval_fn": _prefetch_abstain("What SSH port did Cedar use last year?")},
         {"name": "prefetch_abstain_el_persi", "lang": "el", "category": "abstain", "clock_dt": now_dt, "eval_fn": _prefetch_abstain("Ποια θύρα SSH είχε το Cedar πέρσι;")},
         {"name": "prefetch_abstain_el_past_date", "lang": "el", "category": "abstain", "clock_dt": now_dt, "eval_fn": _prefetch_abstain("Ποια θύρα SSH είχε το Cedar στις 15.06.2026;")},

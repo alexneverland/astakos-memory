@@ -72,7 +72,7 @@ from .hygiene import (
     strip_injected_memory_blocks,
 )
 from .store import (
-    AstakosStore, NATIVE_MEMORY_PROVENANCE_SOURCE, StaleCuratorResponse, _expiry_is_current, _utc_now,
+    AstakosStore, NATIVE_MEMORY_PROVENANCE_SOURCE, StaleCuratorResponse, _expiry_instant, _expiry_is_current, _utc_now,
     is_reserved_lesson_write, lifecycle_schedule_allowed, native_memory_provenance_ref,
 )
 from .diagnostics import _parse_bool_flag, collect_unified_diagnostics
@@ -2792,13 +2792,23 @@ class AstakosMemoryProvider(MemoryProvider):
             out = []
             for r in items:
                 status = r["status"]
-                if status == "active" and not _expiry_is_current(r["valid_until"], now_iso):
-                    status = "expired"
+                if status == "active":
+                    if not _expiry_is_current(r["valid_until"], now_iso):
+                        status = "expired"
+                    else:
+                        raw_vf = str(r.get("valid_from") or "").strip()
+                        if raw_vf:
+                            try:
+                                if _expiry_instant(raw_vf) > _expiry_instant(now_iso):
+                                    status = "future"
+                            except (ValueError, TypeError, OverflowError):
+                                pass
+                label = "[ΕΝΕΡΓΟ]" if status == "active" else ("[ΜΕΛΛΟΝΤΙΚΟ]" if status == "future" else "[ΙΣΤΟΡΙΚΟ]")
                 entry = {
                     "id": r["id"],
                     "revision": r.get("revision", 1),
                     "status": status,
-                    "label": "[ΕΝΕΡΓΟ]" if status == "active" else "[ΙΣΤΟΡΙΚΟ]",
+                    "label": label,
                     "visibility": r.get("visibility") or "global",
                     "slot_key": r["slot_key"],
                     "content": r["content"],

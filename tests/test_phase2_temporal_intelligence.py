@@ -381,6 +381,60 @@ class TestPhase2TemporalStoreAndProvider(unittest.TestCase):
             finally:
                 p.shutdown()
 
+    def test_future_starting_valid_from_boundaries(self) -> None:
+        now = datetime(2026, 12, 15, 10, 0, tzinfo=ATHENS_TZ)
+        created = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        future_start = datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as td:
+            p = self._make_provider(td, now)
+            try:
+                r = p._store.add_fact(
+                    "Cedar migrates to eu-central-1.",
+                    entity="Cedar",
+                    slot_key="cedar.migration",
+                    ctx=p._ctx,
+                    now=created,
+                )
+                with p._store._lock:
+                    p._store._conn.execute(
+                        "UPDATE facts SET valid_from = ?, observed_at = ?, created_at = ? WHERE id = ?",
+                        (future_start.isoformat(), created.isoformat(), created.isoformat(), r["id"]),
+                    )
+                    p._store._conn.commit()
+
+                # Excluded from active retrieval before valid_from
+                self.assertEqual(p._store.list_active(ctx=p._ctx, now=now), [])
+                cands_now, _ = p._store.search_active("Cedar eu-central-1", ctx=p._ctx, now=now)
+                self.assertEqual(cands_now, [])
+
+                # Excluded from as_of before valid_from, included on/after valid_from
+                before = json.loads(p.handle_tool_call("astakos_history", {"slot_key": "cedar.migration", "as_of": "2026-12-15"}))
+                self.assertEqual(before["count"], 0)
+                after = json.loads(p.handle_tool_call("astakos_history", {"slot_key": "cedar.migration", "as_of": "2027-01-15"}))
+                self.assertEqual(after["count"], 1)
+                self.assertIn("eu-central-1", after["history"][0]["content"])
+
+                # Ordinary history view labels it [ΜΕΛΛΟΝΤΙΚΟ] / status="future" before valid_from
+                raw_hist = json.loads(p.handle_tool_call("astakos_history", {"slot_key": "cedar.migration"}))
+                self.assertEqual(raw_hist["count"], 1)
+                self.assertEqual(raw_hist["history"][0]["status"], "future")
+                self.assertEqual(raw_hist["history"][0]["label"], "[ΜΕΛΛΟΝΤΙΚΟ]")
+
+                # Delayed-replay fact (observed_at < created_at == valid_from) remains visible at as_of between them
+                p._store.add_fact(
+                    "Atlas primary region is eu-west-1.",
+                    entity="Atlas",
+                    slot_key="atlas.region",
+                    ctx=p._ctx,
+                    now=datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc),
+                    replay_observed_at=datetime(2026, 5, 10, 8, 0, tzinfo=timezone.utc),
+                )
+                replay_res = json.loads(p.handle_tool_call("astakos_history", {"slot_key": "atlas.region", "as_of": "2026-06-01"}))
+                self.assertEqual(replay_res["count"], 1)
+                self.assertIn("eu-west-1", replay_res["history"][0]["content"])
+            finally:
+                p.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
