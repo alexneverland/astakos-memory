@@ -6,7 +6,7 @@ import re
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from .authz import APPLICABLE_CHANNELS, AccessContext, can_read_fact, normalize_visibility
-from .store import _is_episode, _structured_equal
+from .store import _MULTI_VALUE_TYPES, _is_episode, _structured_equal
 from .text_norm import (
     extract_strong_ids,
     fold_greek,
@@ -446,7 +446,13 @@ def _dedup_eligible(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
         return False
     if not _structured_equal(a.get("structured_value"), b.get("structured_value")):
         return False
-    if normalize_visibility(a.get("visibility"), a.get("scope")) != normalize_visibility(b.get("visibility"), b.get("scope")):
+    vis_a = normalize_visibility(a.get("visibility"), a.get("scope"))
+    vis_b = normalize_visibility(b.get("visibility"), b.get("scope"))
+    if vis_a != vis_b:
+        return False
+    if str(a.get("owner_user_id") or "").strip() != str(b.get("owner_user_id") or "").strip():
+        return False
+    if vis_a == "session" and str(a.get("session_id") or "").strip() != str(b.get("session_id") or "").strip():
         return False
     if (a.get("applicable_channel") or "").strip().lower() != (b.get("applicable_channel") or "").strip().lower():
         return False
@@ -692,7 +698,15 @@ def select_prefetch_facts(
                 continue
             ex_toks, ex_stems, ex_lits = dedup_meta[idx]
             ex_slot = str(existing.get("slot_key") or "").strip()
-            if f_slot and ex_slot and f_slot == ex_slot:
+            f_mtype = str(fact.get("memory_type") or "fact").strip().lower()
+            ex_mtype = str(existing.get("memory_type") or "fact").strip().lower()
+            if (
+                f_slot
+                and ex_slot
+                and f_slot == ex_slot
+                and f_mtype not in _MULTI_VALUE_TYPES
+                and ex_mtype not in _MULTI_VALUE_TYPES
+            ):
                 dup_reason = "dedup_canonical_slot"
                 break
             raw_union = max(len(toks | ex_toks), 1)

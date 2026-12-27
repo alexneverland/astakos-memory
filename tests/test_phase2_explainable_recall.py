@@ -217,7 +217,7 @@ class TestPhase2ExplainableRecall(unittest.TestCase):
 
     def test_one_hop_scores_targets_before_max_bridges_and_controls_fanout(self) -> None:
         # Older SSH port behind 5 newer unrelated Atlas facts must still be surfaced by 1-hop expansion!
-        p = self._make_provider(tracing=True)
+        p = self._make_provider(embedder=_DeterministicEmbedder(), tracing=True)
         f_port = p._store.add_fact("Server Atlas SSH port is 2222.", entity="Atlas", attribute="port", ctx=p._ctx, now=self.t0)
         f_vortex = p._store.add_fact(
             "Project Vortex is hosted on server Atlas.", entity="Vortex", ctx=p._ctx, now=self.t0 + timedelta(days=1),
@@ -307,6 +307,66 @@ class TestPhase2ExplainableRecall(unittest.TestCase):
             verified_session_channel="desktop",
         )
         self.assertEqual(len(kept), 2)
+
+    def test_canonical_slot_dedup_preserves_owner_and_multivalue_preferences(self) -> None:
+        p = self._make_provider(embedder=_DeterministicEmbedder())
+        # 1. Profile-shared (owner_user_id='') vs owner-specific fact sharing the same slot_key
+        f_shared = p._store.add_fact(
+            "Shared default timezone is UTC.",
+            slot_key="tz.pref",
+            entity="Timezone",
+            visibility="global",
+            ctx=p._ctx.with_turn(user_id=""),
+            now=self.t0,
+        )
+        f_owned = p._store.add_fact(
+            "Alice preferred timezone is EET.",
+            slot_key="tz.pref",
+            entity="Timezone",
+            visibility="global",
+            ctx=p._ctx,
+            now=self.t0 + timedelta(minutes=1),
+        )
+        active_by_id = {f["id"]: f for f in p._store.list_active(ctx=p._ctx)}
+        kept_owners, _ = select_prefetch_facts(
+            "What is the timezone preference?",
+            [
+                {**active_by_id[f_shared["id"]], "dense_score": 0.9},
+                {**active_by_id[f_owned["id"]], "dense_score": 0.89},
+            ],
+            ctx=p._ctx,
+            verified_session_channel="desktop",
+        )
+        self.assertEqual(len(kept_owners), 2)
+
+        # 2. Distinct multi-value preferences sharing the same slot_key must both survive
+        p_tea = p._store.add_fact(
+            "Alice prefers green tea in the morning.",
+            slot_key="drinks.pref",
+            entity="Alice",
+            memory_type="preference",
+            ctx=p._ctx,
+            now=self.t0,
+        )
+        p_esp = p._store.add_fact(
+            "Alice prefers double espresso after dinner.",
+            slot_key="drinks.pref",
+            entity="Alice",
+            memory_type="preference",
+            ctx=p._ctx,
+            now=self.t0 + timedelta(minutes=1),
+        )
+        active2 = {f["id"]: f for f in p._store.list_active(ctx=p._ctx)}
+        kept_prefs, _ = select_prefetch_facts(
+            "What are Alice's drink preferences?",
+            [
+                {**active2[p_tea["id"]], "dense_score": 0.9},
+                {**active2[p_esp["id"]], "dense_score": 0.88},
+            ],
+            ctx=p._ctx,
+            verified_session_channel="desktop",
+        )
+        self.assertEqual(len(kept_prefs), 2)
 
 
 if __name__ == "__main__":

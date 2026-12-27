@@ -921,6 +921,14 @@ class RecallTraceCollector:
         rejs = list(self.rejections[:MAX_REJECTIONS])
 
         merged_edges = _merge_edge_list(self.traversed_edges)
+        for edge in merged_edges:
+            if not edge.get("selected"):
+                continue
+            tfid = str(edge.get("target_fact_id") or "")
+            afid = str(edge.get("anchor_fact_id") or "")
+            if (tfid and tfid not in sel_set) or (afid and afid not in sel_set):
+                edge["selected"] = False
+                edge["selected_stage"] = None
         sel_edges = [e for e in merged_edges if e.get("selected")]
         other_edges = [e for e in merged_edges if not e.get("selected")]
         edges = (sel_edges + other_edges)[:MAX_EDGES]
