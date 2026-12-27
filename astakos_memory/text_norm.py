@@ -315,12 +315,25 @@ def extract_query_temporal_intent(
     has_as_of_cue = bool(_AS_OF_CUE_RE.search(body))
     explicit_dates = extract_all_dates(body, date_order=date_order)
     all_dates = extract_all_dates(body, now=now, date_order=date_order)
-    if has_ambiguous_numeric_date(body, date_order):
+    has_ambiguous_date = has_ambiguous_numeric_date(body, date_order)
+    candidate_dates: Set[date] = set()
+    if has_ambiguous_date:
         explicit_dates = []
         all_dates = []
+        for value in _DATE_ANCHOR.findall(body):
+            if "/" in value:
+                candidate_dates.update(_slash_dates(value, date_order))
+            else:
+                parsed = _parse_single_date_token(value, date_order)
+                if parsed is not None:
+                    candidate_dates.add(parsed)
     if now is not None:
         today = now.date()
-        all_explicit_past = bool(explicit_dates) and all(d < today for d in explicit_dates)
+        all_explicit_past = (
+            (bool(candidate_dates) and all(d < today for d in candidate_dates))
+            if has_ambiguous_date
+            else (bool(explicit_dates) and all(d < today for d in explicit_dates))
+        )
         all_explicit_future_or_today = bool(explicit_dates) and all(d >= today for d in explicit_dates)
         target_dates = [d for d in all_dates if d >= today]
         as_of_is_hist = has_as_of_cue and not all_explicit_future_or_today
@@ -330,6 +343,7 @@ def extract_query_temporal_intent(
         as_of_is_hist = has_as_of_cue
     return {
         "is_historical": bool(has_hist_cue or as_of_is_hist or all_explicit_past),
+        "has_ambiguous_date": has_ambiguous_date,
         "explicit_dates": explicit_dates,
         "target_dates": target_dates,
     }

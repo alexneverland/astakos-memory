@@ -24,8 +24,13 @@ import numpy as np
 
 from astakos_memory import AstakosMemoryProvider
 from astakos_memory.authz import AccessContext
-from astakos_memory.gates import check_precision, select_prefetch_facts
-from astakos_memory.recall_trace import set_recall_tracing_authorized
+from astakos_memory.gates import (
+    check_precision,
+    select_bounded_anchors,
+    select_bounded_facts,
+    select_prefetch_facts,
+)
+from astakos_memory.recall_trace import RecallTraceCollector, set_recall_tracing_authorized
 from astakos_memory.text_norm import (
     extract_all_dates,
     extract_query_temporal_intent,
@@ -228,6 +233,97 @@ class TestPhase2TemporalStoreAndProvider(unittest.TestCase):
             self.assertEqual(reason, "historical_query_abstained_in_prefetch", msg=q)
             kept, _ = select_prefetch_facts(q, [fact], verified_session_channel="desktop", now=now)
             self.assertEqual(kept, [], msg=q)
+
+    def test_ambiguous_slash_date_abstains_in_prefetch_and_bounded_paths(self) -> None:
+        fact = {
+            "id": "f1", "content": "Cedar SSH port is 2203.", "entity": "Cedar", "attribute": "port",
+            "visibility": "user_private", "verification_state": "user_confirmed",
+            "dense_score": 0.9, "exact_id_hits": 0,
+        }
+        ctx = AccessContext(profile_id="p1", user_id="u1", session_id="s1",
+                            origin_channel="desktop", verified_channel="desktop")
+        # Both interpretations in the past -> historical + ambiguous, abstains everywhere
+        now_dec = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+        q_past = "What port did Cedar use on 03/04/2026?"
+        past_intent = extract_query_temporal_intent(q_past, now=now_dec, date_order=None)
+        self.assertTrue(past_intent["is_historical"])
+        self.assertTrue(past_intent["has_ambiguous_date"])
+        self.assertEqual(past_intent["explicit_dates"], [])
+        self.assertEqual(past_intent["target_dates"], [])
+        ok, reason = check_precision(q_past, fact, now=now_dec, date_order=None)
+        self.assertEqual((ok, reason), (False, "historical_query_abstained_in_prefetch"))
+        kept, _ = select_prefetch_facts(q_past, [fact], verified_session_channel="desktop", now=now_dec, date_order=None)
+        self.assertEqual(kept, [])
+        self.assertEqual(select_bounded_anchors(q_past, [fact], now=now_dec, date_order=None), [])
+        self.assertEqual(select_bounded_facts(q_past, [], ctx=ctx, now=now_dec, date_order=None), [])
+
+        # Mixed/future interpretations -> ambiguous_date_abstained_in_prefetch + trace reason
+        q_mixed = "Meeting on 03/04/2027"
+        for now_check in (
+            datetime(2027, 3, 5, 10, 0, tzinfo=timezone.utc),
+            datetime(2027, 2, 1, 10, 0, tzinfo=timezone.utc),
+        ):
+            with self.subTest(now=now_check.isoformat()):
+                mixed_intent = extract_query_temporal_intent(q_mixed, now=now_check, date_order=None)
+                self.assertFalse(mixed_intent["is_historical"])
+                self.assertTrue(mixed_intent["has_ambiguous_date"])
+                meeting_fact = {
+                    "id": "f2", "content": "Cedar meeting scheduled.", "entity": "Cedar", "attribute": "meeting",
+                    "visibility": "user_private", "verification_state": "user_confirmed",
+                    "dense_score": 0.9, "exact_id_hits": 0,
+                }
+                ok_m, reason_m = check_precision(q_mixed, meeting_fact, now=now_check, date_order=None)
+                self.assertEqual((ok_m, reason_m), (False, "ambiguous_date_abstained_in_prefetch"))
+                collector = RecallTraceCollector(
+                    profile_id="p1", owner_user_id="u1", authorized_channel="desktop", entry_point="prefetch",
+                )
+                kept_m, _ = select_prefetch_facts(
+                    q_mixed, [meeting_fact], verified_session_channel="desktop",
+                    now=now_check, date_order=None, trace_collector=collector,
+                )
+                self.assertEqual(kept_m, [])
+                prepared = collector.prepare_for_persistence(1.0)
+                self.assertIn("precision_ambiguous_date_abstain",
+                              [r["reason_code"] for r in prepared.rejs])
+                self.assertEqual(select_bounded_anchors(q_mixed, [meeting_fact], now=now_check, date_order=None), [])
+                self.assertEqual(select_bounded_facts(q_mixed, [], ctx=ctx, now=now_check, date_order=None), [])
+
+    def test_search_active_applies_profile_date_order_to_fact_content(self) -> None:
+        now = datetime(2027, 2, 1, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+        for date_order, matching_iso, swapped_iso in (
+            ("dmy", "2027-04-03", "2027-03-04"),
+            ("mdy", "2027-03-04", "2027-04-03"),
+        ):
+            with self.subTest(date_order=date_order), tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "astakos_memory"
+                root.mkdir()
+                (root / "config.json").write_text(json.dumps({"date_order": date_order}), encoding="utf-8")
+                provider = self._make_provider(td, now)
+                try:
+                    added = provider._store.add_fact(
+                        "Cedar appointment on 03/04/2027.", entity="Cedar", memory_type="fact",
+                        now=now, ctx=provider._ctx,
+                    )
+                    self.assertEqual(added["status"], "added")
+                    fid = added["id"]
+                    slash_hits, _ = provider._store.search_active(
+                        "Cedar appointment on 03/04/2027", ctx=provider._ctx, now=now,
+                    )
+                    match_hits, _ = provider._store.search_active(
+                        f"Cedar appointment on {matching_iso}", ctx=provider._ctx, now=now,
+                    )
+                    swap_hits, _ = provider._store.search_active(
+                        f"Cedar appointment on {swapped_iso}", ctx=provider._ctx, now=now,
+                    )
+                    slash_row = next(r for r in slash_hits if r["id"] == fid)
+                    match_row = next(r for r in match_hits if r["id"] == fid)
+                    swap_row = next(r for r in swap_hits if r["id"] == fid)
+                    self.assertTrue(slash_row.get("_temporal_match"))
+                    self.assertTrue(match_row.get("_temporal_match"))
+                    self.assertFalse(swap_row.get("_temporal_match"))
+                    self.assertAlmostEqual(match_row["score"] - swap_row["score"], 0.15, delta=0.05)
+                finally:
+                    provider.shutdown()
 
     def test_history_and_expiry_use_the_profile_date_order(self) -> None:
         now = datetime(2027, 2, 1, 10, tzinfo=ZoneInfo("America/New_York"))

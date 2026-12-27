@@ -56,6 +56,30 @@ def _is_historical_query(
         or (q_ref != query and extract_query_temporal_intent(query, now=now, date_order=date_order)["is_historical"])
     )
 
+
+def _has_ambiguous_date_query(
+    query: str, normalized_query: Optional[str] = None, *,
+    now: Optional[datetime] = None, date_order: Optional[str] = None,
+) -> bool:
+    q_ref = normalized_query or query
+    return bool(
+        extract_query_temporal_intent(q_ref, now=now, date_order=date_order)["has_ambiguous_date"]
+        or (
+            q_ref != query
+            and extract_query_temporal_intent(query, now=now, date_order=date_order)["has_ambiguous_date"]
+        )
+    )
+
+
+def _should_abstain_temporal_prefetch(
+    query: str, normalized_query: Optional[str] = None, *,
+    now: Optional[datetime] = None, date_order: Optional[str] = None,
+) -> bool:
+    return (
+        _is_historical_query(query, normalized_query, now=now, date_order=date_order)
+        or _has_ambiguous_date_query(query, normalized_query, now=now, date_order=date_order)
+    )
+
 _GREEK_PHONETIC_CHANNEL_MAP = {
     "τελεγκραμ": "telegram",
     "γουατσαπ": "whatsapp",
@@ -389,9 +413,11 @@ def _check_precision_with_signals(
                 return False, "missing_query_entity", fired_signals
             fired_signals.append("entity_match")
 
-    # 3. Historical query abstention in automatic prefetch (explicit history goes through astakos_history)
+    # 3. Historical or ambiguous-date query abstention in automatic prefetch (explicit history goes through astakos_history)
     if _is_historical_query(query, q_ref, now=now, date_order=date_order):
         return False, "historical_query_abstained_in_prefetch", fired_signals
+    if _has_ambiguous_date_query(query, q_ref, now=now, date_order=date_order):
+        return False, "ambiguous_date_abstained_in_prefetch", fired_signals
 
     # 4. Requested attribute family check
     f_attr = fold_greek(fact.get("attribute") or "")
@@ -428,6 +454,7 @@ def check_precision(
     bridge_entity: Optional[str] = None,
     anchor_content_low: str = "",
     now: Optional[datetime] = None,
+    date_order: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Verify exact strong IDs, entity/inflection/alias, requested attribute/domain, and historical polarity."""
     ok, reason, _ = _check_precision_with_signals(
@@ -439,6 +466,7 @@ def check_precision(
         bridge_entity=bridge_entity,
         anchor_content_low=anchor_content_low,
         now=now,
+        date_order=date_order,
     )
     return ok, reason
 
@@ -588,7 +616,7 @@ def select_prefetch_facts(
     has_attr_or_dom = _query_requests_attribute_or_domain(q_folded) or _query_requests_attribute_or_domain(
         " ".join(folded_tokens(query))
     )
-    if bridge_cands and not _is_historical_query(query, q_norm, now=now, date_order=date_order):
+    if bridge_cands and not _should_abstain_temporal_prefetch(query, q_norm, now=now, date_order=date_order):
         # Rank valid bridges by (rel_confidence + bridge target dense_score)
         ranked_bridges = sorted(
             bridge_cands,
@@ -846,7 +874,7 @@ def select_bounded_anchors(
     Do not traverse roots that the question did not identify.
     """
     q_norm = normalized_query or normalize_greeklish_query(query)
-    if _is_historical_query(query, q_norm, now=now, date_order=date_order):
+    if _should_abstain_temporal_prefetch(query, q_norm, now=now, date_order=date_order):
         return []
     q_ents = _extract_query_entities(q_norm, extra_entities=extra_entities, alias_map=alias_map)
     if not q_ents:
@@ -894,7 +922,7 @@ def select_bounded_facts(
     """
     q_norm = normalized_query or normalize_greeklish_query(query)
     q_folded = " ".join(folded_tokens(q_norm))
-    if _is_historical_query(query, q_norm, now=now, date_order=date_order):
+    if _should_abstain_temporal_prefetch(query, q_norm, now=now, date_order=date_order):
         return []
     q_ents = _extract_query_entities(q_norm, extra_entities=extra_entities, alias_map=alias_map)
     if not q_ents:

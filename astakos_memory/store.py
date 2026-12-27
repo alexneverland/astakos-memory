@@ -5980,7 +5980,7 @@ class AstakosStore:
         dense_rank_map = {idx: rk for rk, (idx, _) in enumerate(dense_order)}
 
         def _fact_dates(f_row: Dict[str, Any]) -> Set[Any]:
-            fd = set(extract_all_dates(f_row.get("content") or ""))
+            fd = set(extract_all_dates(f_row.get("content") or "", date_order=self.date_order))
             vu_raw = str(f_row.get("valid_until") or "").strip()
             if vu_raw:
                 try:
@@ -5994,7 +5994,7 @@ class AstakosStore:
                 for raw_ts in (ev.get("start_at"), fup.get("start_at"), fup.get("due_at"), fup.get("check_at")):
                     if not isinstance(raw_ts, str) or not raw_ts.strip():
                         continue
-                    parsed_dt = parse_as_of_instant(raw_ts, tz=now_tz)
+                    parsed_dt = parse_as_of_instant(raw_ts, tz=now_tz, date_order=self.date_order)
                     if parsed_dt is not None:
                         fd.add(parsed_dt.astimezone(now_tz).date())
             return fd
