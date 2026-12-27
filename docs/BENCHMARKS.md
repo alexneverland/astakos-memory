@@ -88,6 +88,32 @@ Measured with cached offline `sentence-transformers/paraphrase-multilingual-mpne
 | Cases passed | `3 / 11` | **`12 / 12`** |
 | Latency `p50` / `p95` | `84.01 / 151.63 ms` | `60.22 / 112.61 ms` |
 
+## 6. Phase 2.4 Local AI Reranker Evaluation (Evaluated & Intentionally Skipped)
+
+An isolated comparative benchmark evaluated whether adding a lightweight multilingual local cross-encoder reranker (`BAAI/bge-reranker-v2-m3-int8`, INT8 ONNX via already-installed `fastembed 0.10.0`) improves retrieval beyond the existing MPNet + FTS5 + `gates.py` pipeline. **Decision: intentionally skipped** — no reranker model, no new runtime dependency, and no changes to retrieval code were added.
+
+- **Runtime & Hardware**: Windows, NVIDIA RTX 3060 Ti (8,192 MiB), Python `3.14.9`, `fastembed 0.10.0`, `onnxruntime 1.32.0`, `numpy 2.5.5`. Installed `onnxruntime` exposes only `["AzureExecutionProvider", "CPUExecutionProvider"]` (**no CUDA EP**), so ONNX reranking runs **100% on CPU** and leaves the GPU unused.
+- **24-Case Workload**: `multilingual` (4: Greek/Greeklish/English), `similar_distinct` (5), `ambiguous_entity` (4), `cross_lang_dup` (3), `multi_hop` (4), `temporal_privacy` (4).
+
+| Arm | Top-1 Pass | Full Pass | Irrelevant | Duplicates | Leaks | Context Size (est. tok = `chars / 4`) | `p50` / `p95` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **A. Existing** (MPNet + FTS5 + `gates.py`) | `24 / 24` | `12 / 24` | `12` | `2` | `0` | `2,348` chars (`587.0`) | `25.81 / 47.66 ms` |
+| **B. Deterministic** (A + cross-lang cosine ≥ 0.90 dedup + context/polarity guard) | `24 / 24` | **`13 / 24`** | `12` | **`1 (-50%)`** | `0` | **`2,295` chars (`573.8`)** | `1.38 / 3.50 ms`\* |
+| **C1. Reranker Blended** (`BAAI/bge-reranker-v2-m3-int8` + A) | `24 / 24` | `12 / 24` | `12` | `2` | `0` | `2,348` chars (`587.0`) | `40.83 / 73.61 ms` (`ce`: `39.30 / 67.78 ms`) |
+| **C2. Reranker Pure** (`BAAI/bge-reranker-v2-m3-int8` ordering) | `24 / 24` | `12 / 24` | `12` | `2` | `0` | `2,348` chars (`587.0`) | `44.23 / 83.87 ms` |
+
+*\*Arm B ran with warm in-process query embeddings.*
+
+- **Measured Resource Cost (`BAAI/bge-reranker-v2-m3-int8`)**:
+  - Disk footprint (deduplicated ONNX + tokenizer): **`+560.6 MB`**
+  - Process RAM RSS delta: **`+818.6 MB`** (`1,445.0 -> 2,263.6 MB`; baseline after MPNet `1,427.3 MB`)
+  - Cold model load time (cached locally): **`+2,273.6 ms`**
+  - Peak process CPU during reranking: **`1,705.5%`**
+  - RTX 3060 Ti VRAM delta: **`-4 MiB`** (`2,001 -> 1,997 MiB`, GPU unused)
+- **Score-Margin Diagnostic (13 hard distractor cases)**:
+  - The cross-encoder improved top-1/top-2 separation on `6 / 13` cases, was overconfident/worse on `3 / 13` (`staging vs prod port`: `1.000` vs `0.990`, gap `0.009` vs MPNet `0.064`; Greek query vs English doc: gap `0.027` vs `0.123`; Mercury service vs client: gap `0.137` vs `0.241`), and collapsed the required second entity in a multi-entity comparison query down to **`0.022`**.
+  - Cross-language duplicates are not solved by pairwise `(query, doc)` scoring because both facts independently score high against the query.
+
 ## Running Benchmarks Yourself
 
 ```bash
