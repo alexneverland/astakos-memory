@@ -20,7 +20,7 @@ from typing import Any, Dict, List
 import numpy as np
 
 from astakos_memory import AstakosMemoryProvider
-from astakos_memory.diagnostics import collect_unified_diagnostics
+from astakos_memory.diagnostics import _read_package_manifest_version, collect_unified_diagnostics
 from astakos_memory.store import (
     NATIVE_MEMORY_PROVENANCE_SOURCE,
     SCHEMA_VERSION,
@@ -341,7 +341,9 @@ class TestNativeMemoryAndDiagnostics(unittest.TestCase):
 
     def test_unified_diagnostics_zero_pii_readonly_compat_and_perf(self) -> None:
         # Prepare fake installed manifests, Bridge DB (schema v6), config.json, owner-links.json, MEMORY.md
-        for pname, ver in (("astakos-memory", "0.2.0-rc.7"), ("astakos-followup-bridge", "0.1.0-rc.4")):
+        expected_mem_ver = _read_package_manifest_version()
+        self.assertTrue(expected_mem_ver)
+        for pname, ver in (("astakos-memory", expected_mem_ver), ("astakos-followup-bridge", "0.1.0-rc.4")):
             pdir = self.home / "plugins" / pname
             pdir.mkdir(parents=True, exist_ok=True)
             (pdir / "plugin.yaml").write_text(f'name: {pname}\nversion: "{ver}"\n', encoding="utf-8")
@@ -395,7 +397,7 @@ class TestNativeMemoryAndDiagnostics(unittest.TestCase):
         self.assertIn("curator_recovery", diag)
         eco = diag["ecosystem"]
         self.assertEqual(eco["overall_status"], "healthy")
-        self.assertEqual(eco["versions"]["memory_installed"], "0.2.0-rc.7")
+        self.assertEqual(eco["versions"]["memory_installed"], expected_mem_ver)
         self.assertEqual(eco["versions"]["bridge_installed"], "0.1.0-rc.4")
         self.assertTrue(eco["versions"]["memory_version_match"])
         self.assertEqual(eco["compatibility"]["bridge"]["db_status"], "ok")

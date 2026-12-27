@@ -1,6 +1,6 @@
 # Memory Tools Reference
 
-The current development tree exposes nine runtime tool schemas through Hermes's MemoryProvider. Every tool enforces the active turn's `AccessContext` (trusted profile, user, session, and visibility policies).
+The current release exposes twelve runtime tool schemas through Hermes's MemoryProvider. Every tool enforces the active turn's `AccessContext` (trusted profile, user, session, and visibility policies).
 
 ## 1. `astakos_remember`
 
@@ -28,9 +28,27 @@ Explicit semantic + lexical search across active authorized memories, enforcing 
 
 ## 3. `astakos_forget`
 
-Soft-delete (`status='forgotten'`) a specific authorized fact ID with audit logging.
+Terminally soft-delete (`status='forgotten'`, non-restorable) a specific authorized fact ID with audit logging.
 
 - **Arguments**: `fact_id` *(required)*, `reason` *(optional)*.
+
+## 3a. `astakos_revoke`
+
+Reversibly revoke an active authorized fact (`status='revoked'`). Blocks recall and paired Bridge reminder delivery while keeping the record eligible for `astakos_restore`.
+
+- **Arguments**: `fact_id` *(required)*, `expected_revision` *(optional)*, `reason` *(optional)*.
+
+## 3b. `astakos_restore`
+
+Restore a previously revoked (never forgotten or erased) authorized fact with monotonic revision bump and canonical slot-conflict protection. Does not automatically reactivate completed, cancelled, or previously dispatched Bridge reminders.
+
+- **Arguments**: `fact_id` *(required)*, `expected_revision` *(optional)*, `reason` *(optional)*.
+
+## 3c. `astakos_erase`
+
+Permanently erase an authorized fact from Astakos Memory (`explicit_confirm=true` / `confirm=true` required), purging related FTS, vector, trace, recovery-queue, and embedding-cache state and leaving only a content-free audit tombstone. Does not modify backups or Hermes session history.
+
+- **Arguments**: `fact_id` *(required)*, `confirm` *(required `true`)*, `expected_revision` *(optional)*.
 
 ## 4. `astakos_history`
 
@@ -56,7 +74,7 @@ Move low-importance, stale, non-recalled facts within the caller's authorized sc
 
 ## 7. `astakos_stats`
 
-Return scoped diagnostics: active/superseded/archived/forgotten fact counts, relationship count, and curator telemetry counts (`ok_write`, `blocked_secret`, `timeout`, `quota_exhausted`, etc.). Ordinary callers receive only counts visible to their `AccessContext`.
+Return scoped, zero-PII diagnostics: active/superseded/archived/revoked/forgotten fact counts, relationship count, `secure_delete`, `pending_cleanup`, `curator_recovery` queue/backoff state, curator telemetry counts (`ok_write`, `blocked_secret`, `timeout`, `quota_exhausted`, etc.), and the unified `ecosystem` block (installed/loaded versions, Memory/Bridge/Explorer schema compatibility, native mirror counters, embedding availability, and configuration health). Ordinary callers receive only counts visible to their `AccessContext`.
 
 ## 8. astakos_schedule_reminder
 
