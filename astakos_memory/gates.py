@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from .authz import APPLICABLE_CHANNELS, AccessContext, can_read_fact, normalize_visibility
 from .store import _MULTI_VALUE_TYPES, _is_episode, _structured_equal
 from .text_norm import (
+    extract_comparison_signals,
     extract_strong_ids,
     fold_greek,
     folded_tokens,
@@ -681,7 +682,7 @@ def select_prefetch_facts(
     # Canonical-guarded multilingual deduplication & subsumption across kept facts
     protected_anchor_ids: Set[str] = {str(f.get("_bridge_via")) for f in kept if f.get("_bridge_via")}
     deduped: List[Dict[str, Any]] = []
-    dedup_meta: List[Tuple[Set[str], Set[str], Set[str]]] = []  # (raw_toks, stems, literal_toks)
+    dedup_meta: List[Tuple[Set[str], Set[str], Set[str], bool, frozenset[str]]] = []
     dedup_rejs: List[Tuple[str, str]] = []
     for fact in kept:
         toks = set(folded_tokens(fact.get("content") or ""))
@@ -689,6 +690,9 @@ def select_prefetch_facts(
             continue
         stems = _content_stems(fact.get("content") or "")
         lits = _literal_value_tokens(fact.get("content") or "")
+        cmp_sigs = extract_comparison_signals(fact.get("content") or "")
+        f_neg = bool(cmp_sigs["negated"])
+        f_wk = cmp_sigs["weekdays"]
         f_slot = str(fact.get("slot_key") or "").strip()
         dup_reason: Optional[str] = None
         replace_idx: Optional[int] = None
@@ -696,7 +700,7 @@ def select_prefetch_facts(
         for idx, existing in enumerate(deduped):
             if not _dedup_eligible(fact, existing):
                 continue
-            ex_toks, ex_stems, ex_lits = dedup_meta[idx]
+            ex_toks, ex_stems, ex_lits, ex_neg, ex_wk = dedup_meta[idx]
             ex_slot = str(existing.get("slot_key") or "").strip()
             f_mtype = str(fact.get("memory_type") or "fact").strip().lower()
             ex_mtype = str(existing.get("memory_type") or "fact").strip().lower()
@@ -709,21 +713,23 @@ def select_prefetch_facts(
             ):
                 dup_reason = "dedup_canonical_slot"
                 break
+            if f_neg != ex_neg:
+                continue
             raw_union = max(len(toks | ex_toks), 1)
-            if len(toks & ex_toks) / raw_union >= 0.72 and lits == ex_lits:
+            if len(toks & ex_toks) / raw_union >= 0.72 and lits == ex_lits and f_wk == ex_wk:
                 dup_reason = "dedup_jaccard"
                 break
             if stems and ex_stems:
                 stem_union = max(len(stems | ex_stems), 1)
-                if len(stems & ex_stems) / stem_union >= 0.72 and lits == ex_lits:
+                if len(stems & ex_stems) / stem_union >= 0.72 and lits == ex_lits and f_wk == ex_wk:
                     dup_reason = "dedup_stem_overlap"
                     break
                 inter_len = len(stems & ex_stems)
-                if len(stems) >= 3 and len(ex_stems) > len(stems) and (inter_len / len(stems)) >= 0.90 and lits <= ex_lits:
+                if len(stems) >= 3 and len(ex_stems) > len(stems) and (inter_len / len(stems)) >= 0.90 and lits <= ex_lits and f_wk <= ex_wk:
                     if str(fact["id"]) not in protected_anchor_ids:
                         dup_reason = "dedup_subsumed"
                         break
-                if len(ex_stems) >= 3 and len(stems) > len(ex_stems) and (inter_len / len(ex_stems)) >= 0.90 and ex_lits <= lits:
+                if len(ex_stems) >= 3 and len(stems) > len(ex_stems) and (inter_len / len(ex_stems)) >= 0.90 and ex_lits <= lits and ex_wk <= f_wk:
                     if str(existing["id"]) not in protected_anchor_ids:
                         replace_idx = idx
                         break
@@ -735,10 +741,10 @@ def select_prefetch_facts(
             old_fact = deduped[replace_idx]
             dedup_rejs.append((str(old_fact["id"]), "dedup_subsumed"))
             deduped[replace_idx] = fact
-            dedup_meta[replace_idx] = (toks, stems, lits)
+            dedup_meta[replace_idx] = (toks, stems, lits, f_neg, f_wk)
             continue
         deduped.append(fact)
-        dedup_meta.append((toks, stems, lits))
+        dedup_meta.append((toks, stems, lits, f_neg, f_wk))
 
     if len(deduped) > limit:
         for extra in deduped[limit:]:

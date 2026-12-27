@@ -368,6 +368,34 @@ class TestPhase2ExplainableRecall(unittest.TestCase):
         )
         self.assertEqual(len(kept_prefs), 2)
 
+    def test_polarity_mismatch_never_subsumed_or_deduped(self) -> None:
+        p = self._make_provider(embedder=_DeterministicEmbedder())
+        f_pos = p._store.add_fact(
+            "Ο χρήστης θέλει καφέ.",
+            entity="User",
+            memory_type="preference",
+            ctx=p._ctx,
+            now=self.t0,
+        )
+        f_neg = p._store.add_fact(
+            "Ο χρήστης δεν θέλει ζεστό καφέ το πρωί.",
+            entity="User",
+            memory_type="preference",
+            ctx=p._ctx,
+            now=self.t0 + timedelta(minutes=1),
+        )
+        active = {f["id"]: f for f in p._store.list_active(ctx=p._ctx)}
+        kept, _ = select_prefetch_facts(
+            "Τι προτιμάει ο χρήστης για καφέ;",
+            [
+                {**active[f_pos["id"]], "dense_score": 0.9},
+                {**active[f_neg["id"]], "dense_score": 0.88},
+            ],
+            ctx=p._ctx,
+            verified_session_channel="desktop",
+        )
+        self.assertEqual(len(kept), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
