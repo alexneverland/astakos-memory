@@ -2720,6 +2720,16 @@ class AstakosStore:
                     t_ts = self._fact_latest_ts(t, conn)
                     if t_ts is not None and t_ts > replay_obs_dt:
                         return {"status": "rejected", "reason": "stale_delayed_replay"}
+                    fb_ts_row = conn.execute(
+                        "SELECT last_feedback_at FROM fact_feedback WHERE fact_id = ?",
+                        (t["id"],),
+                    ).fetchone()
+                    if fb_ts_row and str(fb_ts_row[0] or "").strip():
+                        try:
+                            if _expiry_instant(str(fb_ts_row[0])) > replay_obs_dt:
+                                return {"status": "rejected", "reason": "stale_delayed_replay"}
+                        except (ValueError, TypeError, OverflowError):
+                            pass
                 if vstate in {"assistant_inferred", "uncertain"} and t.get("verification_state") in {"user_confirmed", "verified"}:
                     return {"status": "rejected", "reason": "inferred_cannot_overwrite_user_confirmed"}
 
@@ -4066,6 +4076,7 @@ class AstakosStore:
                     "retired_relationships": meta["retired_relationships"],
                 }
 
+            eff_fb_ts = replay_obs_dt.isoformat() if replay_obs_dt is not None else now_iso
             if clean_kind == "helpful":
                 cur_vstate = str(fact.get("verification_state") or "user_confirmed").strip().lower()
                 next_vstate = cur_vstate
@@ -4077,6 +4088,8 @@ class AstakosStore:
                         "UPDATE facts SET verification_state = ?, revision = ?, updated_at = ? WHERE id = ?",
                         (next_vstate, next_rev, now_iso, clean_id),
                     )
+                    if replay_obs_dt is not None:
+                        self._set_fact_chronology(conn, [clean_id], eff_fb_ts)
                 conn.execute(
                     """
                     INSERT INTO fact_feedback (
@@ -4090,7 +4103,7 @@ class AstakosStore:
                         last_feedback_at = excluded.last_feedback_at,
                         last_feedback_by = excluded.last_feedback_by
                     """,
-                    (clean_id, eff_ctx.profile_id, now_iso, eff_ctx.user_id),
+                    (clean_id, eff_ctx.profile_id, eff_fb_ts, eff_ctx.user_id),
                 )
                 self._log(conn, "FEEDBACK_HELPFUL", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=clean_id, slot_key=fact.get("slot_key"), reason=safe_reason, source=source, ts=now_iso)
                 return {"status": "updated", "id": clean_id, "revision": next_rev, "verification_state": next_vstate, "feedback_kind": "helpful"}
@@ -4105,7 +4118,7 @@ class AstakosStore:
                     (eff_until, next_rev, now_iso, clean_id),
                 )
                 self._retire_relationships_for_sources(conn, [clean_id], new_status="archived", now_iso=now_iso)
-                self._set_fact_chronology(conn, [clean_id], None)
+                self._set_fact_chronology(conn, [clean_id], eff_fb_ts if replay_obs_dt is not None else None)
                 if isinstance(self.vector_backend, SqliteVecBackend):
                     self.vector_backend.sync_delete(conn, [clean_id])
                 conn.execute(
@@ -4119,7 +4132,7 @@ class AstakosStore:
                         last_feedback_at = excluded.last_feedback_at,
                         last_feedback_by = excluded.last_feedback_by
                     """,
-                    (clean_id, eff_ctx.profile_id, now_iso, eff_ctx.user_id),
+                    (clean_id, eff_ctx.profile_id, eff_fb_ts, eff_ctx.user_id),
                 )
                 self._log(conn, "FEEDBACK_OUTDATED", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=clean_id, slot_key=fact.get("slot_key"), reason=safe_reason, source=source, ts=now_iso)
                 return {"status": "archived", "id": clean_id, "revision": next_rev, "valid_until": eff_until, "feedback_kind": "outdated"}
@@ -4138,7 +4151,7 @@ class AstakosStore:
                     last_feedback_at = excluded.last_feedback_at,
                     last_feedback_by = excluded.last_feedback_by
                 """,
-                (clean_id, eff_ctx.profile_id, now_iso, eff_ctx.user_id),
+                (clean_id, eff_ctx.profile_id, eff_fb_ts, eff_ctx.user_id),
             )
             fb_row = conn.execute(
                 "SELECT helpful_count, irrelevant_count FROM fact_feedback WHERE fact_id = ?",

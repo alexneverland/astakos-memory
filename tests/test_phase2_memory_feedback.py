@@ -341,7 +341,26 @@ class TestPhase2MemoryFeedbackStoreAndCurator(unittest.TestCase):
                     )
                     self.assertEqual(r["status"], "rejected", msg=kind)
                     self.assertEqual(r["reason"], "stale_delayed_replay", msg=kind)
+                # Delayed replacement feedback must ALSO be blocked by newer helpful feedback
+                r_repl = p._store.record_feedback(
+                    fresh["id"],
+                    "incorrect",
+                    replacement_content="Cedar SSH port is 9999.",
+                    ctx=p._ctx,
+                    now=now + timedelta(hours=3),
+                    replay_observed_at=older_obs,
+                )
+                self.assertEqual(r_repl["status"], "rejected")
+                self.assertEqual(r_repl["reason"], "stale_delayed_replay")
                 self.assertIsNotNone(p._store._active_fact_by_id(fresh["id"], p._ctx, now=now + timedelta(hours=3)))
+
+                # Sequential replay (day-1 helpful then day-2 irrelevant, both replayed on day-10) succeeds
+                seq_f = p._store.add_fact("Harbor DNS TTL is 60s.", entity="Harbor", verification_state="assistant_inferred", ctx=p._ctx, now=now)
+                r_d1 = p._store.record_feedback(seq_f["id"], "helpful", ctx=p._ctx, now=now + timedelta(days=10), replay_observed_at=now + timedelta(days=1))
+                self.assertEqual(r_d1["status"], "updated")
+                r_d2 = p._store.record_feedback(seq_f["id"], "irrelevant", ctx=p._ctx, now=now + timedelta(days=10), replay_observed_at=now + timedelta(days=2))
+                self.assertEqual(r_d2["status"], "recorded")
+                self.assertEqual(r_d2["irrelevant_count"], 1)
             finally:
                 p.shutdown()
 
