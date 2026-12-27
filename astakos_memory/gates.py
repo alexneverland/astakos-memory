@@ -561,6 +561,14 @@ def select_prefetch_facts(
             direct_rejected.append((fact["id"], reason_s))
             continue
 
+        irr_cnt = int(fact.get("_feedback_irrelevant_count") or 0)
+        hlp_cnt = int(fact.get("_feedback_helpful_count") or 0)
+        if exact == 0 and irr_cnt >= 2 and hlp_cnt < irr_cnt:
+            reason_s = "feedback_irrelevant_suppressed"
+            rejected.append((fact["id"], reason_s))
+            direct_rejected.append((fact["id"], reason_s))
+            continue
+
         if trace_collector is not None and hasattr(trace_collector, "add_candidate_signal"):
             for sig in prec_signals:
                 trace_collector.add_candidate_signal(fact["id"], sig)
@@ -665,6 +673,13 @@ def select_prefetch_facts(
             if not (has_attr_or_dom or b_dense >= min_dense or (bf.get("fts_rank") is not None and b_overlap >= 2)):
                 rejected.append((bf["id"], "bridge_no_attribute_or_confidence"))
                 bridge_rejected.append((bf["id"], "bridge_no_attribute_or_confidence"))
+                continue
+
+            b_irr_cnt = int(bf.get("_feedback_irrelevant_count") or 0)
+            b_hlp_cnt = int(bf.get("_feedback_helpful_count") or 0)
+            if int(bf.get("exact_id_hits") or 0) == 0 and b_irr_cnt >= 2 and b_hlp_cnt < b_irr_cnt:
+                rejected.append((bf["id"], "feedback_irrelevant_suppressed"))
+                bridge_rejected.append((bf["id"], "feedback_irrelevant_suppressed"))
                 continue
 
             anc_id_s = str(anchor["id"])
