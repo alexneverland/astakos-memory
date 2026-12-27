@@ -6253,14 +6253,13 @@ class AstakosStore:
             ).fetchall()
         items = [self._row_to_dict(r) for r in rows]
         if as_of_dt is not None:
-            filtered: List[Dict[str, Any]] = []
-            for r in items:
+            def _row_eff_start(row_obj: Any) -> Optional[datetime]:
                 vf_dt: Optional[datetime] = None
                 cr_dt: Optional[datetime] = None
                 obs_dt: Optional[datetime] = None
-                raw_vf = str(r.get("valid_from") or "").strip()
-                raw_cr = str(r.get("created_at") or "").strip()
-                raw_obs = str(r.get("observed_at") or "").strip()
+                raw_vf = str(row_obj["valid_from"] or "").strip()
+                raw_cr = str(row_obj["created_at"] or "").strip()
+                raw_obs = str(row_obj["observed_at"] or "").strip()
                 if raw_vf:
                     try:
                         vf_dt = _expiry_instant(raw_vf)
@@ -6280,12 +6279,15 @@ class AstakosStore:
                 # pulled earlier by observed_at; only delayed-replay facts (valid_from <= created_at)
                 # fall back to min(valid_from, observed_at).
                 if vf_dt is not None and cr_dt is not None and vf_dt > cr_dt:
-                    eff_start = vf_dt
-                else:
-                    starts = [dt for dt in (vf_dt, obs_dt) if dt is not None]
-                    if not starts:
-                        continue
-                    eff_start = min(starts)
+                    return vf_dt
+                starts = [dt for dt in (vf_dt, obs_dt) if dt is not None]
+                return min(starts) if starts else None
+
+            filtered: List[Dict[str, Any]] = []
+            for r in items:
+                eff_start = _row_eff_start(r)
+                if eff_start is None:
+                    continue
                 vu_raw = str(r.get("valid_until") or "").strip()
                 vu_dt: Optional[datetime] = None
                 if vu_raw:
@@ -6304,12 +6306,37 @@ class AstakosStore:
                                 continue
                 if eff_start <= as_of_dt and (vu_dt is None or as_of_dt < vu_dt):
                     filtered.append(r)
-            matched_ids = {str(r.get("id") or "") for r in filtered}
+            superseded_by_ids_needed: Set[str] = set()
+            for r in filtered:
+                if r.get("superseded_by"):
+                    superseded_by_ids_needed.add(str(r["superseded_by"]))
+                for sid in (r.get("superseded_by_ids") or ()):
+                    if sid:
+                        superseded_by_ids_needed.add(str(sid))
+            active_successor_ids: Set[str] = {
+                str(r.get("id") or "") for r in filtered if r.get("id")
+            }
+            missing_succ_ids = sorted(superseded_by_ids_needed - active_successor_ids)
+            if missing_succ_ids:
+                ph = ",".join("?" for _ in missing_succ_ids)
+                with self._lock:
+                    self._ensure_open()
+                    succ_rows = self._conn.execute(
+                        f"""
+                        SELECT id, valid_from, created_at, observed_at FROM facts
+                        WHERE id IN ({ph}) AND {clause}
+                        """,
+                        (*missing_succ_ids, *params),
+                    ).fetchall()
+                for sr in succ_rows:
+                    s_start = _row_eff_start(sr)
+                    if s_start is not None and s_start <= as_of_dt:
+                        active_successor_ids.add(str(sr["id"]))
             items = [
                 r for r in filtered
                 if not (
-                    (r.get("superseded_by") and str(r["superseded_by"]) in matched_ids)
-                    or any(str(sid) in matched_ids for sid in (r.get("superseded_by_ids") or ()))
+                    (r.get("superseded_by") and str(r["superseded_by"]) in active_successor_ids)
+                    or any(str(sid) in active_successor_ids for sid in (r.get("superseded_by_ids") or ()))
                 )
             ]
         if slot_key:

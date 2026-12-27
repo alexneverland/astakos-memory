@@ -358,6 +358,17 @@ class TestPhase2TemporalStoreAndProvider(unittest.TestCase):
                 res = json.loads(p.handle_tool_call("astakos_history", {"slot_key": "cedar.backup_window", "as_of": "2026-06-01"}))
                 self.assertEqual(res["count"], 1)
                 self.assertIn("03:00", res["history"][0]["content"])
+
+                # Revoking the May replacement must NOT reactivate the April predecessor in June as_of
+                succ_id = res["history"][0]["id"]
+                rev = p._store.revoke_fact(succ_id, ctx=p._ctx, reason="test_revoke")
+                self.assertEqual(rev.get("status"), "revoked")
+                after_revoke = json.loads(p.handle_tool_call("astakos_history", {"slot_key": "cedar.backup_window", "as_of": "2026-06-01"}))
+                self.assertEqual(after_revoke["count"], 0)
+                # April predecessor remains visible prior to the May replacement
+                before_may = json.loads(p.handle_tool_call("astakos_history", {"slot_key": "cedar.backup_window", "as_of": "2026-04-15"}))
+                self.assertEqual(before_may["count"], 1)
+                self.assertIn("01:00", before_may["history"][0]["content"])
             finally:
                 p.shutdown()
 
