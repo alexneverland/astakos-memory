@@ -195,9 +195,14 @@ _RECURRING_EVENT_RE = re.compile(
 _HISTORICAL_QUERY_RE = re.compile(
     r"\b(?:"
     r"αρχικα|παλια|παλιοτερα|πριν|τοτε|περσι|περυσι|προηγουμεν\w*|τι\s+ηταν|"
-    r"formerly|previously|originally|used\s+to|last\s+year|"
+    r"formerly|previously|originally|last\s+year|"
     r"prin|palia|paliotera|arxika|persi|perusi|proigoumen\w*|ti\s+itan"
-    r")\b|\bback\s+in\s+(?:19|20)\d{2}\b"
+    r")\b"
+    r"|(?<!\bis\s)(?<!\bare\s)(?<!\bam\s)(?<!\bbe\s)(?<!\bbeen\s)(?<!\bbeing\s)"
+    r"(?<!\bget\s)(?<!\bgets\s)(?<!\bgetting\s)"
+    r"(?<!\bis\snot\s)(?<!\bare\snot\s)(?<!\bam\snot\s)(?<!\bisn't\s)(?<!\baren't\s)"
+    r"\bused\s+to\b"
+    r"|\bback\s+in\s+(?:19|20)\d{2}\b"
 )
 _AS_OF_CUE_RE = re.compile(r"\bas\s+of\b(?!\s+(?:today|now)\b)")
 _TRANSIENT_STATE = re.compile(

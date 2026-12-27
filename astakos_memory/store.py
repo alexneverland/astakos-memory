@@ -4328,7 +4328,10 @@ class AstakosStore:
             ids = [r["id"] for r in rows]
             if not dry_run and ids:
                 for r in rows:
-                    conn.execute("UPDATE facts SET status = 'archived', updated_at = ? WHERE id = ?", (now_iso, r["id"]))
+                    conn.execute(
+                        "UPDATE facts SET status = 'archived', valid_until = MIN(COALESCE(valid_until, ?), ?), updated_at = ? WHERE id = ?",
+                        (now_iso, now_iso, now_iso, r["id"]),
+                    )
                     self._log(conn, "ARCHIVE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=r["id"], slot_key=r["slot_key"], reason=f"stale>{older_than_days}d,imp={r['importance']:.2f},recalls=0", source="maintenance", ts=now_iso)
                 self._retire_relationships_for_sources(conn, ids, new_status="archived", now_iso=now_iso)
                 self._set_fact_chronology(conn, ids, None)
@@ -5412,14 +5415,13 @@ class AstakosStore:
         if not rows:
             return 0
         vecs = self.embedder.embed_documents([r["content"] for r in rows])
-        now_iso = _utc_now()
 
         def _tx(conn: sqlite3.Connection) -> int:
             for r, vec in zip(rows, vecs):
                 arr = np.asarray(vec, dtype=np.float32)
                 conn.execute(
-                    "UPDATE facts SET embedding = ?, embed_model = ?, updated_at = ? WHERE id = ?",
-                    (arr.tobytes(), self.embedder.model_name, now_iso, r["id"]),
+                    "UPDATE facts SET embedding = ?, embed_model = ? WHERE id = ?",
+                    (arr.tobytes(), self.embedder.model_name, r["id"]),
                 )
             if isinstance(self.vector_backend, SqliteVecBackend):
                 self.vector_backend.ensure_schema(conn, self.embedder.dim, self.embedder.model_name)

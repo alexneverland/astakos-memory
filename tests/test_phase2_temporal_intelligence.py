@@ -138,6 +138,20 @@ class TestPhase2TemporalTextNorm(unittest.TestCase):
         as_of_future = extract_query_temporal_intent("What meeting is scheduled as of 2026-12-20?", now=now)
         self.assertFalse(as_of_future["is_historical"])
         self.assertEqual(as_of_future["target_dates"], [datetime(2026, 12, 20).date()])
+        # Present-passive "used to" must NOT be classified as historical
+        for q in (
+            "Which port is used to connect to Cedar?",
+            "What tool is used to deploy Cedar?",
+            "Which flag is not used to start Cedar?",
+            "How can this key be used to sign tokens?",
+        ):
+            self.assertFalse(extract_query_temporal_intent(q, now=now)["is_historical"], msg=q)
+        # Past-habit "used to" MUST remain historical
+        for q in (
+            "What port did Cedar used to use?",
+            "Cedar used to run on port 2201?",
+        ):
+            self.assertTrue(extract_query_temporal_intent(q, now=now)["is_historical"], msg=q)
 
 
 class TestPhase2TemporalStoreAndProvider(unittest.TestCase):
@@ -291,9 +305,13 @@ class TestPhase2TemporalStoreAndProvider(unittest.TestCase):
                 arch = p._store.archive_stale_facts(older_than_days=30, max_importance=0.5, ctx=p._ctx, now=archived_at)
                 self.assertEqual(arch["archived_count"], 1)
 
+                # Reindexing after archival must NOT shift valid_until or updated_at
+                p._store.reindex()
+
                 before = json.loads(p.handle_tool_call("astakos_history", {"query": "Harbor cluster", "as_of": "2026-05-01"}))
                 self.assertEqual(before["count"], 1)
                 self.assertEqual(before["history"][0]["status_as_of"], "active")
+                self.assertEqual(before["history"][0]["valid_until"], archived_at.isoformat())
 
                 after = json.loads(p.handle_tool_call("astakos_history", {"query": "Harbor cluster", "as_of": "2026-07-01"}))
                 self.assertEqual(after["count"], 0)
@@ -340,6 +358,8 @@ class TestPhase2TemporalStoreAndProvider(unittest.TestCase):
                 self.assertIn("2203", out_today)
                 out_future = p.prefetch("What meeting with Cedar is scheduled as of 2026-12-20?", session_id=p._ctx.session_id)
                 self.assertIn("2026-12-20", out_future)
+                out_passive = p.prefetch("Which port is used to connect to Cedar?", session_id=p._ctx.session_id)
+                self.assertIn("2203", out_passive)
             finally:
                 p.shutdown()
 
