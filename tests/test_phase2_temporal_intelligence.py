@@ -121,6 +121,20 @@ class TestPhase2TemporalTextNorm(unittest.TestCase):
         self.assertEqual(dt_full.astimezone(timezone.utc), datetime(2026, 6, 15, 11, 30, tzinfo=timezone.utc))
         self.assertIsNone(parse_as_of_instant("not-a-date", tz=ATHENS_TZ))
         self.assertIsNone(parse_as_of_instant("2026-02-30", tz=ATHENS_TZ))
+        # DST-aware host_local_time matches naive datetime.astimezone() for the target date
+        summer_expected = datetime(2026, 6, 15, 23, 59, 59, 999999).astimezone(timezone.utc)
+        winter_expected = datetime(2026, 12, 15, 23, 59, 59, 999999).astimezone(timezone.utc)
+        self.assertEqual(parse_as_of_instant("2026-06-15", tz=None, host_local_time=True), summer_expected)
+        self.assertEqual(parse_as_of_instant("2026-12-15", tz=None, host_local_time=True), winter_expected)
+        # Rule-aware ZoneInfo resolves summer EEST (+03:00 -> 20:59:59Z) and winter EET (+02:00 -> 21:59:59Z)
+        self.assertEqual(
+            parse_as_of_instant("2026-06-15", tz=ATHENS_TZ),
+            datetime(2026, 6, 15, 20, 59, 59, 999999, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            parse_as_of_instant("2026-12-15", tz=ATHENS_TZ),
+            datetime(2026, 12, 15, 21, 59, 59, 999999, tzinfo=timezone.utc),
+        )
 
     def test_query_temporal_intent(self) -> None:
         now = datetime(2026, 12, 15, 10, 0, tzinfo=ATHENS_TZ)

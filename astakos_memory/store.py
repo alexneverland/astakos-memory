@@ -6223,6 +6223,7 @@ class AstakosStore:
         restrict_channel: bool = True,
         as_of: Optional[str] = None,
         now: Optional[datetime] = None,
+        host_local_time: bool = False,
     ) -> List[Dict[str, Any]]:
         """Return scoped history (optionally filtered point-in-time via as_of).
 
@@ -6231,8 +6232,10 @@ class AstakosStore:
         eff_ctx = ctx or self._ctx(session_id=session_id)
         as_of_dt: Optional[datetime] = None
         if as_of is not None and str(as_of).strip():
-            eff_tz = now.tzinfo if (now is not None and now.tzinfo is not None) else timezone.utc
-            as_of_dt = parse_as_of_instant(str(as_of), tz=eff_tz)
+            eff_tz = None if (host_local_time and now is None) else (
+                now.tzinfo if (now is not None and now.tzinfo is not None) else timezone.utc
+            )
+            as_of_dt = parse_as_of_instant(str(as_of), tz=eff_tz, host_local_time=host_local_time)
             if as_of_dt is None:
                 raise ValueError("invalid_as_of")
         read_filter = sql_retrieval_filter if restrict_channel else sql_read_filter

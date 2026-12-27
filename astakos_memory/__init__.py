@@ -2775,7 +2775,12 @@ class AstakosMemoryProvider(MemoryProvider):
             if raw_as_of is not None and str(raw_as_of).strip():
                 if not isinstance(raw_as_of, str):
                     return json.dumps({"status": "rejected", "reason": "invalid_as_of"}, ensure_ascii=False)
-                parsed_as_of = parse_as_of_instant(raw_as_of, tz=read_now.tzinfo)
+                use_host_tz = self._clock is None
+                parsed_as_of = parse_as_of_instant(
+                    raw_as_of,
+                    tz=(None if use_host_tz else read_now.tzinfo),
+                    host_local_time=use_host_tz,
+                )
                 if parsed_as_of is None:
                     return json.dumps({"status": "rejected", "reason": "invalid_as_of"}, ensure_ascii=False)
                 as_of_iso = parsed_as_of.isoformat()

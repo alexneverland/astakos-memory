@@ -248,10 +248,11 @@ def extract_all_dates(text: str, *, now: Optional[datetime] = None) -> List[date
     return sorted(found)
 
 
-def parse_as_of_instant(value: Any, *, tz: Any = None) -> Optional[datetime]:
+def parse_as_of_instant(value: Any, *, tz: Any = None, host_local_time: bool = False) -> Optional[datetime]:
     """Parse an ISO datetime or date-only (YYYY-MM-DD, DD.MM.YYYY, DD/MM/YYYY) into a UTC datetime.
 
-    Date-only inputs resolve to end-of-day (23:59:59.999999) in ``tz`` (default UTC) so all changes
+    Date-only inputs resolve to end-of-day (23:59:59.999999) in ``tz`` (or the host's DST-aware local
+    timezone for that specific date when ``host_local_time=True`` and ``tz is None``) so all changes
     effective on that calendar date are included. Returns None on invalid input.
     """
     if not isinstance(value, str):
@@ -259,12 +260,13 @@ def parse_as_of_instant(value: Any, *, tz: Any = None) -> Optional[datetime]:
     raw = value.strip()
     if not raw:
         return None
-    eff_tz = tz if tz is not None else timezone.utc
+    eff_tz = None if (host_local_time and tz is None) else (tz if tz is not None else timezone.utc)
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|\d{1,2}\.\d{1,2}\.\d{4}", raw):
         d = _parse_single_date_token(raw)
         if d is None:
             return None
-        return datetime.combine(d, time(23, 59, 59, 999999), tzinfo=eff_tz).astimezone(timezone.utc)
+        boundary = datetime.combine(d, time(23, 59, 59, 999999), tzinfo=eff_tz)
+        return boundary.astimezone(timezone.utc)
     iso_candidate = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
     try:
         dt = datetime.fromisoformat(iso_candidate)
