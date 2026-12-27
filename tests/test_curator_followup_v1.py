@@ -18,6 +18,7 @@ from astakos_memory.embedder import HashEmbedder
 from astakos_memory.followup import (
     FOLLOWUP_CATEGORIES,
     FOLLOWUP_CATEGORY_ALIASES,
+    clean_notification_question,
     project_followup_for_shortlist,
     reconcile_followup_patch,
     sanitize_followup_v1,
@@ -112,6 +113,13 @@ class CuratorFollowupV1Tests(unittest.TestCase):
         }
         self.assertEqual(sanitize_followup_v1(envelope), envelope)
         self.assertIsNone(sanitize_followup_v1({**envelope, "check_at": "2026-12-28T08:00:00Z"}))
+
+    def test_notification_question_preserves_local_punctuation(self) -> None:
+        for sample in ("¿Cómo fue la clase?", "كيف كان الدرس؟", "授業はどうでしたか？", "Πώς πήγε το μάθημα;"):
+            self.assertEqual(clean_notification_question(sample), sample)
+        self.assertIsNone(clean_notification_question("¿Cuál es tu API key?"))
+        self.assertIsNone(clean_notification_question("Workshop ended at 9？"))
+        self.assertIsNone(clean_notification_question("¿Cómo fue la clase\n?"))
 
     def test_outcome_checkin_capture_and_cross_channel_resolution(self) -> None:
         now = self._now()

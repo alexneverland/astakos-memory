@@ -183,12 +183,13 @@ def clean_notification_question(value: Any) -> Optional[str]:
     """A bounded display-only question; reuse title hygiene and reject embedded times."""
     if not isinstance(value, str) or not 2 <= len(value) <= 96:
         return None
-    if value[-1] not in "?;\u037e" or any(c.isdigit() for c in value):
+    if value[-1] not in "?;;؟？" or any(c.isdigit() for c in value):
         return None
-    body = clean_notification_title(value[:-1])
+    prefix = "¿" if value.startswith("¿") else ""
+    body = clean_notification_title(value[len(prefix):-1].rstrip(" \u00a0\u202f"))
     if not body:
         return None
-    return body + ("?" if value[-1] == "?" else ";")
+    return prefix + body + (";" if value[-1] == "\u037e" else value[-1])
 
 
 def normalize_followup_responsibility(value: Any) -> str:

@@ -19,6 +19,7 @@ All options have safe defaults and can also be overridden programmatically via `
 | `local_files_only` | `boolean` | `true` | Prevents network downloads at runtime once the ONNX model is cached in `$HERMES_HOME/cache/fastembed`. Set `false` for initial model download. |
 | `use_sqlite_vec` | `boolean` | `false` | Enables optional `sqlite-vec` table sync alongside exact cosine scoring. Keep `false` for best speed (13×–36× faster in benchmarks). |
 | `show_recall_notification` | `boolean` | `false` | Suppress routine recall-count notifications by default; set true to display them. Recall and counters remain active. |
+| `date_order` | `string` | auto | Set `dmy` for day/month/year or `mdy` for month/day/year. Without a setting, slash dates are accepted only when they have one calendar interpretation. ISO `YYYY-MM-DD` always works. Dotted dates retain their day-first format. |
 | `recovery_max_items` | `integer` | `64` | Maximum queued turns retained during transient curator outages (`1–256`). |
 | `recovery_ttl_hours` | `integer` | `72` | Maximum hours a queued outage turn is retained before expiry (`1–168`). |
 | `recovery_max_attempts` | `integer` | `5` | Maximum replay attempts per queued outage turn (`1–10`). |

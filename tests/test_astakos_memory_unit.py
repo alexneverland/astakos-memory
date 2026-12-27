@@ -187,6 +187,7 @@ class AstakosMemoryUnitTests(unittest.TestCase):
                          ("temporary_state", expected))
         self.assertEqual(memory_validity(state, "fact", "2026-12-11T16:00:00+02:00", now=now),
                          ("temporary_state", "2026-12-10T22:00:00+00:00"))
+        self.store.date_order = "dmy"
         event = self.store.add_fact("Η συνάντηση 09/12/2026 ακυρώθηκε.", memory_type="event", now=now)
         self.assertEqual(event["status"], "added")
         self.assertEqual(self.store.list_active(now=now), [])
