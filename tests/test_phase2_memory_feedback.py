@@ -345,6 +345,93 @@ class TestPhase2MemoryFeedbackStoreAndCurator(unittest.TestCase):
             finally:
                 p.shutdown()
 
+    def test_irrelevant_in_one_context_recalled_when_genuinely_relevant_later(self) -> None:
+        now = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as td:
+            p = self._make_provider(td, now)
+            try:
+                f_tennis = p._store.add_fact(
+                    "Owner plays tennis every Saturday morning.",
+                    entity="Owner",
+                    memory_type="fact",
+                    ctx=p._ctx,
+                    now=now,
+                )
+                p._store.add_fact("Cedar SSH port is 2222.", entity="Cedar", attribute="port", ctx=p._ctx, now=now)
+                p._store.record_feedback(f_tennis["id"], "irrelevant", ctx=p._ctx, now=now)
+                p._store.record_feedback(f_tennis["id"], "irrelevant", ctx=p._ctx, now=now)
+
+                # Suppressed for unrelated/competing query
+                out_other = p.prefetch("What SSH port does Cedar use?", session_id=p._ctx.session_id)
+                self.assertNotIn("tennis", out_other.lower())
+
+                # Recalled cleanly when owner later asks directly about tennis
+                out_direct = p.prefetch("Owner plays tennis every Saturday morning?", session_id=p._ctx.session_id)
+                self.assertIn("tennis", out_direct.lower())
+            finally:
+                p.shutdown()
+
+    def test_fact_feedback_additive_schema_v3_backup_restore_and_privacy_deletion(self) -> None:
+        now = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            db_path = home / "astakos_memory" / "astakos_memory.db"
+            backup_path = home / "backup.db"
+            p = self._make_provider(td, now)
+            try:
+                f_rev = p._store.add_fact("Alpha backup schedule on Monday.", entity="Alpha", ctx=p._ctx, now=now)
+                f_fgt = p._store.add_fact("Bravo firewall rule on Tuesday.", entity="Bravo", ctx=p._ctx, now=now - timedelta(days=40))
+                f_ers = p._store.add_fact("Charlie DNS zone on Wednesday.", entity="Charlie", ctx=p._ctx, now=now)
+                f_prg = p._store.add_fact("Delta monitor alert on Thursday.", entity="Delta", ctx=p._ctx, now=now - timedelta(days=40))
+                for fx in (f_rev, f_fgt, f_ers, f_prg):
+                    res_fb = p._store.record_feedback(fx["id"], "irrelevant", ctx=p._ctx, now=now)
+                    self.assertEqual(res_fb["status"], "recorded")
+
+                # SQLite backup preserves fact_feedback and schema_version == '3'
+                with p._store._lock, closing(sqlite3.connect(str(backup_path))) as bk_conn:
+                    p._store._conn.backup(bk_conn)
+                with closing(sqlite3.connect(str(backup_path))) as bk_conn:
+                    ver = bk_conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0]
+                    fb_cnt = bk_conn.execute("SELECT COUNT(*) FROM fact_feedback").fetchone()[0]
+                self.assertEqual(ver, "3")
+                self.assertEqual(fb_cnt, 4)
+
+                # Revoke preserves feedback across restore; forget/erase/purge leave 0 rows
+                self.assertEqual(p._store.revoke_fact(f_rev["id"], ctx=p._ctx, now=now)["status"], "revoked")
+                self.assertEqual(p._store.restore_fact(f_rev["id"], ctx=p._ctx, now=now)["status"], "restored")
+                self.assertTrue(p._store.forget_fact(f_fgt["id"], ctx=p._ctx, now=now))
+                self.assertEqual(p._store.erase_fact(f_ers["id"], ctx=p._ctx, explicit_confirm=True, now=now)["status"], "erased")
+                self.assertTrue(p._store.forget_fact(f_prg["id"], ctx=p._ctx, now=now - timedelta(days=35)))
+                purge_res = p._store.purge_forgotten_facts(ctx=p._ctx, older_than_days=30, explicit_confirm=True, now=now)
+                self.assertEqual(purge_res["purged_count"], 1)
+
+                with p._store._lock:
+                    rem = [r[0] for r in p._store._conn.execute("SELECT fact_id FROM fact_feedback").fetchall()]
+                self.assertEqual(rem, [f_rev["id"]])
+            finally:
+                p.shutdown()
+
+            # Simulate pre-2.3 schema_version == '3' DB without fact_feedback -> additive creation on reopen
+            with closing(sqlite3.connect(str(db_path))) as conn:
+                conn.execute("DROP TABLE fact_feedback")
+                conn.execute("COMMIT" if conn.in_transaction else "SELECT 1")
+                ver_before = conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0]
+                self.assertEqual(ver_before, "3")
+
+            p2 = self._make_provider(td, now)
+            try:
+                with p2._store._lock:
+                    tbl = p2._store._conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fact_feedback'"
+                    ).fetchone()
+                    ver_after = p2._store._conn.execute(
+                        "SELECT value FROM schema_meta WHERE key='schema_version'"
+                    ).fetchone()[0]
+                self.assertIsNotNone(tbl)
+                self.assertEqual(ver_after, "3")
+            finally:
+                p2.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

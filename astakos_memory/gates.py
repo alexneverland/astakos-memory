@@ -563,7 +563,8 @@ def select_prefetch_facts(
 
         irr_cnt = int(fact.get("_feedback_irrelevant_count") or 0)
         hlp_cnt = int(fact.get("_feedback_helpful_count") or 0)
-        if exact == 0 and irr_cnt >= 2 and hlp_cnt < irr_cnt:
+        has_clean_kept = any(int(k.get("_feedback_irrelevant_count") or 0) == 0 for k in kept)
+        if exact == 0 and irr_cnt >= 2 and hlp_cnt < irr_cnt and (dense < 0.65 or has_clean_kept):
             reason_s = "feedback_irrelevant_suppressed"
             rejected.append((fact["id"], reason_s))
             direct_rejected.append((fact["id"], reason_s))

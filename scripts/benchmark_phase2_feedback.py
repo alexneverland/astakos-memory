@@ -249,6 +249,37 @@ def build_cases() -> List[Dict[str, Any]]:
         finally:
             p.shutdown()
 
+    def _irrelevant_recalled_when_direct(home: Path, dt: datetime) -> Dict[str, Any]:
+        p = _make_provider(home, embedder_ref[0], clock_dt=dt)
+        try:
+            f_tennis = p._store.add_fact(
+                "Owner plays tennis every Saturday morning.",
+                entity="Owner",
+                memory_type="fact",
+                ctx=p._ctx,
+                now=dt,
+            )
+            p._store.add_fact(
+                "Cedar SSH port is 2222.",
+                entity="Cedar",
+                attribute="port",
+                ctx=p._ctx,
+                now=dt,
+            )
+            fn = getattr(p._store, "record_feedback", None)
+            if fn is None:
+                return {"ok": False, "reason": "record_feedback_missing"}
+            fn(f_tennis["id"], "irrelevant", ctx=p._ctx, now=dt)
+            fn(f_tennis["id"], "irrelevant", ctx=p._ctx, now=dt)
+            p.on_turn_start(1, "What SSH port does Cedar use?", session_id=p._ctx.session_id, author_id="owner-fb", platform="desktop")
+            out_unrelated = p.prefetch("What SSH port does Cedar use?", session_id=p._ctx.session_id)
+            p.on_turn_start(2, "When do I play tennis every Saturday morning?", session_id=p._ctx.session_id, author_id="owner-fb", platform="desktop")
+            out_direct = p.prefetch("When do I play tennis every Saturday morning?", session_id=p._ctx.session_id)
+            ok = ("tennis" not in out_unrelated.lower()) and ("tennis" in out_direct.lower())
+            return {"ok": ok, "suppressed_unrelated": "tennis" not in out_unrelated.lower(), "recalled_direct": "tennis" in out_direct.lower()}
+        finally:
+            p.shutdown()
+
     return [
         {"name": "correction_en_clean_add_to_update", "lang": "en", "category": "correction", "clock_dt": now_dt, "eval_fn": _correction_case("Wrong, Cedar SSH port is actually 2222.", "Cedar gateway SSH port is 2222.", "cedar.ssh_port")},
         {"name": "correction_el_clean_add_to_update", "lang": "el", "category": "correction", "clock_dt": now_dt, "eval_fn": _correction_case("Λάθος, δεν ισχύει. Η θύρα SSH του Cedar είναι 2222.", "Cedar gateway SSH port is 2222.", "cedar.ssh_port")},
@@ -261,6 +292,7 @@ def build_cases() -> List[Dict[str, Any]]:
         {"name": "silence_never_demotes_fact", "lang": "en", "category": "safety", "clock_dt": now_dt, "eval_fn": _silence_preserved},
         {"name": "circular_recall_count_no_boost", "lang": "en", "category": "safety", "clock_dt": now_dt, "eval_fn": _circular_recall_immunity},
         {"name": "bot_and_foreign_feedback_rejected", "lang": "en", "category": "security", "clock_dt": now_dt, "eval_fn": _bot_and_foreign_rejected},
+        {"name": "feedback_irrelevant_recalled_when_directly_relevant", "lang": "en", "category": "context", "clock_dt": now_dt, "eval_fn": _irrelevant_recalled_when_direct},
     ]
 
 
