@@ -38,7 +38,9 @@ from .text_norm import (
     build_phonetic_vocab_from_texts,
     contains_private_marker,
     contains_secret,
+    extract_all_dates,
     extract_comparison_signals,
+    extract_query_temporal_intent,
     extract_strong_ids,
     fold_greek,
     folded_tokens,
@@ -46,6 +48,7 @@ from .text_norm import (
     is_greeklish_query,
     memory_validity,
     normalize_greeklish_query,
+    parse_as_of_instant,
     payload_contains_private_marker,
     payload_contains_secret,
 )
@@ -5714,9 +5717,34 @@ class AstakosStore:
                 trace_collector.add_strategy("exact_id")
         normalized_phrase = f" {' '.join(folded_tokens(norm_query))} " if norm_query != query and not strong_ids else ""
         raw_phrase = f" {' '.join(folded_tokens(query))} " if normalized_phrase else ""
+        raw_t_intent = extract_query_temporal_intent(query, now=now)
+        norm_t_intent = extract_query_temporal_intent(norm_query, now=now) if norm_query != query else raw_t_intent
+        is_hist_query = bool(raw_t_intent["is_historical"] or norm_t_intent["is_historical"])
+        target_dates = set(raw_t_intent["target_dates"]) | set(norm_t_intent["target_dates"])
+        now_tz = now.tzinfo or timezone.utc
         dense_pairs = [(idx, float(dense_scores.get(f["id"], 0.0))) for idx, f in enumerate(active)]
         dense_order = sorted(dense_pairs, key=lambda x: -x[1])
         dense_rank_map = {idx: rk for rk, (idx, _) in enumerate(dense_order)}
+
+        def _fact_dates(f_row: Dict[str, Any]) -> Set[Any]:
+            fd = set(extract_all_dates(f_row.get("content") or ""))
+            vu_raw = str(f_row.get("valid_until") or "").strip()
+            if vu_raw:
+                try:
+                    fd.add((_expiry_instant(vu_raw) - timedelta(seconds=1)).astimezone(now_tz).date())
+                except (ValueError, TypeError, OverflowError):
+                    pass
+            sv = f_row.get("structured_value")
+            fup = sv.get("followup_v1") if isinstance(sv, dict) else None
+            if isinstance(fup, dict):
+                ev = fup.get("event") if isinstance(fup.get("event"), dict) else {}
+                for raw_ts in (ev.get("start_at"), fup.get("start_at"), fup.get("due_at"), fup.get("check_at")):
+                    if not isinstance(raw_ts, str) or not raw_ts.strip():
+                        continue
+                    parsed_dt = parse_as_of_instant(raw_ts, tz=now_tz)
+                    if parsed_dt is not None:
+                        fd.add(parsed_dt.astimezone(now_tz).date())
+            return fd
 
         scored: List[Dict[str, Any]] = []
         for idx, fact in enumerate(active):
@@ -5739,6 +5767,10 @@ class AstakosStore:
                     if entity_phrase in normalized_phrase and entity_phrase not in raw_phrase:
                         score += 0.20
                         fact["_greeklish_entity_boost"] = True
+            if target_dates and not is_hist_query:
+                if _fact_dates(fact) & target_dates:
+                    score += 0.15
+                    fact["_temporal_match"] = True
             fact["fts_rank"] = f_rank
             fact["exact_id_hits"] = exact_hits
             fact["score"] = score
@@ -6187,9 +6219,20 @@ class AstakosStore:
         session_id: str = "",
         limit: int = 10,
         restrict_channel: bool = True,
+        as_of: Optional[str] = None,
+        now: Optional[datetime] = None,
     ) -> List[Dict[str, Any]]:
-        """Return scoped history. Only trusted offline migration may omit channel filtering."""
+        """Return scoped history (optionally filtered point-in-time via as_of).
+
+        Only trusted offline migration may omit channel filtering.
+        """
         eff_ctx = ctx or self._ctx(session_id=session_id)
+        as_of_dt: Optional[datetime] = None
+        if as_of is not None and str(as_of).strip():
+            eff_tz = now.tzinfo if (now is not None and now.tzinfo is not None) else timezone.utc
+            as_of_dt = parse_as_of_instant(str(as_of), tz=eff_tz)
+            if as_of_dt is None:
+                raise ValueError("invalid_as_of")
         read_filter = sql_retrieval_filter if restrict_channel else sql_read_filter
         clause, params = read_filter(eff_ctx, alias="")
         with self._lock:
@@ -6204,6 +6247,47 @@ class AstakosStore:
                 params,
             ).fetchall()
         items = [self._row_to_dict(r) for r in rows]
+        if as_of_dt is not None:
+            filtered: List[Dict[str, Any]] = []
+            for r in items:
+                starts: List[datetime] = []
+                for col in ("valid_from", "observed_at"):
+                    raw_s = str(r.get(col) or "").strip()
+                    if not raw_s:
+                        continue
+                    try:
+                        starts.append(_expiry_instant(raw_s))
+                    except (ValueError, TypeError, OverflowError):
+                        continue
+                if not starts:
+                    continue
+                eff_start = min(starts)
+                vu_raw = str(r.get("valid_until") or "").strip()
+                vu_dt: Optional[datetime] = None
+                if vu_raw:
+                    try:
+                        vu_dt = _expiry_instant(vu_raw)
+                    except (ValueError, TypeError, OverflowError):
+                        continue
+                if r.get("status") == "archived":
+                    upd_raw = str(r.get("updated_at") or "").strip()
+                    if upd_raw:
+                        try:
+                            upd_dt = _expiry_instant(upd_raw)
+                            vu_dt = upd_dt if vu_dt is None else min(vu_dt, upd_dt)
+                        except (ValueError, TypeError, OverflowError):
+                            if vu_dt is None:
+                                continue
+                if eff_start <= as_of_dt and (vu_dt is None or as_of_dt < vu_dt):
+                    filtered.append(r)
+            matched_ids = {str(r.get("id") or "") for r in filtered}
+            items = [
+                r for r in filtered
+                if not (
+                    (r.get("superseded_by") and str(r["superseded_by"]) in matched_ids)
+                    or any(str(sid) in matched_ids for sid in (r.get("superseded_by_ids") or ()))
+                )
+            ]
         if slot_key:
             sk_low = slot_key.strip().lower()
             exact = [r for r in items if r["slot_key"].lower() == sk_low]
@@ -6215,14 +6299,28 @@ class AstakosStore:
                 if ent_stems & ({greek_stem(t) for t in folded_tokens(r["entity"])} | {greek_stem(t) for t in folded_tokens(r["content"])})
             ]
         if query:
+            vocab = build_phonetic_vocab_from_texts(
+                [r.get("content") or "" for r in items] + [r.get("entity") or "" for r in items]
+            )
+            norm_q = normalize_greeklish_query(query, vocab)
             q_stems = {greek_stem(t) for t in folded_tokens(query) if len(t) >= 3}
-            q_vec = self.embedder.embed_query(query)
+            if norm_q != query:
+                q_stems |= {greek_stem(t) for t in folded_tokens(norm_q) if len(t) >= 3}
+            q_vecs = [self.embedder.embed_query(query)]
+            if norm_q != query:
+                q_vecs.append(self.embedder.embed_query(norm_q))
             ranked = []
             for r in items:
                 c_stems = {greek_stem(t) for t in folded_tokens(r["content"])}
                 overlap = len(q_stems & c_stems)
                 same_model = str(r.get("embed_model") or "") == self.embedder.model_name
-                cos = float(q_vec @ r["_vec"]) if same_model and r["_vec"] is not None and r["_vec"].shape == q_vec.shape else 0.0
+                if same_model and r["_vec"] is not None:
+                    cos = max(
+                        (float(qv @ r["_vec"]) for qv in q_vecs if r["_vec"].shape == qv.shape),
+                        default=0.0,
+                    )
+                else:
+                    cos = 0.0
                 if overlap > 0 or cos >= 0.40:
                     ranked.append((overlap * 0.25 + cos, r))
             ranked.sort(key=lambda x: -x[0])

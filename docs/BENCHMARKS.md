@@ -64,6 +64,21 @@ Measured with identical synthetic corpora and cached offline `sentence-transform
 | Latency `p50` / `p95` | `33.1 / 58.91 ms` | `33.2 / 64.38 ms` |
 | Rich trace explanation coverage | `0.0` | **`1.0`** |
 
+## 4. Phase 2.2 Temporal Intelligence Benchmark (15 Cases)
+
+Script: [`scripts/benchmark_phase2_temporal.py`](../scripts/benchmark_phase2_temporal.py)
+
+Measured with cached offline `sentence-transformers/paraphrase-multilingual-mpnet-base-v2` (768-dim) embeddings, zero network egress, and zero LLM calls. Covers `as_of` supersession chains (EN, EL dotted `DD.MM.YYYY`, Greeklish), delayed-replay `observed_at`, historical/past-date `prefetch()` abstention, relative day expiry (`μεθαύριο` `+2`, `προχτές` `-2`), recurring events, future-date ranking, preservation of recurring events & `followup_v1`, and owner/channel isolation.
+
+| Metric | `6c9002f` Baseline | Phase 2.2 Candidate |
+| --- | ---: | ---: |
+| Cases passed | `4 / 15` | **`15 / 15`** |
+| Stale / outdated leaks | `11` | **`0`** |
+| Forbidden / private / cross-channel leaks | `0` | **`0`** |
+| Latency `p50` / `p95` | `39.53 / 105.11 ms` | `34.55 / 99.91 ms` |
+
+*(Note: after the baseline run, `future_date_rank_methavrio` event insertion order was reversed so `2026-12-17` could no longer win by tie-break order; the candidate still passed `15/15`.)*
+
 ## Running Benchmarks Yourself
 
 ```bash
@@ -75,4 +90,7 @@ python scripts/benchmark_multilingual.py --allow-download
 
 # Phase 2.1 relevance, context efficiency & explainability benchmark (offline cached MPNet):
 python scripts/benchmark_phase2_recall.py
+
+# Phase 2.2 temporal intelligence benchmark (offline cached MPNet):
+python scripts/benchmark_phase2_temporal.py
 ```

@@ -89,7 +89,9 @@ from .text_norm import (
     contains_private_marker,
     contains_secret,
     fold_greek,
+    is_recurring_event_text,
     memory_validity,
+    parse_as_of_instant,
     payload_contains_private_marker,
     redact_secrets,
     should_skip_prefetch,
@@ -268,11 +270,12 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
     ),
     _schema(
         "astakos_history",
-        "Inspect expired, superseded, archived and active authorized versions of a fact or slot.",
+        "Inspect expired, superseded, archived and active authorized versions of a fact or slot, optionally filtered point-in-time via as_of.",
         {
             "query": _prop("Topic, keywords, or question."),
             "slot_key": _prop("Optional canonical slot_key."),
             "entity": _prop("Optional entity filter."),
+            "as_of": _prop("Optional ISO datetime or date (YYYY-MM-DD, DD.MM.YYYY, DD/MM/YYYY) for point-in-time view."),
             "limit": _prop("Max history entries (default 8).", "integer"),
         },
     ),
@@ -934,15 +937,16 @@ class AstakosMemoryProvider(MemoryProvider):
             else None
         )
 
-        candidates, norm_query = self._store.search_active(query, ctx=tctx, top_k=16, trace_collector=collector)
+        read_now = self._now()
+        candidates, norm_query = self._store.search_active(query, ctx=tctx, top_k=16, now=read_now, trace_collector=collector)
         if not candidates:
             return ""
 
         direct_candidates = candidates
         candidates = self._store.expand_structured_relationships(
-            query, candidates, ctx=tctx, normalized_query=norm_query, trace_collector=collector
+            query, candidates, ctx=tctx, now=read_now, normalized_query=norm_query, trace_collector=collector
         )
-        ents, alias_map = self._store.active_entities_and_aliases(ctx=tctx)
+        ents, alias_map = self._store.active_entities_and_aliases(ctx=tctx, now=read_now)
         selected, _ = select_prefetch_facts(
             query,
             candidates,
@@ -953,17 +957,19 @@ class AstakosMemoryProvider(MemoryProvider):
             alias_map=alias_map,
             limit=5,
             trace_collector=collector,
+            now=read_now,
         )
         related_evidence = False
         relationship_hops = 1 if any(f.get("_bridge_via") for f in selected) else 0
         if not selected:
             anchor_ids = select_bounded_anchors(
                 query, direct_candidates, normalized_query=norm_query,
-                extra_entities=ents, alias_map=alias_map,
+                extra_entities=ents, alias_map=alias_map, now=read_now,
             )
             for hops in (1, 2) if anchor_ids else ():
                 paths = self._store.expand_bounded_relationships(
                     query, direct_candidates, ctx=tctx, anchor_ids=anchor_ids, hops=hops,
+                    now=read_now,
                     normalized_query=norm_query,
                     trace_collector=collector,
                 )
@@ -975,6 +981,7 @@ class AstakosMemoryProvider(MemoryProvider):
                     abstain_on_ambiguity=True,
                     trace_collector=collector,
                     trace_stage=f"bounded_{hops}hop",
+                    now=read_now,
                 )
                 if evidence is None:
                     break
@@ -1000,6 +1007,14 @@ class AstakosMemoryProvider(MemoryProvider):
             tags = [f"imp {imp:.2f}"]
             if f.get("memory_type") == "procedure" and f.get("attribute") == "learned_lesson":
                 tags.append("learned procedure; apply only if context matches")
+            if f.get("memory_type") == "temporary_state":
+                tags.append("temporary")
+            elif f.get("memory_type") == "event" and is_recurring_event_text(str(f.get("content") or "")):
+                tags.append("recurring")
+            obs_day = str(f.get("observed_at") or "")[:10]
+            upd_day = str(f.get("updated_at") or "")[:10]
+            if obs_day and upd_day and obs_day < upd_day:
+                tags.append(f"observed={obs_day}")
             if f.get("valid_until"):
                 tags.append(f"valid_until={f['valid_until']}")
             if f.get("applicable_channel"):
@@ -2516,9 +2531,13 @@ class AstakosMemoryProvider(MemoryProvider):
                     target_fact_hint.get("structured_value"),
                 )
             )
+            write_now = self._now()
+            use_host_tz = self._clock is None
             try:
                 mtype, until = memory_validity(
                     content, mtype, args.get("valid_until"),
+                    now=write_now,
+                    host_local_time=use_host_tz,
                     preserve_fact_type=is_tracked_update or is_tracked_followup_fact(mtype, "", args.get("structured_value")),
                     preserve_pending_lifecycle=is_tracked_update or is_pending_tracked_followup(mtype, "", args.get("structured_value")),
                 )
@@ -2539,6 +2558,8 @@ class AstakosMemoryProvider(MemoryProvider):
                 importance=float(args.get("importance", 0.8)),
                 provenance_source="tool",
                 source="tool",
+                now=write_now,
+                host_local_time=use_host_tz,
             )
             with self._write_lock:
                 if explicit_update:
@@ -2631,7 +2652,8 @@ class AstakosMemoryProvider(MemoryProvider):
                 if _tool_trace_ok
                 else None
             )
-            cands, _ = self._store.search_active(query, ctx=tctx, top_k=max(limit * 2, 10), trace_collector=collector)
+            read_now = self._now()
+            cands, _ = self._store.search_active(query, ctx=tctx, top_k=max(limit * 2, 10), now=read_now, trace_collector=collector)
             picked = cands[:limit]
             if picked:
                 if collector is not None:
@@ -2742,25 +2764,37 @@ class AstakosMemoryProvider(MemoryProvider):
             return json.dumps(res, ensure_ascii=False)
 
         if tool_name == "astakos_history":
+            read_now = self._now()
             h_query, hq_priv = strip_private_blocks(str(args.get("query") or ""))
             h_slot, hs_priv = strip_private_blocks(str(args.get("slot_key") or ""))
             h_ent, he_priv = strip_private_blocks(str(args.get("entity") or ""))
             if (hq_priv or hs_priv or he_priv) and not (h_query.strip() or h_slot.strip() or h_ent.strip()):
                 return json.dumps({"history": [], "count": 0}, ensure_ascii=False)
+            raw_as_of = args.get("as_of")
+            as_of_iso: Optional[str] = None
+            if raw_as_of is not None and str(raw_as_of).strip():
+                if not isinstance(raw_as_of, str):
+                    return json.dumps({"status": "rejected", "reason": "invalid_as_of"}, ensure_ascii=False)
+                parsed_as_of = parse_as_of_instant(raw_as_of, tz=read_now.tzinfo)
+                if parsed_as_of is None:
+                    return json.dumps({"status": "rejected", "reason": "invalid_as_of"}, ensure_ascii=False)
+                as_of_iso = parsed_as_of.isoformat()
             items = self._store.history(
                 ctx=tctx,
                 query=h_query,
                 slot_key=h_slot,
                 entity=h_ent,
                 limit=max(1, min(20, int(args.get("limit", 8)))),
+                as_of=as_of_iso,
+                now=read_now,
             )
-            now_iso = _utc_now()
+            now_iso = _utc_now(read_now)
             out = []
             for r in items:
                 status = r["status"]
                 if status == "active" and not _expiry_is_current(r["valid_until"], now_iso):
                     status = "expired"
-                out.append({
+                entry = {
                     "id": r["id"],
                     "revision": r.get("revision", 1),
                     "status": status,
@@ -2774,8 +2808,14 @@ class AstakosMemoryProvider(MemoryProvider):
                     "merged_from": r.get("merged_from", []),
                     "valid_from": r["valid_from"],
                     "valid_until": r["valid_until"],
-                })
-            payload = json.dumps({"history": out, "count": len(out)}, ensure_ascii=False)
+                }
+                if as_of_iso is not None:
+                    entry["status_as_of"] = "active"
+                out.append(entry)
+            resp: Dict[str, Any] = {"history": out, "count": len(out)}
+            if as_of_iso is not None:
+                resp["as_of"] = as_of_iso
+            payload = json.dumps(resp, ensure_ascii=False)
             if slot is not None and slot.ctx.session_id == tctx.session_id:
                 if "astakos_history" not in slot.memory_read_tools_used:
                     slot.memory_read_tools_used.append("astakos_history")
