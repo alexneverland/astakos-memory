@@ -4,6 +4,15 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-rc.11] - 2026-12-27
+
+Portable temporal date handling and locale-aware check-in questions, paired with Astakos Follow-up Bridge `v0.1.0-rc.7` and Explorer `v1.0.0-rc.2`. Schema v3 retained, no new dependencies or extra LLM calls.
+
+- Support explicit profile `date_order` (`dmy` or `mdy`) for slash dates in temporal recall, `astakos_history`, date-driven writes, and content-date ranking (PR #55).
+- Abstain on ambiguous slash dates across prefetch precision checks (`ambiguous_date_abstained_in_prefetch`, mapped in recall traces), 1-hop bridges, bounded traversal, and `as_of` history queries when no date order is configured (PR #55).
+- Mark ambiguous slash dates whose candidate interpretations are all strictly in the past as historical while keeping resolved date lists empty (PR #55).
+- Accept common localized question punctuation (including Greek, Arabic, full-width, and Spanish opening question marks) in display-only `notification_question` fields (PR #55).
+
 ## [0.2.0-rc.10] - 2026-12-27
 
 Phase 3.1 natural outcome check-ins, paired with Astakos Follow-up Bridge `v0.1.0-rc.6` and Explorer `v1.0.0-rc.2`. Schema v3 retained, no new dependencies or extra LLM calls.
