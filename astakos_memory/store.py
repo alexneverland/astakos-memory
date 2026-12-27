@@ -38,7 +38,9 @@ from .text_norm import (
     build_phonetic_vocab_from_texts,
     contains_private_marker,
     contains_secret,
+    extract_all_dates,
     extract_comparison_signals,
+    extract_query_temporal_intent,
     extract_strong_ids,
     fold_greek,
     folded_tokens,
@@ -46,6 +48,7 @@ from .text_norm import (
     is_greeklish_query,
     memory_validity,
     normalize_greeklish_query,
+    parse_as_of_instant,
     payload_contains_private_marker,
     payload_contains_secret,
 )
@@ -4325,7 +4328,10 @@ class AstakosStore:
             ids = [r["id"] for r in rows]
             if not dry_run and ids:
                 for r in rows:
-                    conn.execute("UPDATE facts SET status = 'archived', updated_at = ? WHERE id = ?", (now_iso, r["id"]))
+                    conn.execute(
+                        "UPDATE facts SET status = 'archived', valid_until = MIN(COALESCE(valid_until, ?), ?), updated_at = ? WHERE id = ?",
+                        (now_iso, now_iso, now_iso, r["id"]),
+                    )
                     self._log(conn, "ARCHIVE", profile_id=eff_ctx.profile_id, session_id=eff_ctx.session_id, target_id=r["id"], slot_key=r["slot_key"], reason=f"stale>{older_than_days}d,imp={r['importance']:.2f},recalls=0", source="maintenance", ts=now_iso)
                 self._retire_relationships_for_sources(conn, ids, new_status="archived", now_iso=now_iso)
                 self._set_fact_chronology(conn, ids, None)
@@ -5409,14 +5415,13 @@ class AstakosStore:
         if not rows:
             return 0
         vecs = self.embedder.embed_documents([r["content"] for r in rows])
-        now_iso = _utc_now()
 
         def _tx(conn: sqlite3.Connection) -> int:
             for r, vec in zip(rows, vecs):
                 arr = np.asarray(vec, dtype=np.float32)
                 conn.execute(
-                    "UPDATE facts SET embedding = ?, embed_model = ?, updated_at = ? WHERE id = ?",
-                    (arr.tobytes(), self.embedder.model_name, now_iso, r["id"]),
+                    "UPDATE facts SET embedding = ?, embed_model = ? WHERE id = ?",
+                    (arr.tobytes(), self.embedder.model_name, r["id"]),
                 )
             if isinstance(self.vector_backend, SqliteVecBackend):
                 self.vector_backend.ensure_schema(conn, self.embedder.dim, self.embedder.model_name)
@@ -5714,9 +5719,34 @@ class AstakosStore:
                 trace_collector.add_strategy("exact_id")
         normalized_phrase = f" {' '.join(folded_tokens(norm_query))} " if norm_query != query and not strong_ids else ""
         raw_phrase = f" {' '.join(folded_tokens(query))} " if normalized_phrase else ""
+        raw_t_intent = extract_query_temporal_intent(query, now=now)
+        norm_t_intent = extract_query_temporal_intent(norm_query, now=now) if norm_query != query else raw_t_intent
+        is_hist_query = bool(raw_t_intent["is_historical"] or norm_t_intent["is_historical"])
+        target_dates = set(raw_t_intent["target_dates"]) | set(norm_t_intent["target_dates"])
+        now_tz = now.tzinfo or timezone.utc
         dense_pairs = [(idx, float(dense_scores.get(f["id"], 0.0))) for idx, f in enumerate(active)]
         dense_order = sorted(dense_pairs, key=lambda x: -x[1])
         dense_rank_map = {idx: rk for rk, (idx, _) in enumerate(dense_order)}
+
+        def _fact_dates(f_row: Dict[str, Any]) -> Set[Any]:
+            fd = set(extract_all_dates(f_row.get("content") or ""))
+            vu_raw = str(f_row.get("valid_until") or "").strip()
+            if vu_raw:
+                try:
+                    fd.add((_expiry_instant(vu_raw) - timedelta(seconds=1)).astimezone(now_tz).date())
+                except (ValueError, TypeError, OverflowError):
+                    pass
+            sv = f_row.get("structured_value")
+            fup = sv.get("followup_v1") if isinstance(sv, dict) else None
+            if isinstance(fup, dict):
+                ev = fup.get("event") if isinstance(fup.get("event"), dict) else {}
+                for raw_ts in (ev.get("start_at"), fup.get("start_at"), fup.get("due_at"), fup.get("check_at")):
+                    if not isinstance(raw_ts, str) or not raw_ts.strip():
+                        continue
+                    parsed_dt = parse_as_of_instant(raw_ts, tz=now_tz)
+                    if parsed_dt is not None:
+                        fd.add(parsed_dt.astimezone(now_tz).date())
+            return fd
 
         scored: List[Dict[str, Any]] = []
         for idx, fact in enumerate(active):
@@ -5739,6 +5769,10 @@ class AstakosStore:
                     if entity_phrase in normalized_phrase and entity_phrase not in raw_phrase:
                         score += 0.20
                         fact["_greeklish_entity_boost"] = True
+            if target_dates and not is_hist_query:
+                if _fact_dates(fact) & target_dates:
+                    score += 0.15
+                    fact["_temporal_match"] = True
             fact["fts_rank"] = f_rank
             fact["exact_id_hits"] = exact_hits
             fact["score"] = score
@@ -6187,9 +6221,23 @@ class AstakosStore:
         session_id: str = "",
         limit: int = 10,
         restrict_channel: bool = True,
+        as_of: Optional[str] = None,
+        now: Optional[datetime] = None,
+        host_local_time: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Return scoped history. Only trusted offline migration may omit channel filtering."""
+        """Return scoped history (optionally filtered point-in-time via as_of).
+
+        Only trusted offline migration may omit channel filtering.
+        """
         eff_ctx = ctx or self._ctx(session_id=session_id)
+        as_of_dt: Optional[datetime] = None
+        if as_of is not None and str(as_of).strip():
+            eff_tz = None if (host_local_time and now is None) else (
+                now.tzinfo if (now is not None and now.tzinfo is not None) else timezone.utc
+            )
+            as_of_dt = parse_as_of_instant(str(as_of), tz=eff_tz, host_local_time=host_local_time)
+            if as_of_dt is None:
+                raise ValueError("invalid_as_of")
         read_filter = sql_retrieval_filter if restrict_channel else sql_read_filter
         clause, params = read_filter(eff_ctx, alias="")
         with self._lock:
@@ -6204,6 +6252,93 @@ class AstakosStore:
                 params,
             ).fetchall()
         items = [self._row_to_dict(r) for r in rows]
+        if as_of_dt is not None:
+            def _row_eff_start(row_obj: Any) -> Optional[datetime]:
+                vf_dt: Optional[datetime] = None
+                cr_dt: Optional[datetime] = None
+                obs_dt: Optional[datetime] = None
+                raw_vf = str(row_obj["valid_from"] or "").strip()
+                raw_cr = str(row_obj["created_at"] or "").strip()
+                raw_obs = str(row_obj["observed_at"] or "").strip()
+                if raw_vf:
+                    try:
+                        vf_dt = _expiry_instant(raw_vf)
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+                if raw_cr:
+                    try:
+                        cr_dt = _expiry_instant(raw_cr)
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+                if raw_obs:
+                    try:
+                        obs_dt = _expiry_instant(raw_obs)
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+                # An explicitly future-starting fact (valid_from > created_at) must NOT be
+                # pulled earlier by observed_at; only delayed-replay facts (valid_from <= created_at)
+                # fall back to min(valid_from, observed_at).
+                if vf_dt is not None and cr_dt is not None and vf_dt > cr_dt:
+                    return vf_dt
+                starts = [dt for dt in (vf_dt, obs_dt) if dt is not None]
+                return min(starts) if starts else None
+
+            filtered: List[Dict[str, Any]] = []
+            for r in items:
+                eff_start = _row_eff_start(r)
+                if eff_start is None:
+                    continue
+                vu_raw = str(r.get("valid_until") or "").strip()
+                vu_dt: Optional[datetime] = None
+                if vu_raw:
+                    try:
+                        vu_dt = _expiry_instant(vu_raw)
+                    except (ValueError, TypeError, OverflowError):
+                        continue
+                if r.get("status") == "archived":
+                    upd_raw = str(r.get("updated_at") or "").strip()
+                    if upd_raw:
+                        try:
+                            upd_dt = _expiry_instant(upd_raw)
+                            vu_dt = upd_dt if vu_dt is None else min(vu_dt, upd_dt)
+                        except (ValueError, TypeError, OverflowError):
+                            if vu_dt is None:
+                                continue
+                if eff_start <= as_of_dt and (vu_dt is None or as_of_dt < vu_dt):
+                    filtered.append(r)
+            superseded_by_ids_needed: Set[str] = set()
+            for r in filtered:
+                if r.get("superseded_by"):
+                    superseded_by_ids_needed.add(str(r["superseded_by"]))
+                for sid in (r.get("superseded_by_ids") or ()):
+                    if sid:
+                        superseded_by_ids_needed.add(str(sid))
+            active_successor_ids: Set[str] = {
+                str(r.get("id") or "") for r in filtered if r.get("id")
+            }
+            missing_succ_ids = sorted(superseded_by_ids_needed - active_successor_ids)
+            if missing_succ_ids:
+                ph = ",".join("?" for _ in missing_succ_ids)
+                with self._lock:
+                    self._ensure_open()
+                    succ_rows = self._conn.execute(
+                        f"""
+                        SELECT id, valid_from, created_at, observed_at FROM facts
+                        WHERE id IN ({ph}) AND {clause}
+                        """,
+                        (*missing_succ_ids, *params),
+                    ).fetchall()
+                for sr in succ_rows:
+                    s_start = _row_eff_start(sr)
+                    if s_start is not None and s_start <= as_of_dt:
+                        active_successor_ids.add(str(sr["id"]))
+            items = [
+                r for r in filtered
+                if not (
+                    (r.get("superseded_by") and str(r["superseded_by"]) in active_successor_ids)
+                    or any(str(sid) in active_successor_ids for sid in (r.get("superseded_by_ids") or ()))
+                )
+            ]
         if slot_key:
             sk_low = slot_key.strip().lower()
             exact = [r for r in items if r["slot_key"].lower() == sk_low]
@@ -6215,14 +6350,28 @@ class AstakosStore:
                 if ent_stems & ({greek_stem(t) for t in folded_tokens(r["entity"])} | {greek_stem(t) for t in folded_tokens(r["content"])})
             ]
         if query:
+            vocab = build_phonetic_vocab_from_texts(
+                [r.get("content") or "" for r in items] + [r.get("entity") or "" for r in items]
+            )
+            norm_q = normalize_greeklish_query(query, vocab)
             q_stems = {greek_stem(t) for t in folded_tokens(query) if len(t) >= 3}
-            q_vec = self.embedder.embed_query(query)
+            if norm_q != query:
+                q_stems |= {greek_stem(t) for t in folded_tokens(norm_q) if len(t) >= 3}
+            q_vecs = [self.embedder.embed_query(query)]
+            if norm_q != query:
+                q_vecs.append(self.embedder.embed_query(norm_q))
             ranked = []
             for r in items:
                 c_stems = {greek_stem(t) for t in folded_tokens(r["content"])}
                 overlap = len(q_stems & c_stems)
                 same_model = str(r.get("embed_model") or "") == self.embedder.model_name
-                cos = float(q_vec @ r["_vec"]) if same_model and r["_vec"] is not None and r["_vec"].shape == q_vec.shape else 0.0
+                if same_model and r["_vec"] is not None:
+                    cos = max(
+                        (float(qv @ r["_vec"]) for qv in q_vecs if r["_vec"].shape == qv.shape),
+                        default=0.0,
+                    )
+                else:
+                    cos = 0.0
                 if overlap > 0 or cos >= 0.40:
                     ranked.append((overlap * 0.25 + cos, r))
             ranked.sort(key=lambda x: -x[0])

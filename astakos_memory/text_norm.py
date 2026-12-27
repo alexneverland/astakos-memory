@@ -175,25 +175,140 @@ _SECRET_FIELD_NAMES = frozenset(map(_normalize_secret_field_name, (
 )))
 
 _DAY_WORDS = (
-    (re.compile(r"\b(?:χτεσ|χθεσ|xtes|xthes|yesterday)\b"), -1),
+    (re.compile(r"\b(?:προχτεσ|προχθεσ|proxtes|proxthes|day before yesterday)\b"), -2),
+    (re.compile(r"(?<!day before )\b(?:χτεσ|χθεσ|xtes|xthes|yesterday)\b"), -1),
     (re.compile(r"\b(?:σημερα|simera|shmera|today)\b"), 0),
-    (re.compile(r"\b(?:αυριο|avrio|aurio|tomorrow)\b"), 1),
+    (re.compile(r"(?<!day after )\b(?:αυριο|avrio|aurio|tomorrow)\b"), 1),
+    (re.compile(r"\b(?:μεθαυριο|methavrio|methaurio|day after tomorrow)\b"), 2),
 )
-_DATE_ANCHOR = re.compile(r"(?<![\w/.-])(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})(?![\w/-]|\.[\w.])")
+_DATE_ANCHOR = re.compile(
+    r"(?<![\w/.-])(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|\d{1,2}\.\d{1,2}\.\d{4})(?![\w/-]|\.[\w.])"
+)
+_RECURRING_EVENT_RE = re.compile(
+    r"\b(?:"
+    r"καθε\s+(?:δευτερα|τριτη|τεταρτη|πεμπτη|παρασκευη|σαββατο|κυριακ\w*|μερα|βδομαδα|εβδομαδα|μηνα|χρονο|πρωι|βραδυ|\d+)|"
+    r"kathe\s+(?:deutera|devtera|triti|tetarti|pempti|paraskevi|paraskeui|savvato|kyriaki|kiriaki|mera|vdomada|evdomada|mina|xrono|prwi|vrady|\d+)|"
+    r"every\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|day|week|month|year|morning|evening|\d+)|"
+    r"weekly|daily|monthly|εβδομαδιαι\w*|καθημεριν\w*|μηνιαι\w*"
+    r")\b"
+)
+_HISTORICAL_QUERY_RE = re.compile(
+    r"\b(?:"
+    r"αρχικα|παλια|παλιοτερα|πριν|τοτε|περσι|περυσι|προηγουμεν\w*|τι\s+ηταν|"
+    r"formerly|previously|originally|last\s+year|"
+    r"prin|palia|paliotera|arxika|persi|perusi|proigoumen\w*|ti\s+itan"
+    r")\b"
+    r"|(?<!\bis\s)(?<!\bare\s)(?<!\bam\s)(?<!\bbe\s)(?<!\bbeen\s)(?<!\bbeing\s)"
+    r"(?<!\bget\s)(?<!\bgets\s)(?<!\bgetting\s)"
+    r"(?<!\bis\snot\s)(?<!\bare\snot\s)(?<!\bam\snot\s)(?<!\bisn't\s)(?<!\baren't\s)"
+    r"\bused\s+to\b"
+    r"|\bback\s+in\s+(?:19|20)\d{2}\b"
+)
+_AS_OF_CUE_RE = re.compile(r"\bas\s+of\b(?!\s+(?:today|now)\b)")
 _TRANSIENT_STATE = re.compile(
-    r"\b(?:στο σπιτι|sto spiti|at home|εκτοσ γραφειου|out of office|offline|"
+    r"\b(?:στο σπιτι|sto spiti|at home|εκτοσ γραφειου|ektos grafeiou|out of office|offline|"
     r"ακυρωθ\w*|cancelled|canceled|ειναι κλειστ\w*|einai kleist\w*|is closed|are closed|"
     r"λειπει|leipei|εφημερευ\w*|on call)\b"
 )
 
 
+def _parse_single_date_token(value: str) -> Optional[date]:
+    try:
+        if "-" in value:
+            dt = date.fromisoformat(value)
+        elif "/" in value:
+            dt = datetime.strptime(value, "%d/%m/%Y").date()
+        else:
+            dt = datetime.strptime(value, "%d.%m.%Y").date()
+    except ValueError:
+        return None
+    if not (1900 <= dt.year <= 2100):
+        return None
+    return dt
+
+
+def is_recurring_event_text(text: str) -> bool:
+    """Return True when text describes a recurring schedule or repeating event."""
+    return bool(_RECURRING_EVENT_RE.search(fold_greek(text or "")))
+
+
+def extract_all_dates(text: str, *, now: Optional[datetime] = None) -> List[date]:
+    """Extract sorted unique valid calendar dates from explicit anchors and optional relative day words."""
+    body = fold_greek(text or "")
+    found: Set[date] = set()
+    for value in _DATE_ANCHOR.findall(body):
+        parsed = _parse_single_date_token(value)
+        if parsed is not None:
+            found.add(parsed)
+    if now is not None:
+        today = now.date()
+        for pattern, offset in _DAY_WORDS:
+            if pattern.search(body):
+                found.add(today + timedelta(days=offset))
+    return sorted(found)
+
+
+def parse_as_of_instant(value: Any, *, tz: Any = None, host_local_time: bool = False) -> Optional[datetime]:
+    """Parse an ISO datetime or date-only (YYYY-MM-DD, DD.MM.YYYY, DD/MM/YYYY) into a UTC datetime.
+
+    Date-only inputs resolve to end-of-day (23:59:59.999999) in ``tz`` (or the host's DST-aware local
+    timezone for that specific date when ``host_local_time=True`` and ``tz is None``) so all changes
+    effective on that calendar date are included. Returns None on invalid input.
+    """
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    eff_tz = None if (host_local_time and tz is None) else (tz if tz is not None else timezone.utc)
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|\d{1,2}\.\d{1,2}\.\d{4}", raw):
+        d = _parse_single_date_token(raw)
+        if d is None:
+            return None
+        boundary = datetime.combine(d, time(23, 59, 59, 999999), tzinfo=eff_tz)
+        return boundary.astimezone(timezone.utc)
+    iso_candidate = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        dt = datetime.fromisoformat(iso_candidate)
+    except ValueError:
+        return None
+    if not (1900 <= dt.year <= 2100):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=eff_tz)
+    return dt.astimezone(timezone.utc)
+
+
+def extract_query_temporal_intent(query: str, *, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Classify whether a query is historical/as-of and extract explicit or relative target dates."""
+    body = fold_greek(query or "")
+    has_hist_cue = bool(_HISTORICAL_QUERY_RE.search(body))
+    has_as_of_cue = bool(_AS_OF_CUE_RE.search(body))
+    explicit_dates = extract_all_dates(body, now=None)
+    all_dates = extract_all_dates(body, now=now)
+    if now is not None:
+        today = now.date()
+        all_explicit_past = bool(explicit_dates) and all(d < today for d in explicit_dates)
+        all_explicit_future_or_today = bool(explicit_dates) and all(d >= today for d in explicit_dates)
+        target_dates = [d for d in all_dates if d >= today]
+        as_of_is_hist = has_as_of_cue and not all_explicit_future_or_today
+    else:
+        all_explicit_past = False
+        target_dates = list(explicit_dates)
+        as_of_is_hist = has_as_of_cue
+    return {
+        "is_historical": bool(has_hist_cue or as_of_is_hist or all_explicit_past),
+        "explicit_dates": explicit_dates,
+        "target_dates": target_dates,
+    }
+
+
 def _memory_day(text: str, today: date) -> Optional[date]:
     dates = set()
     for value in _DATE_ANCHOR.findall(text):
-        try:
-            dates.add(date.fromisoformat(value) if "-" in value else datetime.strptime(value, "%d/%m/%Y").date())
-        except ValueError:
-            continue
+        parsed = _parse_single_date_token(value)
+        if parsed is not None:
+            dates.add(parsed)
     if dates:
         return next(iter(dates)) if len(dates) == 1 else None
     days = {today + timedelta(days=offset) for pattern, offset in _DAY_WORDS if pattern.search(text)}
@@ -221,8 +336,11 @@ def memory_validity(
         is_temporary = True
     if is_temporary and not (preserve_fact_type and memory_type == "fact" and not relation_type.strip()):
         memory_type = "temporary_state"
+    recurring_event = memory_type == "event" and is_recurring_event_text(body)
     inferred_until = None
-    if not preserve_pending_lifecycle and ((day is not None and (is_temporary or memory_type == "event")) or (is_temporary and valid_until is None)):
+    if not preserve_pending_lifecycle and not recurring_event and (
+        (day is not None and (is_temporary or memory_type == "event")) or (is_temporary and valid_until is None)
+    ):
         boundary = datetime.combine((day or local.date()) + timedelta(days=1), time.min, tzinfo=tz)
         inferred_until = boundary.astimezone(timezone.utc)
     explicit = None

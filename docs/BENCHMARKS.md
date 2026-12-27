@@ -64,6 +64,19 @@ Measured with identical synthetic corpora and cached offline `sentence-transform
 | Latency `p50` / `p95` | `33.1 / 58.91 ms` | `33.2 / 64.38 ms` |
 | Rich trace explanation coverage | `0.0` | **`1.0`** |
 
+## 4. Phase 2.2 Temporal Intelligence Benchmark (16 Cases)
+
+Script: [`scripts/benchmark_phase2_temporal.py`](../scripts/benchmark_phase2_temporal.py)
+
+Measured apples-to-apples using identical fixtures and insertion order with cached offline `sentence-transformers/paraphrase-multilingual-mpnet-base-v2` (768-dim) embeddings, zero network egress, and zero LLM calls. Covers `as_of` supersession chains (EN, EL dotted `DD.MM.YYYY`, Greeklish), delayed-replay `observed_at`, explicitly future-starting `valid_from`, historical/past-date `prefetch()` abstention, relative day expiry (`μεθαύριο` `+2`, `προχτές` `-2`), recurring events, future-date ranking, preservation of recurring events & `followup_v1`, and owner/channel isolation.
+
+| Metric | `6c9002f` Baseline | Phase 2.2 Candidate |
+| --- | ---: | ---: |
+| Cases passed | `4 / 16` | **`16 / 16`** |
+| Stale / outdated leaks | `12` | **`0`** |
+| Forbidden / private / cross-channel leaks | `0` | **`0`** |
+| Latency `p50` / `p95` | `50.23 / 182.26 ms` | `54.39 / 155.47 ms` |
+
 ## Running Benchmarks Yourself
 
 ```bash
@@ -75,4 +88,7 @@ python scripts/benchmark_multilingual.py --allow-download
 
 # Phase 2.1 relevance, context efficiency & explainability benchmark (offline cached MPNet):
 python scripts/benchmark_phase2_recall.py
+
+# Phase 2.2 temporal intelligence benchmark (offline cached MPNet):
+python scripts/benchmark_phase2_temporal.py
 ```

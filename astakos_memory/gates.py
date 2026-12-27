@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import re
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from .authz import APPLICABLE_CHANNELS, AccessContext, can_read_fact, normalize_visibility
 from .store import _MULTI_VALUE_TYPES, _is_episode, _structured_equal
 from .text_norm import (
+    _HISTORICAL_QUERY_RE,
     extract_comparison_signals,
+    extract_query_temporal_intent,
     extract_strong_ids,
     fold_greek,
     folded_tokens,
@@ -40,9 +43,15 @@ DEICTIC_CHANNEL_CUE_RE = re.compile(
     r")\b"
 )
 
-HISTORICAL_QUERY_RE = re.compile(
-    r"\b(?:αρχικα|παλια|παλιοτερα|πριν|τοτε|formerly|previously|originally|prin|palia|arxika)\b"
-)
+HISTORICAL_QUERY_RE = _HISTORICAL_QUERY_RE
+
+
+def _is_historical_query(query: str, normalized_query: Optional[str] = None, *, now: Optional[datetime] = None) -> bool:
+    q_ref = normalized_query or query
+    return bool(
+        extract_query_temporal_intent(q_ref, now=now)["is_historical"]
+        or (q_ref != query and extract_query_temporal_intent(query, now=now)["is_historical"])
+    )
 
 _GREEK_PHONETIC_CHANNEL_MAP = {
     "τελεγκραμ": "telegram",
@@ -342,6 +351,7 @@ def _check_precision_with_signals(
     alias_map: Optional[Dict[str, Set[str]]] = None,
     bridge_entity: Optional[str] = None,
     anchor_content_low: str = "",
+    now: Optional[datetime] = None,
 ) -> Tuple[bool, str, List[str]]:
     """Verify exact strong IDs, entity/inflection/alias, requested attribute/domain, and return fired signals."""
     q_ref = normalized_query or normalize_greeklish_query(query)
@@ -376,7 +386,7 @@ def _check_precision_with_signals(
             fired_signals.append("entity_match")
 
     # 3. Historical query abstention in automatic prefetch (explicit history goes through astakos_history)
-    if HISTORICAL_QUERY_RE.search(q_folded):
+    if _is_historical_query(query, q_ref, now=now):
         return False, "historical_query_abstained_in_prefetch", fired_signals
 
     # 4. Requested attribute family check
@@ -413,6 +423,7 @@ def check_precision(
     alias_map: Optional[Dict[str, Set[str]]] = None,
     bridge_entity: Optional[str] = None,
     anchor_content_low: str = "",
+    now: Optional[datetime] = None,
 ) -> Tuple[bool, str]:
     """Verify exact strong IDs, entity/inflection/alias, requested attribute/domain, and historical polarity."""
     ok, reason, _ = _check_precision_with_signals(
@@ -423,6 +434,7 @@ def check_precision(
         alias_map=alias_map,
         bridge_entity=bridge_entity,
         anchor_content_low=anchor_content_low,
+        now=now,
     )
     return ok, reason
 
@@ -489,6 +501,7 @@ def select_prefetch_facts(
     limit: int = 5,
     max_bridge_targets: Optional[int] = None,
     trace_collector: Any = None,
+    now: Optional[datetime] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Tuple[str, str]]]:
     """Authorize, filter channel/precision/confidence + structured 1-hop bridges, and dedup top-5."""
     import time as _time
@@ -528,7 +541,7 @@ def select_prefetch_facts(
             continue
 
         ok_prec, reason_prec, prec_signals = _check_precision_with_signals(
-            query, fact, normalized_query=q_norm, extra_entities=extra_entities, alias_map=alias_map
+            query, fact, normalized_query=q_norm, extra_entities=extra_entities, alias_map=alias_map, now=now
         )
         if not ok_prec:
             reason_s = f"precision:{reason_prec}"
@@ -560,7 +573,7 @@ def select_prefetch_facts(
     has_attr_or_dom = _query_requests_attribute_or_domain(q_folded) or _query_requests_attribute_or_domain(
         " ".join(folded_tokens(query))
     )
-    if bridge_cands and not HISTORICAL_QUERY_RE.search(q_folded):
+    if bridge_cands and not _is_historical_query(query, q_norm, now=now):
         # Rank valid bridges by (rel_confidence + bridge target dense_score)
         ranked_bridges = sorted(
             bridge_cands,
@@ -638,6 +651,7 @@ def select_prefetch_facts(
                 alias_map=alias_map,
                 bridge_entity=bf["_bridge_entity"],
                 anchor_content_low=a_low,
+                now=now,
             )
             if not ok_b_prec:
                 reason_s = f"bridge_precision:{reason_b_prec}"
@@ -800,6 +814,7 @@ def select_bounded_anchors(
     normalized_query: Optional[str] = None,
     extra_entities: Optional[Set[str]] = None,
     alias_map: Optional[Dict[str, Set[str]]] = None,
+    now: Optional[datetime] = None,
 ) -> List[str]:
     """Choose a unique named root before bounded relationship traversal.
 
@@ -807,7 +822,7 @@ def select_bounded_anchors(
     Do not traverse roots that the question did not identify.
     """
     q_norm = normalized_query or normalize_greeklish_query(query)
-    if HISTORICAL_QUERY_RE.search(" ".join(folded_tokens(q_norm))):
+    if _is_historical_query(query, q_norm, now=now):
         return []
     q_ents = _extract_query_entities(q_norm, extra_entities=extra_entities, alias_map=alias_map)
     if not q_ents:
@@ -844,6 +859,7 @@ def select_bounded_facts(
     abstain_on_ambiguity: bool = False,
     trace_collector: Any = None,
     trace_stage: str = "bounded",
+    now: Optional[datetime] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Select one complete, unambiguous evidence chain or abstain.
 
@@ -853,7 +869,7 @@ def select_bounded_facts(
     """
     q_norm = normalized_query or normalize_greeklish_query(query)
     q_folded = " ".join(folded_tokens(q_norm))
-    if HISTORICAL_QUERY_RE.search(q_folded):
+    if _is_historical_query(query, q_norm, now=now):
         return []
     q_ents = _extract_query_entities(q_norm, extra_entities=extra_entities, alias_map=alias_map)
     if not q_ents:
@@ -890,6 +906,7 @@ def select_bounded_facts(
             query, target, normalized_query=q_norm, extra_entities=extra_entities,
             alias_map=alias_map, bridge_entity=path["entity"],
             anchor_content_low=" ".join(f["content"] for f in chain[:-1]),
+            now=now,
         )
         if not ok_prec:
             if trace_collector is not None:

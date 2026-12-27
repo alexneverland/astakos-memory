@@ -54,7 +54,8 @@ Permanently erase an authorized fact from Astakos Memory (`explicit_confirm=true
 
 Inspect version history (`[ΕΝΕΡΓΟ]` active vs `[ΙΣΤΟΡΙΚΟ]` expired, superseded or archived rows) for temporal auditing within the caller's authorized scope and verified transport channel.
 
-- **Arguments**: `query`, `slot_key`, `entity`, `limit` *(1–20, default 8)*.
+- **Arguments**: `query`, `slot_key`, `entity`, `as_of` *(optional ISO datetime or date `YYYY-MM-DD`, `DD.MM.YYYY`, `DD/MM/YYYY` for point-in-time filtering)*, `limit` *(1–20, default 8)*.
+- When `as_of` is supplied, returns only authorized versions active at that instant (`min(valid_from, observed_at) <= as_of < valid_until`), adds top-level `"as_of"` (UTC ISO timestamp) and per-row `"status_as_of": "active"`, and rejects invalid timestamps with `reason: "invalid_as_of"`. Date-only values resolve to end-of-day (`23:59:59.999999`) in the caller's clock timezone.
 - Rows include the `structured_value` for that particular version. Do not use a historical value as current when recall finds no active match.
 
 ## 5. `astakos_merge`

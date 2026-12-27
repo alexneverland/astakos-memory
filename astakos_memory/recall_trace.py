@@ -148,6 +148,7 @@ _ALLOWED_SIGNALS = frozenset({
     "lexical_fts",
     "exact_id",
     "greeklish_entity_boost",
+    "temporal_match",
     "entity_match",
     "attribute_match",
     "domain_match",
@@ -162,6 +163,7 @@ _SIGNAL_SUMMARIES: Dict[str, str] = {
     "lexical_fts": "FTS5 lexical match",
     "exact_id": "exact literal identifier match",
     "greeklish_entity_boost": "Greeklish entity phrase boost",
+    "temporal_match": "explicit or relative future date match",
     "entity_match": "query entity match",
     "attribute_match": "requested attribute match",
     "domain_match": "requested domain match",
@@ -736,6 +738,8 @@ class RecallTraceCollector:
                 signals.append("exact_id")
             if item.get("_greeklish_entity_boost"):
                 signals.append("greeklish_entity_boost")
+            if item.get("_temporal_match"):
+                signals.append("temporal_match")
             if is_bridge:
                 signals.append("bounded_2hop" if int(hop) >= 2 else ("bounded_1hop" if stage_clean == "bounded_1hop" else "relationship_1hop"))
             for extra_sig in self._extra_signals.get(fid, ()):
