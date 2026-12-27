@@ -35,3 +35,7 @@ This field does not confer delivery authorization. Compatible Bridge versions ma
 New curator envelopes carry `responsibility`: `owner` for owner-facing outcomes (including waiting for someone else's reply or a requested owner reminder), `agent` for work the agent must execute or report, and `unknown` when unclear. Missing classification in a new curator ADD (or a new envelope on UPDATE) becomes `unknown`; existing persisted legacy envelopes remain compatible. Invalid explicit values become `unknown`. An ordinary patch preserves explicit responsibility. This field is not execution evidence or authorization.
 
 A scheduled agent action and its conditional failure report belong to the scheduler; neither creates a parallel owner reminder. Read the actual scheduler result to answer execution-status questions. A scheduler success flag alone cannot establish that the real-world action succeeded. No automatic cron-result import, guessed job linkage or historical backfill is performed.
+
+## Outcome check-ins
+
+The existing curator can record a confirmed, meaningful plan with an unknown outcome in a private `followup_v1` fact with category `outcome_checkin`. Use a stable episode key and the owner's language for the optional notification question. Use known `start_at` and `end_at` event boundaries when available. Explicit reminders retain their existing envelope categories and anchors. When the owner confirms the outcome in an authorized channel, the curator updates the same episode and clears its notification question through the existing resolution path.

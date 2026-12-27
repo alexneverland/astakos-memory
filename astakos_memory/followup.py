@@ -25,6 +25,7 @@ FOLLOWUP_CATEGORIES = frozenset({
     "dependency",
     "administrative",
     "recheck",
+    "outcome_checkin",
 })
 
 FOLLOWUP_CATEGORY_ALIASES = {
@@ -222,6 +223,15 @@ def sanitize_followup_v1(
     status = canonical_status(raw_status)
     if not status:
         return None
+    if cat == "outcome_checkin" and status in FOLLOWUP_PENDING:
+        # A natural check-in has event boundaries or no anchors. Explicit
+        # reminders and deadlines continue through their existing categories.
+        if raw.get("requires_preparation") is True or any(
+            raw.get(key) is not None for key in ("check_at", "recheck_at", "due_at", "deadline", "eta", "event")
+        ):
+            return None
+        if any(raw.get(key) is not None and _clean_schedule_str(raw[key]) is None for key in ("start_at", "end_at")):
+            return None
 
     clean: Dict[str, Any] = {"status": status}
     if cat:

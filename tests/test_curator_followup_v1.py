@@ -104,6 +104,66 @@ class CuratorFollowupV1Tests(unittest.TestCase):
             {"category": "reply", "status": "σε_αναμονη", "episode_key": "office_reply_dec", "responsibility": "owner"},
         )
 
+    def test_outcome_checkin_envelope_keeps_event_anchors_without_reminder(self) -> None:
+        envelope = {
+            "category": "outcome_checkin", "status": "pending", "responsibility": "owner",
+            "episode_key": "workshop_outcome", "start_at": "2026-12-28",
+            "notification_title": "Workshop", "notification_question": "How did the workshop go?",
+        }
+        self.assertEqual(sanitize_followup_v1(envelope), envelope)
+        self.assertIsNone(sanitize_followup_v1({**envelope, "check_at": "2026-12-28T08:00:00Z"}))
+
+    def test_outcome_checkin_capture_and_cross_channel_resolution(self) -> None:
+        now = self._now()
+        desktop = replace(self.ctx, session_id="s2", origin_channel="desktop", verified_channel="desktop")
+        for index, (opening, question, closing) in enumerate((
+            ("Έκλεισα το εργαστήριο κεραμικής.", "Πώς πήγε το εργαστήριο κεραμικής;", "Το εργαστήριο κεραμικής πήγε καλά."),
+            ("Ekloisa to mathima fotografias.", "Pos pige to mathima fotografias?", "To mathima fotografias pige kala."),
+            ("I booked the drawing workshop.", "How did the drawing workshop go?", "The drawing workshop went well."),
+        )):
+            with self.subTest(question=question):
+                envelope = {"category": "outcome_checkin", "status": "pending", "responsibility": "owner",
+                            "episode_key": f"workshop_{index}", "notification_question": question}
+                op = {"action": "ADD", "content": opening, "memory_type": "fact",
+                      "slot_key": f"workshop.{index}.outcome", "verification_state": "user_confirmed",
+                      "structured_value": {"followup_v1": envelope}}
+                replies = [op]
+                calls = []
+
+                def judge(*args):
+                    calls.append(args)
+                    return json.dumps({"ops": [replies.pop(0)]})
+
+                curator = AstakosCurator(self.store, llm_fn=judge)
+                added = curator.curate_turn(opening, "Acknowledged.", ctx=self.ctx, now=now, share_owner_channels=True)
+                self.assertEqual(added["ops_applied"], 1, added)
+                fact_id = added["results"][0]["id"]
+                visible = {fact["id"]: fact for fact in self.store.list_active(ctx=desktop, now=now)}
+                self.assertEqual(visible[fact_id]["visibility"], "user_private")
+                self.assertEqual(visible[fact_id]["structured_value"]["followup_v1"]["notification_question"], question)
+                replies.append({**op, "action": "UPDATE", "replaces_id": fact_id, "content": closing,
+                                "structured_value": {"followup_v1": {**envelope, "status": "completed"}}})
+                updated = curator.curate_turn(closing, "Acknowledged.", ctx=desktop, now=now, share_owner_channels=True)
+                self.assertEqual(updated["ops_applied"], 1, updated)
+                active = next(fact for fact in self.store.list_active(ctx=self.ctx, now=now)
+                              if fact["slot_key"] == op["slot_key"])
+                self.assertEqual(active["structured_value"]["followup_v1"]["status"], "completed")
+                self.assertEqual(len(calls), 2)
+
+    def test_outcome_checkin_cannot_widen_owner_scope(self) -> None:
+        op = {"action": "ADD", "content": "I booked a drawing workshop.", "memory_type": "fact",
+              "verification_state": "user_confirmed", "visibility": "global",
+              "structured_value": {"followup_v1": {"category": "outcome_checkin", "status": "pending",
+                                   "responsibility": "owner", "episode_key": "drawing_workshop"}}}
+        curator = AstakosCurator(self.store, llm_fn=lambda *_: json.dumps({"ops": [op]}))
+        global_result = curator.curate_turn(op["content"], "Acknowledged.", ctx=self.ctx, now=self._now())
+        self.assertEqual(global_result["results"][0]["reason"], "checkin_requires_private_scope")
+        op.pop("visibility")
+        session_result = curator.curate_turn(op["content"], "Acknowledged.", ctx=self.ctx, now=self._now(),
+                                             default_scope="session")
+        self.assertEqual(session_result["results"][0]["reason"], "checkin_requires_private_scope")
+        self.assertEqual(self.store.list_active(ctx=self.ctx, now=self._now()), [])
+
     def test_natural_question_stored_in_existing_curator_call(self) -> None:
         envelope = {"responsibility": "owner", "category": "task", "status": "pending", "episode_key": "test-watercolors",
                     "notification_title": "Painting supplies",
