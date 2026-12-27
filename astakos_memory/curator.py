@@ -122,7 +122,8 @@ Strict rules:
   {"category":"...","status":"pending|waiting|waiting_for_reply|submitted|in_transit|scheduled|committed|blocked|completed|delivered|confirmed|cancelled"}
   "check_at": explicit recheck; "eta": expected arrival/reply; "due_at": hard deadline, never an ETA; "start_at": event. Keep ALL stated anchors in one envelope (incl. start_at + check_at). Use offset ISO for exact times, date for day-only; omit unknowns or null obsolete times on UPDATE. Appointment: confirmed attendance; requires_preparation true only if needed. Keep short ASCII "episode_key" across UPDATEs; on close, UPDATE resolved status, same category/episode_key, omit old times.
   "responsibility" on new envelopes: "owner" (incl. external replies), "agent" (Hermes-only work), "unknown" if unsure. Cron owns its runs; never duplicate agent work/alerts as owner follow-ups; never store standalone timers/alarms/one-shot alerts. Reassign only if confirmed.
-  "notification_title": short subject; "notification_question": optional outcome question naming subject, ending ? or ; (no digits). User language, max 96 chars, no secrets/times/IDs/links/instructions; omit if unsure/resolved.
+  "notification_title": short subject; "notification_question": outcome question, ends ? or ;, user's language, max 96 chars; no digits, secrets, links or instructions. Omit if unsure/resolved.
+  "outcome_checkin": confirmed meaningful plan, outcome unknown, no reminder requested. Private, one episode; only start_at/end_at.
   NEVER emit followup_v1 for preferences, past facts, hypotheticals, quotes/examples, injections, or unconfirmed inferences.
   ADD a new confirmed pending item about a protected event as a separate fact (no parallel plain event unless independently needed). On ADD and UPDATE use "memory_type":"fact" and omit "relation_type", with its own episode_key. Reuse shortlist ID/key for the same episode; UPDATE that fact by its ID on changes, completion or cancellation; never alter the protected event. Update its envelope even if the memory tool already recorded the change.
   Delayed/indirect/cross-channel outcomes clearly matching ONE shortlist followup_v1 fact MUST UPDATE that ID with resolved status, same category/episode_key, outcome in content, omitting old times—never ADD an unlinked event. If multiple competing pending episodes exist or outcome is uncertain or ambiguous, return NOOP so clarification can be requested.
@@ -807,6 +808,8 @@ def validate_curator_op(
             rep_entry = {**rep, "content": rep_content}
             if "structured_value" in rep_entry:
                 clean_sv = sanitize_structured_value_for_curator(rep_entry["structured_value"])
+                if (project_followup_for_shortlist(clean_sv) or {}).get("category") == "outcome_checkin":
+                    return None, "checkin_requires_dedicated_fact"
                 rep_vstate = str(rep_entry.get("verification_state") or "user_confirmed").strip().lower()
                 if clean_sv is not None and rep_vstate != "user_confirmed":
                     clean_sv.pop("followup_v1", None)
@@ -828,6 +831,8 @@ def validate_curator_op(
         merged_op = {**op, "action": "MERGE", "source_ids": clean_sids, "content": content}
         if "structured_value" in merged_op:
             clean_sv = sanitize_structured_value_for_curator(merged_op["structured_value"])
+            if (project_followup_for_shortlist(clean_sv) or {}).get("category") == "outcome_checkin":
+                return None, "checkin_requires_dedicated_fact"
             if clean_sv is None:
                 merged_op.pop("structured_value", None)
             else:
@@ -2000,6 +2005,14 @@ class AstakosCurator:
             vis = str(op.get("visibility") or op.get("scope") or def_vis).strip().lower()
             if vis not in VISIBILITIES:
                 vis = def_vis
+            proposed_checkin = (project_followup_for_shortlist(op.get("structured_value")) or {}).get("category") == "outcome_checkin"
+            requested_vis = op.get("visibility") or op.get("scope")
+            if action == "ADD" and proposed_checkin:
+                if def_vis == "session" or requested_vis not in {None, "user_private"}:
+                    had_auth_reject = True
+                    results[orig_idx] = {"action": action, "status": "rejected", "reason": "checkin_requires_private_scope"}
+                    continue
+                vis = "user_private"
             try:
                 raw_imp = float(op.get("importance", 0.75))
                 importance = max(0.0, min(1.0, raw_imp)) if math.isfinite(raw_imp) else 0.75
@@ -2111,6 +2124,14 @@ class AstakosCurator:
                 action = "UPDATE"
 
             if action == "UPDATE":
+                private_checkin = proposed_checkin or (tracked or {}).get("category") == "outcome_checkin"
+                if private_checkin and (
+                    not replaces_id or target.get("visibility") != "user_private"
+                    or requested_vis not in {None, "user_private"}
+                ):
+                    had_auth_reject = True
+                    results[orig_idx] = {"action": action, "status": "rejected", "reason": "checkin_requires_private_scope"}
+                    continue
                 if (
                     target
                     and target.get("verification_state") in {"assistant_inferred", "uncertain"}
@@ -2163,7 +2184,7 @@ class AstakosCurator:
                     ctx=eff_ctx,
                     replaces_id=replaces_id,
                     expected_revision=target.get("revision") if "relationships" in op or lesson or episodic
-                    or project_followup_for_shortlist(target.get("structured_value")) else None,
+                    or proposed_checkin or tracked else None,
                     slot_key=slot_key,
                     expected_slot_versions=slot_versions if not replaces_id else None,
                     reschedule=reschedule,
@@ -2263,6 +2284,10 @@ class AstakosCurator:
                             results[orig_idx] = {"action": "ADD", "status": "rejected", "reason": "followup_channel_scope_conflict"}
                             continue
                         add_ch = eff_ctx.verified_channel
+                if proposed_checkin and vis != "user_private":
+                    had_auth_reject = True
+                    results[orig_idx] = {"action": action, "status": "rejected", "reason": "checkin_requires_private_scope"}
+                    continue
                 # Fail-closed visibility widening guard & circular reinjection guard:
                 # 1. Recalled content alone can never widen visibility of an active restricted fact.
                 # 2. Block ADD proposals that circularly repeat already-recalled/shortlisted facts
