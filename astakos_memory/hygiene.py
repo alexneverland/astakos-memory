@@ -27,12 +27,12 @@ from .text_norm import (
 # screening and sanitization always observe the same normalized text.
 
 _RENDER_DELIMITER_TAG_RE = re.compile(
-    r"<\s*/?\s*(?:memory-context|memory|system|system-note|system-reminder|assistant|developer|instructions|untrusted_[a-z0-9_]+)(?:\s[^>]*)?>",
+    r"<\s*/?\s*(?:memory-context|astakos-shared-memory|memory|system|system-note|system-reminder|assistant|developer|instructions|untrusted_[a-z0-9_]+)(?:\s[^>]*)?>",
     re.IGNORECASE,
 )
 
 _CURATOR_FENCE_TAG_RE = re.compile(
-    r"<\s*/?\s*(?:untrusted_[a-z0-9_]+|memory-context)(?:\s[^>]*)?>",
+    r"<\s*/?\s*(?:untrusted_[a-z0-9_]+|memory-context|astakos-shared-memory)(?:\s[^>]*)?>",
     re.IGNORECASE,
 )
 
@@ -49,6 +49,12 @@ _MEMORY_CONTEXT_BLOCK_RE = re.compile(
 )
 
 _MEMORY_CONTEXT_TAG_RE = re.compile(r"</?\s*memory-context\s*>", re.IGNORECASE)
+
+_SHARED_MEMORY_BLOCK_RE = re.compile(
+    r"(?im)(?:^|\n)[ \t]*<\s*astakos-shared-memory\b[^>]*>[ \t]*\r?\n[\s\S]*?(?:</\s*astakos-shared-memory\s*>|\Z)"
+)
+
+_SHARED_MEMORY_TAG_RE = re.compile(r"</?\s*astakos-shared-memory\b[^>]*>", re.IGNORECASE)
 
 _HERMES_MEMORY_NOTE_RE = re.compile(
     r"\[System note:\s*The following is recalled memory context,\s*NOT new user input\.\s*"
@@ -215,12 +221,26 @@ def strip_injected_memory_blocks(text: str) -> Tuple[str, bool]:
         return block
 
     cleaned = _MEMORY_CONTEXT_BLOCK_RE.sub(_replace_block, cleaned)
+
+    def _replace_shared_block(match: re.Match[str]) -> str:
+        nonlocal changed
+        block = match.group(0)
+        if re.search(r"</\s*astakos-shared-memory\s*>", block, re.IGNORECASE):
+            changed = True
+            return "\n"
+        if "Read-only recalled owner memory data" in block:
+            changed = True
+            return "\n"
+        return block
+
+    cleaned = _SHARED_MEMORY_BLOCK_RE.sub(_replace_shared_block, cleaned)
     note_stripped = _HERMES_MEMORY_NOTE_RE.sub("", cleaned)
     if note_stripped != cleaned:
         changed = True
         cleaned = note_stripped
     if changed:
         cleaned = _MEMORY_CONTEXT_TAG_RE.sub("", cleaned)
+        cleaned = _SHARED_MEMORY_TAG_RE.sub("", cleaned)
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned, changed
 

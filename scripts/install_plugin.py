@@ -13,6 +13,7 @@ PLUGIN_FILES = (
     "__init__.py",
     "authz.py",
     "curator.py",
+    "delegation.py",
     "diagnostics.py",
     "document.py",
     "embedder.py",

@@ -135,9 +135,12 @@ def _bridge_status(home, ctx, evidence, now):
     return output, "available"
 
 
-def search(store, home, ctx, args, now: datetime, *, host_local_time=False):
+def search(store, home, ctx, args, now: datetime, *, host_local_time=False, allow_delegated_readonly: bool = False):
     session_key = ctx.gateway_session_key.split(":", 4)
-    if (not ctx.is_primary_context or not ctx.user_id or ctx.user_id.startswith("bot:") or not ctx.verified_channel
+    ctx_ok = ctx.is_primary_context or (
+        allow_delegated_readonly and (ctx.agent_context or "").strip().lower() == "subagent"
+    )
+    if (not ctx_ok or not ctx.user_id or ctx.user_id.startswith("bot:") or not ctx.verified_channel
             or (ctx.gateway_session_key and (len(session_key) != 5 or session_key[3] != "dm"))):
         return {"status": "rejected", "reason": "verified_owner_required"}, []
     query = args.get("query")
