@@ -1,6 +1,6 @@
 # Memory Tools Reference
 
-The current release exposes twelve runtime tool schemas through Hermes's MemoryProvider. Every tool enforces the active turn's `AccessContext` (trusted profile, user, session, and visibility policies).
+These tools are exposed through Hermes's MemoryProvider. Every tool enforces the active turn's `AccessContext` (trusted profile, user, session, and visibility policies).
 
 ## 1. `astakos_remember`
 
@@ -211,3 +211,13 @@ available. No filesystem access, automatic source analysis, whole-repo
 indexing, or independent verification is performed by Astakos.
 An empty result means no recorded visible matching edge, not proof
 that the code has no such relationship.
+
+## `astakos_search`
+
+Use this on demand to find current and past facts about the same topic together with the status of any follow-ups linked to those facts. The active turn must be a verified owner context.
+
+- Set `query` to a topic and optionally set `limit` from 1 to 8. The default is 5, with a total response cap of 3,000 characters.
+- Set `as_of` to an ISO date or timestamp for point-in-time Memory evidence. Live Bridge states are omitted for this view.
+- Results show a bounded Memory excerpt, evidence ID and revision, lifecycle state, verification state, and observation time. Verified linked follow-ups show their Bridge ID, status and timestamps beside the fact.
+- Document-reported results preserve the document reference, including its version and locator. Use pinned graph lookup for code relationships.
+- An unavailable Bridge source leaves Memory search available. Use Hermes `session_search` separately to search prior messages under Hermes's transcript access and retention rules.

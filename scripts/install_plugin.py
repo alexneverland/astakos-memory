@@ -27,6 +27,7 @@ PLUGIN_FILES = (
     "recovery.py",
     "store.py",
     "text_norm.py",
+    "unified_search.py",
     "vector_backend.py",
     "plugin.yaml",
 )

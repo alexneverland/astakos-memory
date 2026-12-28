@@ -117,6 +117,7 @@ def _norm_channel(raw: Any) -> Optional[str]:
 MEMORY_READ_TOOLS = frozenset({
     "astakos_recall",
     "astakos_history",
+    "astakos_search",
     "astakos_stats",
     "memory",
     "session_search",
@@ -259,6 +260,8 @@ def extract_recalled_items_from_tool_output(
             if not isinstance(content, str) or not content.strip():
                 continue
             raw_status = row.get("status")
+            if name == "astakos_search":
+                raw_status = "active" if row.get("state") == "current" else "historical"
             raw_label = str(row.get("label") or "").strip()
             if isinstance(raw_status, str) and raw_status.strip():
                 status = raw_status.strip().lower()

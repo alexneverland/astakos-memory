@@ -88,6 +88,10 @@ from .vector_backend import NumpyExactCosineBackend, SqliteVecBackend, VectorSea
 
 SCHEMA_VERSION = 3
 NATIVE_MEMORY_PROVENANCE_SOURCE = "hermes_native_memory"
+_NON_CODE_FACT_SQL = (
+    "json_type(CASE WHEN json_valid({column}) THEN {column} ELSE '{{}}' END, "
+    "'$.document_v1.code_edge') IS NULL"
+)
 _SAFE_SCOPE_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _NATIVE_MIRROR_COUNTER_KEYS = (
     "added",
@@ -5775,7 +5779,8 @@ class AstakosStore:
         eff_ctx = ctx or self._ctx(session_id=session_id)
         now_iso = _utc_now(now)
         clause, params = sql_retrieval_filter(eff_ctx, alias="")
-        code_filter = "" if include_code else "AND json_type(CASE WHEN json_valid(structured_value_json) THEN structured_value_json ELSE '{}' END, '$.document_v1.code_edge') IS NULL"
+        if not include_code:
+            clause += " AND " + _NON_CODE_FACT_SQL.format(column="structured_value_json")
         with self._lock:
             self._ensure_open()
             rows = self._conn.execute(
@@ -5783,7 +5788,7 @@ class AstakosStore:
                 SELECT * FROM facts
                 WHERE status = 'active'
                   AND interval_is_current(valid_from, valid_until, ?)
-                  AND {clause} {code_filter}
+                  AND {clause}
                 ORDER BY importance DESC, updated_at DESC
                 """,
                 (now_iso, *params),
@@ -5946,7 +5951,7 @@ class AstakosStore:
                             JOIN facts f ON facts_fts.rowid = f.rowid
                             WHERE facts_fts MATCH ? AND f.status = 'active'
                               AND interval_is_current(f.valid_from, f.valid_until, ?) AND {clause}
-                              AND json_type(CASE WHEN json_valid(f.structured_value_json) THEN f.structured_value_json ELSE '{{}}' END, '$.document_v1.code_edge') IS NULL
+                              AND {_NON_CODE_FACT_SQL.format(column="f.structured_value_json")}
                             ORDER BY rank_score ASC
                             LIMIT 40
                             """,
@@ -6518,6 +6523,8 @@ class AstakosStore:
         as_of: Optional[str] = None,
         now: Optional[datetime] = None,
         host_local_time: bool = False,
+        historical_only: bool = False,
+        include_code: bool = True,
     ) -> List[Dict[str, Any]]:
         """Return scoped history (optionally filtered point-in-time via as_of).
 
@@ -6536,6 +6543,11 @@ class AstakosStore:
                 raise ValueError("invalid_as_of")
         read_filter = sql_retrieval_filter if restrict_channel else sql_read_filter
         clause, params = read_filter(eff_ctx, alias="")
+        if not include_code:
+            clause += " AND " + _NON_CODE_FACT_SQL.format(column="structured_value_json")
+        if historical_only and as_of_dt is None:
+            clause += " AND (status != 'active' OR julianday(valid_until) <= julianday(?))"
+            params = (*params, _utc_now(now))
         with self._lock:
             self._ensure_open()
             rows = self._conn.execute(
@@ -6673,6 +6685,21 @@ class AstakosStore:
             ranked.sort(key=lambda x: -x[0])
             return [r for _, r in ranked[:limit]]
         return items[:limit]
+
+    def revalidate_search_rows(self, rows, *, ctx: AccessContext) -> Set[str]:
+        """Check that returned candidates still have the same authorized revision and state."""
+        expected = {row["id"]: (row["revision"], row["status"], row["updated_at"]) for row in rows}
+        if not expected:
+            return set()
+        clause, params = sql_retrieval_filter(ctx, alias="")
+        placeholders = ",".join("?" for _ in expected)
+        with self._lock:
+            self._ensure_open()
+            found = self._conn.execute(
+                f"SELECT id, revision, status, updated_at FROM facts WHERE id IN ({placeholders}) AND {clause}",
+                (*expected, *params),
+            ).fetchall()
+        return {row[0] for row in found if tuple(row[1:]) == expected[row[0]]}
 
     def curator_log_entries(self, limit: int = 50, *, ctx: Optional[AccessContext] = None) -> List[Dict[str, Any]]:
         eff_ctx = ctx or self._ctx()
