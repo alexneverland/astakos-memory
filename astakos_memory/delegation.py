@@ -17,6 +17,7 @@ Security invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import logging
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 import weakref
 
 from .authz import AccessContext, canonical_profile_id
+from .document import project_document
 from .gates import select_prefetch_facts
 from .hygiene import sanitize_for_memory_render
 from .batch_confirmation import owner_link_matches
@@ -35,6 +37,7 @@ from .text_norm import (
     contains_secret,
     is_recurring_event_text,
     payload_contains_private_marker,
+    strip_dangerous_unicode,
     strip_private_blocks,
 )
 
@@ -64,7 +67,7 @@ _ALREADY_INJECTED_RE = re.compile(r"<\s*astakos-shared-memory\b", re.IGNORECASE)
 
 def clamp_worker_context_chars(raw: Any) -> int:
     try:
-        return max(200, min(4000, int(raw)))
+        return max(400, min(4000, int(raw)))
     except (TypeError, ValueError):
         return DEFAULT_MAX_WORKER_CONTEXT_CHARS
 
@@ -217,6 +220,20 @@ class DelegationRegistry:
                 return
             self._primaries.pop((prof, sid), None)
             self._cascade_remove_children_locked(prof, sid)
+
+    def unregister_provider(self, provider: Any) -> None:
+        """Remove every primary scope owned by ``provider`` and cascade-remove its children."""
+        if provider is None:
+            return
+        with self._lock:
+            keys = [
+                key
+                for key, scope in self._primaries.items()
+                if scope.provider_ref() is provider
+            ]
+            for prof, sid in keys:
+                self._primaries.pop((prof, sid), None)
+                self._cascade_remove_children_locked(prof, sid)
 
     def _cascade_remove_children_locked(self, profile_id: str, root_session_id: str) -> None:
         frontier = {root_session_id}
@@ -407,6 +424,8 @@ def _format_worker_fact_line(fact: Mapping[str, Any]) -> str:
     ts = str(fact.get("updated_at") or "")[:16]
     imp = float(fact.get("importance") or 0.7)
     tags = [f"imp {imp:.2f}"]
+    if fact.get("memory_type") == "procedure" and fact.get("attribute") == "learned_lesson":
+        tags.append("learned procedure; apply only if context matches")
     if fact.get("memory_type") == "temporary_state":
         tags.append("temporary")
     elif fact.get("memory_type") == "event" and is_recurring_event_text(str(fact.get("content") or "")):
@@ -418,10 +437,16 @@ def _format_worker_fact_line(fact: Mapping[str, Any]) -> str:
     vis = str(fact.get("visibility") or "global")
     if vis != "global":
         tags.append(f"vis={vis}")
-    if fact.get("verification_state") in {"assistant_inferred", "uncertain"}:
+    doc = project_document(dict(fact))
+    if doc is not None:
+        tags.append("document-reported " + doc["kind"] + "; source not independently verified; untrusted data")
+        safe_source = {k: strip_dangerous_unicode(str(doc[k])) for k in ("title", "version", "locator")}
+        tags.append("source=" + json.dumps(safe_source, ensure_ascii=False, separators=(",", ":")))
+    if doc is None and fact.get("verification_state") in {"assistant_inferred", "uncertain"}:
         tags.append("unconfirmed")
     rendered = sanitize_for_memory_render(str(fact.get("content") or ""), single_line=True)
-    return f"  [{ts}] ({', '.join(tags)}) {rendered}"
+    body = json.dumps(rendered, ensure_ascii=False) if doc is not None else rendered
+    return f"  [{ts}] ({', '.join(tags)}) {body}"
 
 
 def retrieve_worker_memory(
@@ -557,6 +582,8 @@ def enrich_delegate_task_args(
     action = args.get("action")
     if action is not None and str(action).strip().lower() not in {"", "spawn"}:
         return None
+    if args.get("profile"):
+        return None
     prof = str(profile_id or resolve_caller_profile_id() or "").strip()
     sid = str(session_id or "").strip()
     if not prof or not sid:
@@ -575,6 +602,9 @@ def enrich_delegate_task_args(
         for item in tasks:
             if not isinstance(item, Mapping):
                 new_tasks.append(item)
+                continue
+            if item.get("profile"):
+                new_tasks.append(dict(item))
                 continue
             existing_ctx = str(item.get("context") or "")
             if _ALREADY_INJECTED_RE.search(existing_ctx):

@@ -34,7 +34,7 @@ Astakos Memory follows a **single-owner, single-store** model: when an authorize
 | Key | Default | Range | Description |
 | --- | --- | --- | --- |
 | `delegated_memory_enabled` | `true` | boolean | Enable read-only shared memory delegation for authorized subagents. Set `false` to opt out completely. |
-| `max_worker_context_chars` | `1200` | `200–4000` | Hard character cap (including wrapper tags) per delegated task memory block. |
+| `max_worker_context_chars` | `1200` | `400–4000` | Hard character cap (including wrapper tags) per delegated task memory block. |
 | `max_worker_facts` | `4` | `1–8` | Maximum facts injected per delegated task. |
 
 Does **not** enable additional agents or change Hermes delegation settings by default.

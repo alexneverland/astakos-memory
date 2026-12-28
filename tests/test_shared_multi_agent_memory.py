@@ -21,6 +21,8 @@ from astakos_memory.delegation import (
     MAX_DELEGATION_DEPTH,
     READ_ONLY_WORKER_TOOLS,
     _REGISTRY,
+    clamp_worker_context_chars,
+    enrich_delegate_task_args,
     on_delegation_pre_tool_call,
     on_delegation_subagent_start,
     on_delegation_subagent_stop,
@@ -556,6 +558,89 @@ class SharedMultiAgentMemoryTests(unittest.TestCase):
         off_child = self._make_subagent("c-off", "p-off")
         self.assertIsNone(off_child._store)
         self.assertEqual(off_child.prefetch("omega"), "")
+
+    def test_multiplexed_gateway_session_delegation_and_shutdown_cascade(self) -> None:
+        self._write_owner_links({"telegram": {"tg-actor": "alex"}})
+        gw = self._track(AstakosMemoryProvider())
+        gw.initialize(
+            "init-gw",
+            hermes_home=str(self.home),
+            platform="telegram",
+            gateway_session_key="agent:main:telegram:dm:tg-actor",
+            user_id="",
+            is_multiplexed=True,
+            embedder=self.embedder,
+            local_files_only=True,
+            llm_fn=self._fake_llm,
+        )
+        gw.on_turn_start(
+            1,
+            "check shared memory",
+            session_id="tg-dm-42",
+            author_id="tg-actor",
+            caller_gsk="agent:main:telegram:dm:tg-actor",
+            platform="telegram",
+        )
+        add = json.loads(gw.handle_tool_call("astakos_remember", {
+            "content": "Multiplexed owner uses WireGuard on port 51820",
+            "visibility": "user_private",
+        }))
+        self.assertEqual(add["status"], "added")
+
+        child = self._make_subagent("c-mux-42", "tg-dm-42")
+        self.assertIs(child._store, gw._store)
+        self.assertIn("51820", child.prefetch("WireGuard port"))
+        sr = json.loads(child.handle_tool_call("astakos_search", {"query": "WireGuard"}))
+        self.assertEqual(sr["sources"]["bridge"], "restricted")
+
+        # Parent shutdown must cascade-revoke tg-dm-42 and its child even though init session was init-gw
+        gw.shutdown()
+        self.assertEqual(child.prefetch("WireGuard port"), "")
+        self.assertIsNone(on_delegation_pre_tool_call(
+            tool_name="delegate_task",
+            args={"goal": "WireGuard port"},
+            session_id="tg-dm-42",
+        ))
+
+    def test_document_labeling_bridge_restricted_clamp_and_profile_skip(self) -> None:
+        self.assertEqual(clamp_worker_context_chars(100), 400)
+        parent = self._make_primary("p-doc")
+        doc_add = json.loads(parent.handle_tool_call("astakos_remember", {
+            "content": "Release checklist specifies rotating staging keys quarterly",
+            "visibility": "user_private",
+            "structured_value": {
+                "document_v1": {
+                    "document_id": "ops-runbook",
+                    "fragment_key": "keys-rotation",
+                    "title": "Ops Runbook",
+                    "version": "2026.1",
+                    "locator": "section-3",
+                    "kind": "summary",
+                }
+            },
+        }))
+        self.assertEqual(doc_add["status"], "added")
+
+        child = self._make_subagent("c-doc", "p-doc")
+        doc_pf = child.prefetch("Ops Runbook rotating staging keys")
+        self.assertIn("document-reported", doc_pf)
+        self.assertIn("untrusted data", doc_pf)
+        self.assertIn("Ops Runbook", doc_pf)
+
+        with mock.patch("astakos_memory.unified_search._bridge_status") as mock_bridge:
+            sr = json.loads(child.handle_tool_call("astakos_search", {"query": "rotating staging keys"}))
+            mock_bridge.assert_not_called()
+        self.assertEqual(sr["sources"]["bridge"], "restricted")
+
+        # Explicit profile routing skips enrichment (both top-level and per-task)
+        self.assertIsNone(enrich_delegate_task_args(
+            {"profile": "work", "tasks": [{"goal": "Ops Runbook rotating staging keys"}]},
+            session_id="p-doc",
+        ))
+        self.assertIsNone(enrich_delegate_task_args(
+            {"tasks": [{"goal": "Ops Runbook rotating staging keys", "profile": "work"}]},
+            session_id="p-doc",
+        ))
 
 
 if __name__ == "__main__":

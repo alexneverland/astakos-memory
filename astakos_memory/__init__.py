@@ -752,7 +752,7 @@ class AstakosMemoryProvider(MemoryProvider):
             {"key": "recovery_max_replay_per_turn", "description": "Maximum queued outage turns replayed per live turn (1-8)", "default": DEFAULT_MAX_REPLAY_PER_TURN, "type": "integer"},
             {"key": "native_memory_mirror_enabled", "description": "One-way mirror of foreground built-in memory tool writes into Astakos Memory (zero LLM calls)", "default": True, "type": "boolean"},
             {"key": "delegated_memory_enabled", "description": "Allow authorized delegated subagents read-only access to parent owner memory (zero extra DBs or LLM calls)", "default": DEFAULT_DELEGATED_MEMORY_ENABLED, "type": "boolean"},
-            {"key": "max_worker_context_chars", "description": "Maximum character budget for delegated worker shared memory blocks (200-4000)", "default": DEFAULT_MAX_WORKER_CONTEXT_CHARS, "type": "integer"},
+            {"key": "max_worker_context_chars", "description": "Maximum character budget for delegated worker shared memory blocks (400-4000)", "default": DEFAULT_MAX_WORKER_CONTEXT_CHARS, "type": "integer"},
             {"key": "max_worker_facts", "description": "Maximum facts injected per delegated worker task (1-8)", "default": DEFAULT_MAX_WORKER_FACTS, "type": "integer"},
             {"key": "max_prefetch_chars", "description": "Soft character budget for rendered prefetch memory context (400-8000; always keeps #1 unit intact)", "default": 1600, "type": "integer"},
         ]
@@ -1009,13 +1009,16 @@ class AstakosMemoryProvider(MemoryProvider):
                 or self._store is None
                 or self._ctx is None
                 or not self._ctx.is_primary_context
-                or self._ctx.session_id != parent_session_id
             ):
                 return False
             recorded = self._last_turn_eligible_by_sid.get((self._ctx.profile_id, parent_session_id))
-            if recorded is not None:
-                ok, rec_uid = recorded
-                if not ok or rec_uid != owner_user_id:
+            if self._ctx.is_multiplexed:
+                if recorded is None or recorded != (True, owner_user_id):
+                    return False
+            else:
+                if self._ctx.session_id != parent_session_id:
+                    return False
+                if recorded is not None and recorded != (True, owner_user_id):
                     return False
         slot = self._turn_slot_var.get()
         if slot is not None and slot.ctx.session_id == parent_session_id:
@@ -3304,8 +3307,8 @@ class AstakosMemoryProvider(MemoryProvider):
                     if self._ctx.agent_context == "subagent":
                         _DELEGATION_REGISTRY.unbind_child(self._ctx.profile_id, self._ctx.session_id)
                     else:
-                        _DELEGATION_REGISTRY.unregister_primary(self._ctx.profile_id, self._ctx.session_id, provider=self)
-                        self._last_turn_eligible_by_sid.pop((self._ctx.profile_id, self._ctx.session_id), None)
+                        _DELEGATION_REGISTRY.unregister_provider(self)
+                        self._last_turn_eligible_by_sid.clear()
                 leases = list(self._active_recovery_leases)
                 self._active_recovery_leases.clear()
                 store = self._store

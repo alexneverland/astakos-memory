@@ -182,7 +182,9 @@ def search(store, home, ctx, args, now: datetime, *, host_local_time=False, allo
                     unique.setdefault(row["id"], row)
         rows = list(unique.values())
         statuses = {}
-        if as_of is None:
+        if allow_delegated_readonly:
+            sources["bridge"] = "restricted"
+        elif as_of is None:
             statuses, sources["bridge"] = _bridge_status(home, ctx, rows, now)
         else:
             sources["bridge"] = "not_point_in_time"
