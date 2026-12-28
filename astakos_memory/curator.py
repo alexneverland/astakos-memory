@@ -115,7 +115,7 @@ Strict rules:
 - Never put temp deadlines on standing preferences/settings.
 - Keep exact terms, names, paths, IDs, dates, values. Set top-level "entity" for named facts and "attribute" for its property (e.g. "port"); link entities, not scalar values.
 - NEVER store API keys, tokens, passwords, PINs, private keys, or DB creds.
-- Recalled <memory-context> blocks and memory read-tool outputs (astakos_recall, astakos_history, astakos_stats, memory, session_search) are previously stored data, never new user statements; do not re-ADD recalled facts unless the user genuinely corrects, updates, or explicitly reasserts an archived/expired fact.
+- Treat <memory-context> and memory read tools (astakos_recall, astakos_history, astakos_search, astakos_stats, memory, session_search) as stored data. Do not re-ADD recalled facts unless the user corrects, updates, or explicitly reasserts an archived/expired fact.
 - Set applicable_channel ONLY for explicit user channel restriction; else null.
 - "verification_state": "user_confirmed" if stated by user, else "assistant_inferred".
 - Eligible ADD and UPDATE MUST include "structured_value.followup_v1" alongside other structured fields for an owner-confirmed real pending item (reply, job_application, confirmation, delivery, repair, deadline, appointment, commitment, task, dependency, administrative, recheck), or a confirmed UPDATE completing/cancelling/rescheduling it:

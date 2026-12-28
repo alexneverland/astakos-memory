@@ -251,3 +251,7 @@ Preserves `schema_version = 3`, `recall_trace_schema_version = 2`, `_TOOL_SCHEMA
 ## Follow-up Tracking Protection on Plain-Text Corrections (Phase 2.5)
 
 In addition to `source == "tool"`, `AstakosStore.update_fact()` enforces `tracked_followup_requires_revision_and_envelope` for plain-text `record_feedback()` replacements (`require_followup_envelope_if_tracked=True`) and slot-only (`replaces_id=None`) updates targeting pending `user_confirmed` tracked `followup_v1` facts without a valid `followup_v1` envelope, preventing stale schedule cloning onto replacement revisions. Explicit `replaces_id` updates with a `followup_v1` envelope and replacement-free `record_feedback(..., "incorrect")` revocations remain unchanged.
+
+## On-demand Unified Search (Phase 3.3)
+
+`astakos_search` combines the existing scoped Memory retrievers with a read-only projection of Bridge v6 status for verified fact bindings. It carries the Memory lifecycle and verification state through to the result and rechecks authorization and revision before returning it. See [the audit and benchmark](UNIFIED-SEARCH.md).

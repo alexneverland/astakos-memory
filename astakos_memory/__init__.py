@@ -231,6 +231,17 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
         ("query",),
     ),
     _schema(
+        "astakos_search",
+        "On-demand search across authorized current and historical Memory facts and their verified Bridge follow-up status. "
+        "Use native session_search separately for conversation history. Use as_of for exact historical state.",
+        {
+            "query": _prop("Search query."),
+            "limit": _prop("Maximum evidence items, default 5.", "integer", minimum=1, maximum=8),
+            "as_of": _prop("Optional ISO date or timestamp. Omits live Bridge status in this view."),
+        },
+        ("query",),
+    ),
+    _schema(
         "astakos_forget",
         "Terminally soft-forget an authorized memory by ID (non-restorable; preserves audit trail). Use astakos_revoke for reversible revocation.",
         {
@@ -542,6 +553,7 @@ class AstakosMemoryProvider(MemoryProvider):
         author_id: Any = _UNSET,
         caller_gsk: Any = _UNSET,
         platform: Any = _UNSET,
+        require_live_owner_link: bool = False,
     ) -> AccessContext:
         assert self._ctx is not None
         base = self._ctx
@@ -611,8 +623,12 @@ class AstakosMemoryProvider(MemoryProvider):
                     if mapped is None and plat == "local":
                         mapped = self._owner_links.get("desktop", {}).get(uid)
                     linked_local = mapped is not None and (plat == "local" or desktop_over_local)
-                    uid = mapped or ("" if uid in self._linked_owners else uid)
-                elif uid in self._linked_owners:
+                    if require_live_owner_link:
+                        channel = "desktop" if linked_local else plat
+                        uid = mapped if mapped and owner_link_matches(self._hermes_home, uid, mapped, channel=channel) else ""
+                    else:
+                        uid = mapped or ("" if uid in self._linked_owners else uid)
+                elif require_live_owner_link or uid in self._linked_owners:
                     uid = ""
 
         context = origin.with_turn(session_id=sid, user_id=uid, caller_gsk=gsk, origin_channel=plat)
@@ -2444,6 +2460,7 @@ class AstakosMemoryProvider(MemoryProvider):
                 author_id=kwargs["author_id"] if "author_id" in kwargs else _UNSET,
                 turn_author=kwargs["turn_author"] if "turn_author" in kwargs else _UNSET,
                 platform=kwargs["platform"] if "platform" in kwargs else _UNSET,
+                require_live_owner_link=tool_name == "astakos_search",
             )
 
         if self._linked_owners and not tctx.user_id and tool_name in {
@@ -2464,6 +2481,37 @@ class AstakosMemoryProvider(MemoryProvider):
             return json.dumps(self._confirm_batch_tool(args, tctx, slot), ensure_ascii=False)
         if tool_name == "astakos_schedule_reminder":
             return json.dumps(self._schedule_reminder_tool(args, tctx, slot), ensure_ascii=False)
+        if tool_name == "astakos_search":
+            from .unified_search import search
+
+            author = kwargs.get("turn_author")
+            if (slot is not None and slot.is_bot) or (isinstance(author, dict) and author.get("is_bot")):
+                return json.dumps({"status": "rejected", "reason": "verified_owner_required"})
+            if slot is not None and slot.user_all_private:
+                return json.dumps({"status": "rejected", "reason": "private_turn_excluded"})
+            result, facts = search(
+                self._store, self._hermes_home, tctx, args, self._now(), host_local_time=self._clock is None,
+            )
+            if facts and slot is not None and slot.ctx.session_id == tctx.session_id:
+                if tool_name not in slot.memory_read_tools_used:
+                    slot.memory_read_tools_used.append(tool_name)
+                for evidence, fact in zip(result["results"], facts):
+                    if len(slot.recalled_tool_items) >= 50:
+                        break
+                    slot.recalled_tool_items.append(RecalledMemoryItem(
+                        content=evidence["content"],
+                        status=fact["status"] if evidence["state"] == "current" else "historical",
+                        slot_key=fact["slot_key"],
+                        memory_type=fact["memory_type"],
+                        relation_type=fact["relation_type"],
+                        structured_value=fact["structured_value"],
+                        valid_until=fact["valid_until"] or "",
+                        applicable_channel=fact["applicable_channel"],
+                        visibility=fact["visibility"],
+                        provenance_source=fact["provenance_source"],
+                        owner_user_id=fact["owner_user_id"],
+                    ))
+            return json.dumps(result, ensure_ascii=False)
         if (slot is not None and not turn_allows_ordinary_write(slot.batch_turn) and tool_name in {
             "astakos_remember", "astakos_forget", "astakos_revoke", "astakos_restore",
             "astakos_erase", "astakos_merge", "astakos_archive_stale",

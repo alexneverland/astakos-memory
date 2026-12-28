@@ -6518,6 +6518,7 @@ class AstakosStore:
         as_of: Optional[str] = None,
         now: Optional[datetime] = None,
         host_local_time: bool = False,
+        historical_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """Return scoped history (optionally filtered point-in-time via as_of).
 
@@ -6536,6 +6537,9 @@ class AstakosStore:
                 raise ValueError("invalid_as_of")
         read_filter = sql_retrieval_filter if restrict_channel else sql_read_filter
         clause, params = read_filter(eff_ctx, alias="")
+        if historical_only and as_of_dt is None:
+            clause += " AND (status != 'active' OR julianday(valid_until) <= julianday(?))"
+            params = (*params, _utc_now(now))
         with self._lock:
             self._ensure_open()
             rows = self._conn.execute(
@@ -6673,6 +6677,21 @@ class AstakosStore:
             ranked.sort(key=lambda x: -x[0])
             return [r for _, r in ranked[:limit]]
         return items[:limit]
+
+    def revalidate_search_rows(self, rows, *, ctx: AccessContext) -> Set[str]:
+        """Check that returned candidates still have the same authorized revision and state."""
+        expected = {row["id"]: (row["revision"], row["status"], row["updated_at"]) for row in rows}
+        if not expected:
+            return set()
+        clause, params = sql_retrieval_filter(ctx, alias="")
+        placeholders = ",".join("?" for _ in expected)
+        with self._lock:
+            self._ensure_open()
+            found = self._conn.execute(
+                f"SELECT id, revision, status, updated_at FROM facts WHERE id IN ({placeholders}) AND {clause}",
+                (*expected, *params),
+            ).fetchall()
+        return {row[0] for row in found if tuple(row[1:]) == expected[row[0]]}
 
     def curator_log_entries(self, limit: int = 50, *, ctx: Optional[AccessContext] = None) -> List[Dict[str, Any]]:
         eff_ctx = ctx or self._ctx()
