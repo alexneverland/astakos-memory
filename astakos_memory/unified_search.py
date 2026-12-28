@@ -9,9 +9,16 @@ import re
 import sqlite3
 
 from .diagnostics import EXPECTED_BRIDGE_SCHEMA
+from .document import KEY as DOCUMENT_KEY, has_document, project_document
 from .recovery import parse_iso_utc
 from .reminder_context import _safe_profile_file_status
-from .text_norm import contains_private_marker, contains_secret, has_ambiguous_numeric_date, parse_as_of_instant
+from .text_norm import (
+    contains_private_marker,
+    contains_secret,
+    has_ambiguous_numeric_date,
+    parse_as_of_instant,
+    payload_contains_private_marker,
+)
 
 
 _LIMIT = 8
@@ -59,6 +66,12 @@ def _projection(row, now, *, point_in_time):
     }
     if until := _iso(row.get("valid_until")):
         item["valid_until"] = until
+    if row["provenance_source"] == "document" or has_document(row.get("structured_value")):
+        reference = project_document(row)
+        if reference is None or payload_contains_private_marker(reference):
+            return None
+        item["evidence_kind"] = "document_reported"
+        item[DOCUMENT_KEY] = reference
     return item
 
 
@@ -156,7 +169,7 @@ def search(store, home, ctx, args, now: datetime, *, host_local_time=False):
                        or row["dense_score"] >= 0.36 or row.get("_temporal_match")]
         past = store.history(
             ctx=ctx, query=query, as_of=as_of.isoformat() if as_of else None,
-            now=now, limit=limit * 2, historical_only=as_of is None,
+            now=now, limit=limit * 2, historical_only=as_of is None, include_code=False,
         )
         # Alternate ranked current and historical rows. Their scores are not comparable.
         unique = {}

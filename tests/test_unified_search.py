@@ -2,7 +2,7 @@
 
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from astakos_memory import AstakosMemoryProvider
+from astakos_memory.document import document_slot
 from astakos_memory.embedder import HashEmbedder
 from astakos_memory.hygiene import extract_recalled_items_from_tool_output
 from astakos_memory.unified_search import search
@@ -43,6 +44,13 @@ class UnifiedSearchTests(unittest.TestCase):
 
     def search(self, query, **fields):
         return json.loads(self.provider.handle_tool_call("astakos_search", {"query": query, **fields}))
+
+    def document(self, content, reference, **fields):
+        return self.store.add_fact(
+            content, ctx=self.ctx, now=NOW - timedelta(days=1), source="tool",
+            visibility="user_private", slot_key=document_slot(reference),
+            structured_value={"document_v1": reference}, **fields,
+        )["id"]
 
     def seed_bridge(self, rows):
         self.bridge_db.parent.mkdir(parents=True)
@@ -196,6 +204,48 @@ class UnifiedSearchTests(unittest.TestCase):
         self.assertEqual(result["sources"]["bridge"], "not_point_in_time")
         self.assertEqual(result["results"][0]["state"], "as_of")
         self.assertNotIn("followups", result["results"][0])
+
+    def test_document_results_retain_version_and_source_for_each_fact(self):
+        old = {"document_id": "cedar-manual", "fragment_key": "room-capacity", "title": "Cedar Manual",
+               "version": "v1", "locator": "Page 4", "kind": "excerpt"}
+        new = {**old, "version": "v2", "locator": "Section 5", "kind": "summary"}
+        original = self.document("Cedar capacity is 18.", old)
+        updated = self.store.update_fact(
+            "Cedar capacity is 24.", replaces_id=original, expected_revision=1, ctx=self.ctx, now=NOW,
+            source="tool", slot_key=document_slot(new), memory_type="fact",
+            structured_value={"document_v1": new}, replace_structured_value=True,
+        )
+        self.assertEqual(updated["status"], "updated", updated)
+        rows = {item["id"]: item for item in self.search("Cedar capacity")["results"]}
+        self.assertEqual(rows[original]["document_v1"], old)
+        self.assertEqual(rows[updated["id"]]["document_v1"], new)
+        self.assertEqual(rows[original]["state"], "superseded")
+        for item in rows.values():
+            self.assertEqual(item["evidence_kind"], "document_reported")
+            self.assertEqual(item["verification"], "uncertain")
+
+    def test_unpinned_search_excludes_active_and_historical_code_edges(self):
+        ref = {"document_id": "cedar-repo", "fragment_key": "edge", "title": "Cedar Code",
+               "version": "a" * 40, "locator": "app.py:7", "kind": "summary",
+               "code_edge": {"subject": "app.run", "predicate": "calls", "object": "lib.load"}}
+        content = "app.run calls lib.load."
+        original = self.document(content, ref)
+        updated = self.store.update_fact(
+            content, replaces_id=original, expected_revision=1, ctx=self.ctx, now=NOW,
+            source="tool", slot_key=document_slot(ref), memory_type="fact",
+            structured_value={"document_v1": {**ref, "locator": "app.py:9"}}, replace_structured_value=True,
+        )
+        self.assertEqual(updated["status"], "updated", updated)
+        updated = updated["id"]
+        history = self.store.history(ctx=self.ctx, query="app.run lib.load", now=NOW)
+        self.assertEqual({row["id"] for row in history}, {original, updated})
+        graph = self.store.recall_code_graph(
+            {"document_id": ref["document_id"], "version": ref["version"], "symbol": "app.run"},
+            ctx=self.ctx, now=NOW,
+        )
+        self.assertEqual([row["id"] for row in graph["results"]], [updated])
+        self.assertEqual(self.search("app.run lib.load")["results"], [])
+        self.assertEqual(self.search("app.run lib.load", as_of=NOW.isoformat())["results"], [])
 
     @unittest.skipUnless(os.environ.get("HERMES_WORKSPACE"), "Set HERMES_WORKSPACE for native history")
     def test_native_transcript_of_forgotten_fact_is_not_imported_by_unified_search(self):
