@@ -4,6 +4,14 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-rc.12] - 2026-12-28
+
+Phase 3.3 [on-demand unified search](docs/UNIFIED-SEARCH.md), compatible with Follow-up Bridge `v0.1.0-rc.7` and Memory Explorer `v1.0.0-rc.2` (PR #57).
+
+- Add `astakos_search` for current and historical Memory evidence with verified linked follow-up status and document attribution.
+- Keep conversation retrieval in Hermes `session_search` under its own retention rules.
+- Reuse existing owner and channel scope and reject revoked owner links. Keep schema v3 with zero additional model calls or dependencies.
+
 ## [0.2.0-rc.11] - 2026-12-27
 
 Portable temporal date handling and locale-aware check-in questions, paired with Astakos Follow-up Bridge `v0.1.0-rc.7` and Explorer `v1.0.0-rc.2`. Schema v3 retained, no new dependencies or extra LLM calls.
