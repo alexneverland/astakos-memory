@@ -198,6 +198,17 @@ class DelegationRegistry:
             provider_ref=pref,
         )
         with self._lock:
+            prev = self._primaries.get((prof, sid))
+            if prev is not None and (
+                prev.owner_user_id != scope.owner_user_id
+                or prev.actor_id != scope.actor_id
+                or prev.origin_channel != scope.origin_channel
+                or prev.verified_channel != scope.verified_channel
+                or prev.gateway_session_key != scope.gateway_session_key
+                or prev.agent_identity != scope.agent_identity
+                or prev.provider_ref() is not provider
+            ):
+                self._cascade_remove_children_locked(prof, sid)
             self._primaries[(prof, sid)] = scope
         return True
 

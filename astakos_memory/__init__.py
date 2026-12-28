@@ -1012,14 +1012,11 @@ class AstakosMemoryProvider(MemoryProvider):
             ):
                 return False
             recorded = self._last_turn_eligible_by_sid.get((self._ctx.profile_id, parent_session_id))
-            if self._ctx.is_multiplexed:
-                if recorded is None or recorded != (True, owner_user_id):
+            if recorded is not None:
+                if recorded != (True, owner_user_id):
                     return False
-            else:
-                if self._ctx.session_id != parent_session_id:
-                    return False
-                if recorded is not None and recorded != (True, owner_user_id):
-                    return False
+            elif self._ctx.is_multiplexed or self._ctx.session_id != parent_session_id:
+                return False
         slot = self._turn_slot_var.get()
         if slot is not None and slot.ctx.session_id == parent_session_id:
             if slot.is_bot or slot.user_is_synthetic or slot.user_all_private:
@@ -2313,8 +2310,8 @@ class AstakosMemoryProvider(MemoryProvider):
             if self._ctx.agent_context == "subagent":
                 _DELEGATION_REGISTRY.unbind_child(self._ctx.profile_id, old_sid)
             else:
-                _DELEGATION_REGISTRY.unregister_primary(self._ctx.profile_id, old_sid, provider=self)
-                self._last_turn_eligible_by_sid.pop((self._ctx.profile_id, old_sid), None)
+                _DELEGATION_REGISTRY.unregister_provider(self)
+                self._last_turn_eligible_by_sid.clear()
             reset_uid = self._init_user_id if (not self._ctx.is_multiplexed and self._init_user_id) else ""
             self._ctx = self._ctx.with_turn(session_id=new_sid, user_id=reset_uid)
             self._session_flags = {
@@ -2333,8 +2330,8 @@ class AstakosMemoryProvider(MemoryProvider):
                 if self._ctx.agent_context == "subagent":
                     _DELEGATION_REGISTRY.unbind_child(self._ctx.profile_id, self._ctx.session_id)
                 else:
-                    _DELEGATION_REGISTRY.unregister_primary(self._ctx.profile_id, self._ctx.session_id, provider=self)
-                    self._last_turn_eligible_by_sid.pop((self._ctx.profile_id, self._ctx.session_id), None)
+                    _DELEGATION_REGISTRY.unregister_provider(self)
+                    self._last_turn_eligible_by_sid.clear()
             self._last_recall_status = None
             self._turn_slot_var.set(None)
 

@@ -642,6 +642,96 @@ class SharedMultiAgentMemoryTests(unittest.TestCase):
             session_id="p-doc",
         ))
 
+    def test_scope_change_revokes_existing_children_and_live_session_cleanup(self) -> None:
+        self._write_owner_links({
+            "telegram": {"alice-tg": "alice", "bob-tg": "bob"},
+            "desktop": {"alice-desk": "alice"},
+        })
+        gw = self._track(AstakosMemoryProvider())
+        gw.initialize(
+            "init-mux-sec",
+            hermes_home=str(self.home),
+            platform="telegram",
+            gateway_session_key="agent:main:telegram:dm:alice-tg",
+            user_id="",
+            is_multiplexed=True,
+            embedder=self.embedder,
+            local_files_only=True,
+            llm_fn=self._fake_llm,
+        )
+        # Alice owns live session "shared-sid"
+        gw.on_turn_start(
+            1, "alice turn", session_id="shared-sid",
+            author_id="alice-tg", caller_gsk="agent:main:telegram:dm:alice-tg", platform="telegram",
+        )
+        gw.handle_tool_call("astakos_remember", {
+            "content": "Alice private passport vault code AlphaOne",
+            "visibility": "user_private",
+        })
+        alice_child = self._make_subagent("c-alice", "shared-sid")
+        self.assertIn("AlphaOne", alice_child.prefetch("Alice private passport AlphaOne"))
+
+        # Same session ID switches owner to Bob -> Alice's child MUST be revoked immediately
+        gw.on_turn_start(
+            2, "bob turn", session_id="shared-sid",
+            author_id="bob-tg", caller_gsk="agent:main:telegram:dm:bob-tg", platform="telegram",
+        )
+        gw.handle_tool_call("astakos_remember", {
+            "content": "Bob private bank note BetaTwo",
+            "visibility": "user_private",
+        })
+        self.assertEqual(alice_child.prefetch("Bob private bank note BetaTwo"), "")
+        self.assertEqual(alice_child.prefetch("Alice private passport AlphaOne"), "")
+
+        # Same session ID switches channel (telegram -> desktop) -> old telegram child MUST be revoked
+        gw.on_turn_start(
+            3, "alice tg again", session_id="ch-sid",
+            author_id="alice-tg", caller_gsk="agent:main:telegram:dm:alice-tg", platform="telegram",
+        )
+        alice_tg_child = self._make_subagent("c-alice-tg", "ch-sid")
+        self.assertIn("AlphaOne", alice_tg_child.prefetch("Alice private passport AlphaOne"))
+        gw.on_turn_start(
+            4, "alice desktop", session_id="ch-sid",
+            author_id="alice-desk", caller_gsk="agent:main:local:dm:alice-desk", platform="desktop",
+        )
+        self.assertEqual(alice_tg_child.prefetch("Alice private passport AlphaOne"), "")
+
+        # on_session_end() on multiplexed provider must revoke live per-turn session (not only init session)
+        alice_desk_child = self._make_subagent("c-alice-desk", "ch-sid")
+        self.assertIn("AlphaOne", alice_desk_child.prefetch("Alice private passport AlphaOne"))
+        gw.on_session_end([])
+        self.assertEqual(alice_desk_child.prefetch("Alice private passport AlphaOne"), "")
+
+        # on_session_switch() on multiplexed provider must revoke live per-turn session
+        gw.on_turn_start(
+            5, "alice live switch", session_id="sw-live",
+            author_id="alice-tg", caller_gsk="agent:main:telegram:dm:alice-tg", platform="telegram",
+        )
+        sw_child = self._make_subagent("c-sw-live", "sw-live")
+        self.assertIn("AlphaOne", sw_child.prefetch("Alice private passport AlphaOne"))
+        gw.on_session_switch("other-sid")
+        self.assertEqual(sw_child.prefetch("Alice private passport AlphaOne"), "")
+
+        # Non-multiplexed provider with per-turn session_id override works cleanly
+        single = self._make_primary(
+            "init-single",
+            gsk="agent:main:local:dm:alice-desk",
+            user_id="",
+            actor_id="alice-desk",
+        )
+        single.handle_tool_call("astakos_remember", {
+            "content": "Single override note GammaThree",
+            "visibility": "user_private",
+        })
+        single.on_turn_start(
+            2, "override turn", session_id="override-single",
+            author_id="alice-desk", caller_gsk="agent:main:local:dm:alice-desk", platform="desktop",
+        )
+        ov_child = self._make_subagent("c-ov-single", "override-single")
+        self.assertIn("GammaThree", ov_child.prefetch("Single override note GammaThree"))
+        single.on_session_end([])
+        self.assertEqual(ov_child.prefetch("Single override note GammaThree"), "")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
