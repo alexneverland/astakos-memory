@@ -155,6 +155,42 @@ class Phase3FollowupReliabilityTests(unittest.TestCase):
         self.assertNotIn("acknowledged", merged_done["followup_v1"])
         self.assertFalse(is_pending_tracked_followup("fact", "", merged_done))
 
+        # SQL parity: if a stored record carries both acknowledged=true and check_at/recheck_at,
+        # list_active_pending_followups() must still return it (matching Python validator precedence).
+        t_sql = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+        for anchor_key in ("check_at", "recheck_at"):
+            row = self.store.add_fact(
+                f"Shift with explicit {anchor_key}.",
+                ctx=self.desktop_ctx,
+                entity=f"SqlParity-{anchor_key}",
+                attribute="shift",
+                memory_type="fact",
+                visibility="user_private",
+                verification_state="user_confirmed",
+                structured_value={"followup_v1": {
+                    "category": "commitment",
+                    "status": "in_progress",
+                    "responsibility": "owner",
+                    "episode_key": f"sql-parity-{anchor_key}",
+                    anchor_key: "2026-12-26T18:00:00+02:00",
+                }},
+                now=t_sql,
+            )
+            raw_sv = json.dumps({"followup_v1": {
+                "category": "commitment",
+                "status": "in_progress",
+                "responsibility": "owner",
+                "episode_key": f"sql-parity-{anchor_key}",
+                "acknowledged": True,
+                anchor_key: "2026-12-26T18:00:00+02:00",
+            }})
+            with self.store._lock, self.store._conn:
+                self.store._conn.execute(
+                    "UPDATE facts SET structured_value_json=? WHERE id=?", (raw_sv, row["id"])
+                )
+            pending_ids = {f["id"] for f in self.store.list_active_pending_followups(self.desktop_ctx, now=t_sql)}
+            self.assertIn(row["id"], pending_ids)
+
     def test_case1_reminder_reply_acknowledges_started_commitment_without_completing(self) -> None:
         t0 = datetime(2026, 12, 25, 15, 0, tzinfo=timezone.utc)
         added = self.store.add_fact(
