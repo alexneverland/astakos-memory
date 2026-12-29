@@ -256,3 +256,9 @@ In addition to `source == "tool"`, `AstakosStore.update_fact()` enforces `tracke
 ## On-demand Unified Search (Phase 3.3)
 
 `astakos_search` combines the existing scoped Memory retrievers with a read-only projection of Bridge v6 status for verified fact bindings. It carries the Memory lifecycle and verification state through to the result and rechecks authorization and revision before returning it. See [the audit and benchmark](UNIFIED-SEARCH.md).
+
+## Phase 3 Follow-up Reliability Semantics (`v0.2.0-rc.15`)
+
+- **Acknowledged vs. unresolved tracked follow-ups (`store.py`, `followup.py`, `__init__.py`)**: An underway reply sets `acknowledged=True` inside `followup_v1` to suppress duplicate reminder notifications without falsely marking an ongoing commitment completed. Notification suppression stays separated from unresolved-episode eligibility: explicit rescheduling (`_schedule_reminder_tool()`), lifecycle validity preservation (`preserve_pending_lifecycle`), completion validation, and competing-episode ambiguity checks (`competing_pending_followups()`) pass `include_acknowledged=True`, and SQL listing mirrors the Python validator's precedence when an explicit `check_at`/`recheck_at` exists.
+- **Owner-facing `outcome_checkin` extraction (`curator.py`)**: Uses `responsibility="owner"` for owner-facing check-ins on important ongoing personal/family events and date-only or approximate-time plans (even when the underlying event involves another person), avoiding duplicate check-ins per episode while keeping routine/resolved remarks as `NOOP`.
+- **Indirect owner-confirmed completion (`curator.py`)**: Unmistakable owner-stated evidence resolving a unique pending tracked follow-up uses `verification_state="user_confirmed"`, while ambiguous or competing evidence remains `NOOP` / clarification.

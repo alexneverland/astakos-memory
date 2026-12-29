@@ -2,6 +2,26 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-rc.15] - 2026-12-29
+
+Phase 3 real-world follow-up reliability hardening (PR #63), paired with Follow-up Bridge `v0.1.0-rc.8` (schema v6) and Memory Explorer `v1.0.0-rc.3`. Schema v3 unchanged; zero new dependencies; zero extra LLM calls.
+
+- **Underway / acknowledged follow-up tracking (`astakos_memory/store.py`, `astakos_memory/followup.py`, `astakos_memory/__init__.py`)**:
+  - Support `acknowledged=True` for started/in-progress commitments without falsely closing ongoing commitments.
+  - Separate notification suppression from unresolved-episode eligibility via `include_acknowledged=True` across explicit rescheduling (`_schedule_reminder_tool()`), lifecycle validity preservation (`preserve_pending_lifecycle`), `competing_pending_followups()`, `update_fact()`, `record_feedback("outdated")`, and curator completion validation/ambiguity checks.
+  - Align SQL `list_active_pending_followups()` filtering with the Python validator's `check_at`/`recheck_at` precedence.
+- **Broadened `outcome_checkin` & indirect completion contracts (`astakos_memory/curator.py`)**:
+  - Extract `outcome_checkin` with `responsibility="owner"` for important ongoing personal/family events and date-only or approximate-time plans (even when the underlying event involves another person), avoiding duplicate check-ins per episode and keeping routine/resolved remarks as `NOOP`.
+  - Use `verification_state="user_confirmed"` when unmistakable owner-stated evidence resolves a unique pending tracked follow-up, while preserving `NOOP` / clarification on ambiguous or competing evidence.
+  - Added regression coverage in `tests/test_phase3_followup_reliability.py`.
+- **Verification (Hermes Python `3.14.9`)**:
+  - Full Memory suite: `570` ran (`569` passed, `0` failed, `1` skipped: POSIX-only `test_markdown_export.py` permission test on Windows).
+  - Paired Bridge `v0.1.0-rc.8` suite (`BRIDGE_TEST_HERMES=1`, `ASTAKOS_REQUIRE_PAIRED_MEMORY=1`): `311/311` passed (`0` skips).
+  - Explorer `v1.0.0-rc.3` compatibility suite: `38/38` Python + `1/1` Node JS (`0` skips).
+  - Hermes `tools.plugin_guard.scan_plugin`: `verdict=safe` (`5` pre-existing baseline findings, `0` new).
+  - Isolated unmocked live curator evaluation (`openai-codex` / `gpt-6.2-sol`, synthetic anonymized scenarios): `6/6` passed end-to-end.
+  - GitHub CI `3/3` green on PR #63 (`a1f5434`); Codex review clean (`👍`).
+
 ## [0.2.0-rc.14] - 2026-12-29
 
 Phase 3.2 [Markdown / Obsidian Export](docs/MARKDOWN-EXPORT.md), paired with Follow-up Bridge `v0.1.0-rc.7` (schema v6) and Memory Explorer `v1.0.0-rc.3` (PR #61). Schema v3 unchanged; zero new dependencies; zero extra LLM calls.
