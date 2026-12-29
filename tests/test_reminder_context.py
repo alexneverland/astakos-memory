@@ -165,7 +165,7 @@ class ReceiptContextTests(unittest.TestCase):
         self.ops = [self.op(self.fact_id, "equipment-check")]
         self.run_steered()
         self.assertEqual(len(self.calls), 1)
-        self.assertIn("Verified delivery reference: " + self.fact_id, self.calls[0])
+        self.assertIn("Advisory recent reminders in this chat: " + self.fact_id, self.calls[0])
         self.assertIn("I finished it already.", self.calls[0])
         self.assertNotIn("Gateway message origin", self.calls[0])
         self.assertNotIn("synthetic tool output", self.calls[0])
@@ -175,12 +175,21 @@ class ReceiptContextTests(unittest.TestCase):
         self.assertEqual(by_episode, {"equipment-check": "completed", "unrelated-order": "pending"})
 
     def test_steered_wrong_target_and_new_fact_rejected(self):
+        # Verify strict native-reply binding still rejects wrong targets and unbound ADDs.
+        strict_ref = ReminderReference(self.fact_id, 1, NOTICE, strict_binding=True)
         self.ops = [self.op(self.other_id, "unrelated-order"),
                     {"action": "ADD", "content": "Unbound reminder", "memory_type": "fact",
                      "verification_state": "user_confirmed", "structured_value": {"followup_v1":
                      {"category": "task", "status": "pending", "episode_key": "duplicate"}}}]
-        self.run_steered()
-        self.assertEqual(len(self.calls), 1)
+        res = self.provider._curator.curate_turn(
+            "Remind me again in five minutes.", "Stopped the timer.",
+            ctx=self.ctx, reminder_reference=strict_ref,
+            steering_updates=("I finished it already.",), verified_steering=True,
+            now=self.now,
+        )
+        self.assertEqual(res["outcome"], "auth_rejected")
+        self.assertEqual(res["results"][0]["status"], "rejected")
+        self.assertEqual(res["results"][1]["reason"], "reminder_target_mismatch")
         self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
         self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
         self.assertEqual(len(self.store.list_active(ctx=self.ctx)), 2)
@@ -566,7 +575,7 @@ class ReceiptContextTests(unittest.TestCase):
         with patch.object(self.store, "search_active", return_value=([], USER)):
             self.run_turn()
         self.assertEqual(len(self.calls), 1)
-        self.assertIn("Verified delivery reference: " + self.fact_id, self.calls[0])
+        self.assertIn("Advisory recent reminders in this chat: " + self.fact_id, self.calls[0])
         self.assertIn(NOTICE, self.calls[0])
         active = self.store.list_active(ctx=self.ctx)
         by_episode = {r["structured_value"]["followup_v1"]["episode_key"]:
@@ -576,7 +585,7 @@ class ReceiptContextTests(unittest.TestCase):
     def test_ambiguous_intent_can_noop_without_writes(self):
         self.run_turn("?", "Could you clarify?")
         self.assertEqual(len(self.calls), 1)
-        self.assertIn("uncertain, NOOP", self.calls[0])
+        self.assertIn("ambiguous reply (NOOP)", self.calls[0])
         self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)
 
     def test_wrong_target_rejected_even_when_retrieved(self):
@@ -975,10 +984,15 @@ class ReceiptContextTests(unittest.TestCase):
         self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
 
     def test_wrong_target_reschedule_and_add_rejected(self):
+        # Strict native-reply binding rejects rescheduling another item or unbound ADD.
+        strict_ref = ReminderReference(self.fact_id, 1, NOTICE, strict_binding=True)
         for op in (self.op(self.other_id, "unrelated-order", "scheduled"),
                    {**self.op(self.fact_id, "equipment-check"), "action":"ADD", "replaces_id":None}):
             self.ops = [op]
-            self.run_turn()
+            res = self.provider._curator.curate_turn(
+                USER, "Done.", ctx=self.ctx, reminder_reference=strict_ref, now=self.now,
+            )
+            self.assertIn(res["outcome"], {"auth_rejected", "reminder_target_mismatch"})
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.store._active_fact_by_id(self.other_id, self.ctx)["revision"], 1)
         self.assertEqual(self.store._active_fact_by_id(self.fact_id, self.ctx)["revision"], 1)

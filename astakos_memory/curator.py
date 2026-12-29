@@ -25,6 +25,7 @@ from .hygiene import (
 )
 from .reminder_context import ReminderReference, select_batch_member
 from .recovery import is_delayed_followup_overdue
+from . import followup as _followup_mod
 from .followup import (
     FOLLOWUP_RESOLVED,
     canonical_status,
@@ -1380,33 +1381,48 @@ class AstakosCurator:
 
         # Re-read the exact receipt-bound fact under current Memory authz.
         # The receipt never authorizes a write or establishes an outcome.
+        # Strict bindings (verified native swipe-reply or multi-item batch) lock
+        # the shortlist; advisory bindings (unthreaded transcript adjacency) pin
+        # verified recent reminders alongside normal retrieval.
         referenced = None
+        advisory_referenced: Dict[str, Dict[str, Any]] = {}
+        is_strict_ref = bool(reminder_reference is not None and reminder_reference.strict_binding)
         if reminder_reference is not None and not reminder_reference.unresolved and eff_ctx.user_id and eff_ctx.verified_channel == "telegram":
-            verified = {}
-            for fid, rev in reminder_reference.bindings:
-                fact = self.store._active_fact_by_id(fid, eff_ctx, now=now)
-                if (fact is None or fact.get("owner_user_id") != eff_ctx.user_id
-                        or fact.get("visibility") not in {"global", "user_private"}
-                        or fact.get("verification_state") != "user_confirmed"
-                        or fact.get("revision") != rev
-                        or contains_secret(reminder_reference.message)
-                        or not is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value"))):
-                    verified = {}
-                    break
-                verified[fid] = fact
-            if verified and len(verified) == len(reminder_reference.bindings):
-                if len(verified) == 1:
-                    referenced = verified
-                else:
-                    owner_message = " ".join((user_text or "").split())
-                    if (_EPISODE_RESCHEDULE.fullmatch(owner_message) or _EPISODE_CORRECTION.fullmatch(owner_message)):
-                        return {"status": "skipped", "outcome": "reminder_explicit_command", "ops_applied": 0, "results": []}
-                    if should_skip_curate(user_text, assistant_text=assistant_text or raw_prev,
-                                          has_reminder_reference=True):
-                        self.store.record_curator_metric("skipped", profile_id=eff_ctx.profile_id, provider="local", model="filter")
-                        return {"status": "skipped", "outcome": "skipped", "ops_applied": 0, "results": []}
-                    return self._curate_verified_batch(reminder_reference, verified, user_text, eff_ctx, now,
-                                                       host_local_time=host_local_time)
+            if is_strict_ref:
+                verified = {}
+                for fid, rev in reminder_reference.bindings:
+                    fact = self.store._active_fact_by_id(fid, eff_ctx, now=now)
+                    if (fact is None or fact.get("owner_user_id") != eff_ctx.user_id
+                            or fact.get("visibility") not in {"global", "user_private"}
+                            or fact.get("verification_state") != "user_confirmed"
+                            or fact.get("revision") != rev
+                            or contains_secret(reminder_reference.message)
+                            or not is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value"))):
+                        verified = {}
+                        break
+                    verified[fid] = fact
+                if verified and len(verified) == len(reminder_reference.bindings):
+                    if len(verified) == 1:
+                        referenced = verified
+                    else:
+                        owner_message = " ".join((user_text or "").split())
+                        if (_EPISODE_RESCHEDULE.fullmatch(owner_message) or _EPISODE_CORRECTION.fullmatch(owner_message)):
+                            return {"status": "skipped", "outcome": "reminder_explicit_command", "ops_applied": 0, "results": []}
+                        if should_skip_curate(user_text, assistant_text=assistant_text or raw_prev,
+                                              has_reminder_reference=True):
+                            self.store.record_curator_metric("skipped", profile_id=eff_ctx.profile_id, provider="local", model="filter")
+                            return {"status": "skipped", "outcome": "skipped", "ops_applied": 0, "results": []}
+                        return self._curate_verified_batch(reminder_reference, verified, user_text, eff_ctx, now,
+                                                           host_local_time=host_local_time)
+            elif not contains_secret(reminder_reference.message):
+                for fid, rev in reminder_reference.bindings:
+                    fact = self.store._active_fact_by_id(fid, eff_ctx, now=now)
+                    if (fact is not None and fact.get("owner_user_id") == eff_ctx.user_id
+                            and fact.get("visibility") in {"global", "user_private"}
+                            and fact.get("verification_state") == "user_confirmed"
+                            and fact.get("revision") == rev
+                            and is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value"))):
+                        advisory_referenced[fid] = fact
         if committed_schedule is not None and steering_updates:
             # A local, successful in-turn Memory tool commit is NOT a
             # transport receipt. It scopes only a later verified owner steer.
@@ -1436,15 +1452,16 @@ class AstakosCurator:
                 return {"status": "skipped", "outcome": "committed_followup_unverified",
                         "ops_applied": 0, "results": []}
             referenced = {fid: fact}
-        if reminder_reference is not None and (reminder_reference.unresolved or referenced is None):
-            # A recognized but unverifiable reminder is not ordinary context.
-            # Do not let an implicit reply mutate unrelated facts.
+        if reminder_reference is not None and is_strict_ref and (reminder_reference.unresolved or referenced is None):
+            # A recognized but unverifiable strict reminder (native reply or batch)
+            # is not ordinary context. Do not let an implicit reply mutate unrelated facts.
             if not reminder_reference.unresolved:
                 logger.info("Bridge reminder correlation deferred: bound_fact_unverified")
             self.store.record_curator_metric("skipped", profile_id=eff_ctx.profile_id, provider="local", model="filter")
             return {"status": "skipped", "outcome": "reminder_unresolved", "ops_applied": 0, "results": []}
+        has_any_reminder_ref = bool(referenced is not None or advisory_referenced)
         if should_skip_curate(effective_user, assistant_text=assistant_text or raw_prev,
-                              has_reminder_reference=referenced is not None):
+                              has_reminder_reference=has_any_reminder_ref):
             self.store.record_curator_metric("skipped", profile_id=eff_ctx.profile_id, provider="local", model="filter")
             return {"status": "skipped", "outcome": "skipped", "ops_applied": 0, "results": []}
 
@@ -1456,7 +1473,7 @@ class AstakosCurator:
         reschedule_command = _EPISODE_RESCHEDULE.fullmatch(owner_message)
         correction_command = _EPISODE_CORRECTION.fullmatch(owner_message)
         episode_command = reschedule_command or correction_command
-        if episode_command and referenced is not None:
+        if episode_command and (referenced is not None or episode_command[1] in advisory_referenced):
             # This adapter only binds dedicated lifecycle facts. The explicit
             # protected-episode command path requires _is_episode(), which is
             # mutually exclusive; do not broaden that command's authority.
@@ -1496,6 +1513,11 @@ class AstakosCurator:
                     max_extra=6,
                 )
                 candidates.extend(extra_pending)
+            if advisory_referenced:
+                seen_cids = {f["id"] for f in candidates}
+                pinned = [f for fid, f in advisory_referenced.items() if fid not in seen_cids]
+                if pinned:
+                    candidates = pinned + candidates
         # Present already-retrieved, owner-confirmed lifecycle records before plain
         # records. A memory-tool write may otherwise obscure a stale follow-up.
         if not episode_command:
@@ -1584,6 +1606,26 @@ class AstakosCurator:
                 "fact with a distinct episode_key (or plain fact). Never change an unrelated item.\n"
                 + (f"<untrusted_previous_reminder>{_safe_untrusted_json(strip_private_blocks(reminder_reference.message)[0])}</untrusted_previous_reminder>\n\n"
                    if reminder_reference is not None else "")
+            )
+        elif advisory_referenced:
+            adv_refs = "; ".join(
+                f"{f['id']} (revision {f['revision']})" for f in advisory_referenced.values()
+            )
+            adv_msgs = [
+                strip_private_blocks(m)[0]
+                for m in (reminder_reference.member_texts or (reminder_reference.message,))
+                if m and m.strip()
+            ]
+            reminder_block = (
+                f"Advisory recent reminders in this chat: {adv_refs}. "
+                "These delivered reminders are conversational context only, NOT a forced target lock. "
+                "The owner may be answering ANY one of them, updating a different shortlist fact, "
+                "starting a new topic (extract ordinary facts with ADD as usual), or giving an ambiguous reply (NOOP). "
+                "Do NOT close an unrelated reminder. When the owner confirms a lifecycle change to one specific reminder, "
+                "UPDATE that exact shortlist fact preserving its category and episode_key (use \"in_progress\" with "
+                "\"acknowledged\": true if underway, \"completed\" if done, \"cancelled\" if abandoned/cancelled). "
+                "Never change an item the owner did not address.\n"
+                + f"<untrusted_recent_reminders>{_safe_untrusted_json(adv_msgs)}</untrusted_recent_reminders>\n\n"
             )
         steering_block = ""
         if steering_updates:
@@ -1697,12 +1739,28 @@ class AstakosCurator:
         capped_ops = ops[: self.config.max_ops_per_turn]
         results: List[Optional[Dict[str, Any]]] = [None] * len(capped_ops)
         had_invalid_op = False
+        had_ambiguity = False
+        had_ref_mismatch = False
         had_auth_reject = False
         had_stale = False
+        rejection_reasons: List[str] = []
         wrote_count = 0
         dup_count = 0
         lesson_seen = False
         turn_pending = list(all_unresolved)
+        turn_added_ids: Set[str] = set()
+
+        def _record_rejection(reason: str) -> None:
+            nonlocal had_invalid_op, had_ambiguity, had_ref_mismatch
+            clean = str(reason or "invalid_schema").split(":", 1)[0].strip().lower()
+            if clean and clean.isascii() and len(clean) <= 64 and re.fullmatch(r"[a-z0-9_]+", clean):
+                rejection_reasons.append(clean)
+            if clean == "clarification_required":
+                had_ambiguity = True
+            elif clean == "reminder_target_mismatch":
+                had_ref_mismatch = True
+            else:
+                had_invalid_op = True
 
         def _is_pending_completion(raw_op: Any) -> bool:
             if referenced is not None or episode_command or not isinstance(raw_op, dict):
@@ -1757,7 +1815,7 @@ class AstakosCurator:
         for orig_idx, raw_op in ordered_ops:
             raw_rid = raw_op.get("replaces_id") if isinstance(raw_op, dict) else None
             if isinstance(raw_op, dict) and payload_contains_private_marker(raw_op):
-                had_invalid_op = True
+                _record_rejection("private_content_excluded")
                 raw_action = str(raw_op.get("action") or "INVALID")
                 results[orig_idx] = {"action": raw_action, "status": "rejected", "reason": "private_content_excluded"}
                 continue
@@ -1770,9 +1828,11 @@ class AstakosCurator:
                 existing_sv=target_hint.get("structured_value") if isinstance(target_hint, dict) else None,
             )
             if op is None:
-                had_invalid_op = True
                 if "unauthorized" in err or "forget_requires" in err:
                     had_auth_reject = True
+                    rejection_reasons.append(err if re.fullmatch(r"[a-z0-9_]{1,64}", err or "") else "auth_rejected")
+                else:
+                    _record_rejection(err or "invalid_schema")
                 raw_action = str(raw_op.get("action") or "INVALID") if isinstance(raw_op, dict) else "INVALID"
                 results[orig_idx] = {"action": raw_action, "status": "rejected", "reason": err}
                 continue
@@ -1785,7 +1845,7 @@ class AstakosCurator:
             if lesson and lesson_seen:
                 lesson_error = "lesson_limit_per_turn"
             if lesson_error:
-                had_invalid_op = True
+                _record_rejection(lesson_error)
                 results[orig_idx] = {"action": op["action"], "status": "rejected", "reason": lesson_error}
                 continue
             lesson_seen = lesson_seen or lesson
@@ -1811,12 +1871,12 @@ class AstakosCurator:
                     [op, target]
                     + ([candidate_by_id.get(fid, {}) for fid in op["source_ids"]] if action == "MERGE" else [])
                     + (op["replacement_facts"] if action == "SPLIT_UPDATE" else [])):
-                had_invalid_op = True
+                _record_rejection("document_requires_explicit_tool")
                 results[orig_idx] = {"action": action, "status": "rejected", "reason": "document_requires_explicit_tool"}
                 continue
             quality_error = _ordinary_add_quality_error(op, candidates)
             if quality_error:
-                had_invalid_op = True
+                _record_rejection(quality_error)
                 results[orig_idx] = {"action": action, "status": "rejected", "reason": quality_error}
                 continue
             old_type = target.get("memory_type")
@@ -1830,7 +1890,7 @@ class AstakosCurator:
                 if (any(project_followup_for_shortlist(f.get("structured_value")) for f in targets)
                         or project_followup_for_shortlist(op.get("structured_value"))
                         or any(project_followup_for_shortlist(r.get("structured_value")) for r in replacements)):
-                    had_invalid_op = True
+                    _record_rejection("explicit_schedule_already_handled")
                     results[orig_idx] = {"action": action, "status": "rejected", "reason": "explicit_schedule_already_handled"}
                     continue
             if followup_handled and not (committed_followup is not None and steering_updates) and action != "NOOP":
@@ -1839,7 +1899,7 @@ class AstakosCurator:
                 if (any(project_followup_for_shortlist(f.get("structured_value")) for f in targets)
                         or project_followup_for_shortlist(op.get("structured_value"))
                         or any(project_followup_for_shortlist(r.get("structured_value")) for r in replacements)):
-                    had_invalid_op = True
+                    _record_rejection("explicit_followup_already_handled")
                     results[orig_idx] = {"action": action, "status": "rejected", "reason": "explicit_followup_already_handled"}
                     continue
             completion_validator: Optional[Callable[[Dict[str, Any], List[Dict[str, Any]]], Any]] = None
@@ -1852,7 +1912,7 @@ class AstakosCurator:
                         or patch.get("category") != tracked["category"]
                         or patch.get("episode_key", tracked["episode_key"]) != tracked["episode_key"]
                         or op["memory_type"] != "fact" or op.get("relation_type")):
-                    had_invalid_op = True
+                    _record_rejection("tracked_followup_requires_matching_envelope")
                     results[orig_idx] = {"action": action, "status": "rejected",
                                          "reason": "tracked_followup_requires_matching_envelope"}
                     continue
@@ -1862,17 +1922,35 @@ class AstakosCurator:
                             include_acknowledged=True,
                         )
                         and canonical_status(patch.get("status")) in FOLLOWUP_RESOLVED):
-                    # Purely structural transactional check: when >= 2 competing active pending
-                    # episodes exist (unioning turn snapshot and live DB), defer to owner clarification.
+                    # Purely structural + owner-evidence transactional check: defer to owner clarification
+                    # only when genuinely competing owner-facing episodes remain ambiguous.
                     def _validate_live_completion(
                         live_target: Dict[str, Any],
                         live_pending: List[Dict[str, Any]],
                         _turn_pending: List[Dict[str, Any]] = turn_pending,
+                        _owner_text: str = effective_user,
+                        _adv_ids: Tuple[str, ...] = tuple(advisory_referenced.keys()),
+                        _turn_added_ids: Set[str] = turn_added_ids,
                     ) -> Optional[Dict[str, Any]]:
                         combined_by_id: Dict[str, Dict[str, Any]] = {f["id"]: f for f in _turn_pending}
                         for pf in live_pending:
                             combined_by_id[pf["id"]] = pf
-                        competing = competing_pending_followups(live_target, list(combined_by_id.values()))
+                        competing = competing_pending_followups(
+                            live_target, list(combined_by_id.values()), owner_text=_owner_text,
+                        )
+                        if len(competing) >= 2 and len(_adv_ids) == 1 and live_target.get("id") == _adv_ids[0]:
+                            # A single verified recent reminder provides conversational context for a
+                            # brief confirmation ("Yes"/"Done"), provided owner text does not hit another
+                            # pre-existing item. Ignore downstream facts newly added by this same turn.
+                            owner_toks = _followup_mod._owner_identifying_tokens(_owner_text)
+                            hits_other = any(
+                                cid != _adv_ids[0]
+                                and cid not in _turn_added_ids
+                                and bool(owner_toks & _followup_mod._episode_identifying_tokens(f))
+                                for cid, f in combined_by_id.items()
+                            )
+                            if not hits_other:
+                                return None
                         if len(competing) >= 2:
                             return {
                                 "reason": "clarification_required",
@@ -1923,11 +2001,11 @@ class AstakosCurator:
                             or op.get("memory_type") != bound.get("memory_type")
                             or (op.get("visibility") or op.get("scope") or bound.get("visibility")) != bound.get("visibility")
                             or ("applicable_channel" in op and op.get("applicable_channel") != bound.get("applicable_channel"))):
-                        had_invalid_op = True
+                        _record_rejection("reminder_target_mismatch")
                         results[orig_idx] = {"action": action, "status": "rejected", "reason": "reminder_target_mismatch"}
                         continue
             if episode_command and action != "NOOP" and (action != "UPDATE" or not old_episode or op.get("replaces_id") != episode_command[1]):
-                had_invalid_op = True
+                _record_rejection("explicit_episode_command_requires_matching_update")
                 results[orig_idx] = {"action": action, "status": "rejected", "reason": "explicit_episode_command_requires_matching_update"}
                 continue
             if action == "UPDATE" and old_episode and not raw_op.get("memory_type"):
@@ -2014,13 +2092,13 @@ class AstakosCurator:
                         if until is not None:
                             entry["valid_until"] = until
                 except (ValueError, TypeError, OverflowError):
-                    had_invalid_op = True
+                    _record_rejection("invalid_valid_until")
                     results[orig_idx] = {"action": action, "status": "rejected", "reason": "invalid_valid_until"}
                     continue
 
             if (action == "ADD" and _is_episode(op["memory_type"], str(op.get("relation_type") or ""))
                 and (looks_like_memory_correction(user_text) or _EPISODE_CHANGE_CUE.search(fold_greek(user_text)))):
-                had_invalid_op = True
+                _record_rejection("episode_update_requires_explicit_lineage")
                 results[orig_idx] = {"action": action, "status": "rejected", "reason": "episode_update_requires_explicit_lineage"}
                 continue
 
@@ -2055,13 +2133,13 @@ class AstakosCurator:
                         relation_type=str(op.get("relation_type") or ""),
                     )
                     if overdue:
-                        had_invalid_op = True
+                        _record_rejection(ov_reason)
                         results[orig_idx] = {"action": action, "status": "rejected", "reason": ov_reason}
                         continue
 
             if action == "SPLIT_UPDATE":
                 if old_episode:
-                    had_invalid_op = True
+                    _record_rejection("episode_split_requires_explicit_authorization")
                     results[orig_idx] = {"action": action, "status": "rejected", "reason": "episode_split_requires_explicit_authorization"}
                     continue
                 res = self.store.split_update_fact(
@@ -2086,7 +2164,7 @@ class AstakosCurator:
 
             if action == "MERGE":
                 if op.get("valid_until") is not None or op.get("memory_type") in {"event", "temporary_state"}:
-                    had_invalid_op = True
+                    _record_rejection("cannot_merge_into_time_limited_fact")
                     results[orig_idx] = {"action": "MERGE", "status": "rejected", "reason": "cannot_merge_into_time_limited_fact"}
                     continue
                 res = self.store.merge_facts(
@@ -2176,7 +2254,7 @@ class AstakosCurator:
                     if res.get("reason") == "stale_revision":
                         had_stale = True
                     elif res["status"] == "rejected":
-                        had_invalid_op = True
+                        _record_rejection(str(res.get("reason") or "relationship_enrichment_rejected"))
                     results[orig_idx] = {"action": "UPDATE", **res}
                     continue
                 reschedule = False
@@ -2195,7 +2273,7 @@ class AstakosCurator:
                     elif not (correction_command and correction_command[1] == replaces_id and correction_command[2] == op["content"]):
                         error = "episode_update_requires_explicit_lineage"
                     if error:
-                        had_invalid_op = True
+                        _record_rejection(error)
                         results[orig_idx] = {"action": action, "status": "rejected", "reason": error}
                         continue
                     # The exact episode command authorizes content (and, for reschedule,
@@ -2247,7 +2325,7 @@ class AstakosCurator:
                 elif "denied" in str(res.get("reason")) or "unauthorized" in str(res.get("reason")):
                     had_auth_reject = True
                 elif st == "rejected":
-                    had_invalid_op = True
+                    _record_rejection(str(res.get("reason") or "update_rejected"))
                 results[orig_idx] = {"action": "UPDATE", **res}
                 continue
 
@@ -2393,6 +2471,8 @@ class AstakosCurator:
                 st = res.get("status")
                 if st in {"added", "updated"}:
                     wrote_count += 1
+                    if res.get("id"):
+                        turn_added_ids.add(str(res["id"]))
                 elif st == "noop_duplicate":
                     dup_count += 1
                 results[orig_idx] = {"action": "ADD", **res}
@@ -2404,12 +2484,32 @@ class AstakosCurator:
             outcome = "stale_revision"
         elif had_auth_reject:
             outcome = "auth_rejected"
+        elif had_ambiguity:
+            outcome = "clarification_required"
+        elif had_ref_mismatch:
+            outcome = "reminder_target_mismatch"
         elif had_invalid_op:
-            outcome = "invalid_op"
+            outcome = "invalid_schema"
         elif dup_count > 0:
             outcome = "duplicate"
         else:
             outcome = "ok_noop"
+
+        rejected_outcomes = {
+            "invalid_schema",
+            "invalid_op",
+            "clarification_required",
+            "reminder_target_mismatch",
+            "auth_rejected",
+            "stale_revision",
+        }
+        unique_reasons = sorted(set(rejection_reasons))
+        if outcome in rejected_outcomes:
+            logger.info(
+                "Astakos curator rejected turn: outcome=%s reasons=%s",
+                outcome,
+                ",".join(unique_reasons) if unique_reasons else outcome,
+            )
 
         self.store.record_curator_metric(
             outcome,
@@ -2419,9 +2519,12 @@ class AstakosCurator:
             latency_ms=float(telemetry.get("latency_ms") or 0.0),
             ops_applied=wrote_count,
         )
-        return {
-            "status": "curated" if outcome not in {"invalid_op", "auth_rejected", "stale_revision"} else "rejected",
+        out: Dict[str, Any] = {
+            "status": "curated" if outcome not in rejected_outcomes else "rejected",
             "outcome": outcome,
             "ops_applied": wrote_count,
             "results": final_results,
         }
+        if unique_reasons:
+            out["rejection_reasons"] = unique_reasons
+        return out

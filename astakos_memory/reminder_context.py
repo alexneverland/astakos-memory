@@ -32,6 +32,7 @@ class ReminderReference:
     unresolved: bool = False
     additional_facts: tuple[tuple[str, int], ...] = ()
     member_texts: tuple[str, ...] = ()
+    strict_binding: bool = True
 
     @property
     def bindings(self) -> tuple[tuple[str, int], ...]:
@@ -457,6 +458,328 @@ def resolve_reminder_reference(home: Path, ctx: AccessContext, *,
         return ReminderReference(fid, rev, message)
     except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
         return _unresolved("journal_read_failed")
+
+def _has_batch_format(content: str) -> bool:
+    raw_lines = [line.strip() for line in (content or "").splitlines() if line.strip()]
+    if any(line.startswith("\u2022 #") for line in raw_lines):
+        return True
+    return " \u2022 " in _text(content)
+
+
+def _split_merged_reminder_lines(content: str) -> Optional[tuple[str, ...]]:
+    """Return normalized lines when a single assistant row holds 2+ merged single reminders."""
+    if not isinstance(content, str) or _has_batch_format(content):
+        return None
+    raw_lines = [_text(line) for line in content.splitlines() if line.strip()]
+    if len(raw_lines) >= 2 and all(line.startswith(BRIDGE_PREFIX) for line in raw_lines):
+        return tuple(raw_lines)
+    return None
+
+
+def _adjacent_reminder_rows(
+    messages: Optional[Sequence[Mapping[str, Any]]],
+    user: str,
+    assistant: str,
+    *,
+    max_rows: int = 8,
+) -> list[Mapping[str, Any]]:
+    """Collect consecutive plain ``Astakos · `` assistant rows immediately before this turn (oldest first)."""
+    if not messages or not _text(user) or not _text(assistant):
+        return []
+    tail = messages[-32:]
+    current = None
+    for i in range(len(tail) - 1, -1, -1):
+        row = tail[i]
+        if not isinstance(row, Mapping):
+            return []
+        if row.get("role") == "user":
+            current = i
+            break
+    if current is None or current == 0:
+        return []
+    if _text(tail[current].get("content")) != _text(user):
+        return []
+    final_rows = [
+        r for r in tail[current + 1:]
+        if isinstance(r, Mapping) and r.get("role") == "assistant" and not r.get("tool_calls")
+    ]
+    if final_rows and _text(final_rows[-1].get("content")) != _text(assistant):
+        return []
+    collected: list[Mapping[str, Any]] = []
+    idx = current - 1
+    while idx >= 0 and len(collected) < max_rows:
+        row = tail[idx]
+        if (not isinstance(row, Mapping) or row.get("role") != "assistant"
+                or row.get("tool_calls")):
+            break
+        raw = row.get("content")
+        if not isinstance(raw, str) or not _text(raw).startswith(BRIDGE_PREFIX):
+            break
+        collected.append(row)
+        idx -= 1
+    collected.reverse()
+    return collected
+
+
+def _verify_single_advisory_line(
+    conn: sqlite3.Connection,
+    ctx: AccessContext,
+    actor: str,
+    line: str,
+    *,
+    cutoff: datetime,
+    now: datetime,
+    observed: Optional[datetime],
+    window: timedelta,
+) -> Optional[tuple[str, int, str]]:
+    """Verify one normalized single-reminder line against a unique active Bridge receipt.
+
+    Returns ``(fact_id, revision, line)`` when uniquely verified, ``("BATCH", 0, "")``
+    if the receipt actually belongs to a multi-item batch (caller must fail closed),
+    ``("AMBIGUOUS", 0, "")`` if two or more active receipts match the exact same line,
+    or ``None`` when stale/closed/missing.
+    """
+    if not line.startswith(BRIDGE_PREFIX) or len(line) > _MAX_RECEIPT_MESSAGE_CHARS:
+        return None
+    message_sha = hashlib.sha256(line.encode("utf-8")).hexdigest()
+    if observed is not None:
+        criterion = """julianday(a.created_at_utc)<=julianday(?)
+            AND (julianday(a.finished_at_utc)>=julianday(?)
+                 OR (a.finished_at_utc IS NULL AND julianday(a.created_at_utc)>=julianday(?)))"""
+        receipt_args: tuple[Any, ...] = (
+            (observed + window).isoformat(),
+            (observed - window).isoformat(),
+            (observed - timedelta(seconds=_UNFINISHED_CLAIM_WINDOW_SECONDS)).isoformat(),
+        )
+    else:
+        if len(line) <= 240:
+            criterion = """f.last_sent_summary=?
+                AND julianday(a.finished_at_utc)>=julianday(?)
+                AND julianday(a.finished_at_utc)<=julianday(?)"""
+            receipt_args = (line, cutoff.isoformat(), now.isoformat())
+        else:
+            criterion = """length(f.last_sent_summary) BETWEEN 2 AND 240
+                AND substr(f.last_sent_summary, -1)=?
+                AND substr(?, 1, length(f.last_sent_summary) - 1)=substr(f.last_sent_summary, 1, length(f.last_sent_summary) - 1)
+                AND julianday(a.finished_at_utc)>=julianday(?)
+                AND julianday(a.finished_at_utc)<=julianday(?)"""
+            receipt_args = ("\u2026", line, cutoff.isoformat(), now.isoformat())
+    rows = conn.execute(
+        f"""
+        SELECT f.bound_fact_id, f.bound_revision, f.last_sent_fact_id,
+               f.last_sent_revision, f.status, f.last_sent_at_utc,
+               a.bound_fact_id, a.bound_revision, a.finished_at_utc,
+               a.status, a.message_id, f.last_sent_msg_id,
+               f.last_sent_summary, f.visibility, f.applicable_channel,
+               a.attempt_id, f.id
+        FROM followups f JOIN delivery_attempts a ON a.followup_id=f.id
+        WHERE f.profile_id=? AND f.owner_user_id=?
+          AND f.delivery_channel='telegram' AND a.target_channel='telegram'
+          AND a.target_recipient=?
+          AND a.status IN ('sent','uncertain','uncertain_sent','claimed')
+          AND {criterion}
+        LIMIT 21
+        """,
+        (ctx.profile_id, ctx.user_id, "telegram:" + actor, *receipt_args),
+    ).fetchall()
+    if not rows or len(rows) > _MAX_RECEIPT_BATCH:
+        return None
+    matches: list[tuple[str, int, str]] = []
+    for receipt in rows:
+        (fid, rev, sent_id, sent_rev, status, sent_at, attempt_id, attempt_rev,
+         finished, attempt_status, message_id, latest_id, summary, visibility, channel,
+         att_uid, fu_id) = receipt
+        if not message_id or message_id != latest_id or sent_at != finished:
+            continue
+        details = conn.execute(
+            """SELECT detail_json FROM followup_events
+               WHERE followup_id=? AND event_type='SENT' AND source_channel='telegram'
+                 AND ts_utc=? AND json_extract(detail_json, '$.attempt_id')=? LIMIT 2""",
+            (fu_id, finished, att_uid),
+        ).fetchall()
+        if len(details) > 1:
+            continue
+        detail = json.loads(details[0][0]) if details else {}
+        if not isinstance(detail, dict):
+            continue
+        expected_digest = detail.get("message_sha256") if "message_sha256" in detail else None
+        if expected_digest is not None:
+            if (not isinstance(expected_digest, str) or re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None
+                    or detail.get("bound_fact_id") != fid or detail.get("bound_revision") != rev
+                    or detail.get("message_id") != message_id
+                    or expected_digest != message_sha):
+                continue
+            summary_ok = isinstance(summary, str) and (
+                (len(line) <= 240 and summary == line)
+                or (len(line) > 240 and len(summary) <= 240
+                    and summary.endswith("\u2026") and line.startswith(summary[:-1]))
+            )
+            content_ok = summary_ok
+        else:
+            content_ok = len(line) < 240 and line == summary
+        if not content_ok:
+            continue
+        if "batch_index" in detail or "batch_size" in detail:
+            position, size = detail.get("batch_index"), detail.get("batch_size")
+            if type(position) is not int or type(size) is not int:
+                return ("BATCH", 0, "")
+            if size > 1 or position != 1:
+                return ("BATCH", 0, "")
+            if (detail.get("bound_fact_id") != fid or detail.get("bound_revision") != rev
+                    or detail.get("message_id") != message_id):
+                return ("BATCH", 0, "")
+        sibling = conn.execute(
+            """SELECT 1 FROM delivery_attempts
+               WHERE target_channel='telegram' AND target_recipient=?
+                 AND message_id=? AND attempt_id!=? LIMIT 1""",
+            ("telegram:" + actor, message_id, att_uid),
+        ).fetchone()
+        if sibling is not None:
+            return ("BATCH", 0, "")
+        if (attempt_status != "sent" or not isinstance(fid, str) or not fid
+                or type(rev) is not int or rev < 1 or status != "active"
+                or fid != sent_id or fid != attempt_id or rev != sent_rev or rev != attempt_rev
+                or visibility not in {"global", "user_private"} or channel not in {None, "telegram"}):
+            continue
+        sent = datetime.fromisoformat(sent_at)
+        if sent.tzinfo is None or not cutoff <= sent <= now:
+            continue
+        if observed is not None and abs(sent - observed) > window:
+            continue
+        matches.append((fid, rev, line))
+    if len(matches) > 1:
+        return ("AMBIGUOUS", 0, "")
+    return matches[0] if len(matches) == 1 else None
+
+
+def resolve_advisory_reminders(
+    home: Path,
+    ctx: AccessContext,
+    *,
+    actor: str,
+    messages: Optional[Sequence[Mapping[str, Any]]],
+    user: str,
+    assistant: str,
+    now: Optional[datetime] = None,
+) -> Optional[ReminderReference]:
+    """Resolve unthreaded adjacent/merged single reminders as advisory context.
+
+    - Multi-item batches (``• #1 ...`` or ``batch_size > 1``) stay strict and
+      delegate to ``resolve_reminder_reference`` (``strict_binding=True``).
+    - Consecutive or Hermes-merged single ``Astakos · `` reminders return a
+      non-strict ``ReminderReference(..., strict_binding=False)`` containing all
+      uniquely verified active receipts so the curator keeps them alongside
+      normal retrieval instead of blinding itself to other memories.
+    - Stale, closed, or missing single receipts return ``None`` so ordinary
+      memory extraction is never suppressed. Secret hits always fail closed.
+    """
+    parts = ctx.gateway_session_key.split(":", 4)
+    if (not ctx.profile_id or not ctx.user_id or not ctx.session_id
+            or ctx.verified_channel != "telegram" or ctx.origin_channel != "telegram"
+            or len(parts) != 5 or parts[0] != "agent" or not parts[1]
+            or parts[2:4] != ["telegram", "dm"]
+            or not actor or actor != parts[4]):
+        return None
+    if contains_secret(user) or contains_secret(assistant):
+        return None
+    rows = _adjacent_reminder_rows(messages, user, assistant)
+    if not rows:
+        return None
+    latest_raw = str(rows[-1].get("content") or "")
+    if _has_batch_format(latest_raw):
+        return resolve_reminder_reference(
+            home, ctx, actor=actor, messages=messages, user=user, assistant=assistant, now=now,
+        )
+    for row in rows:
+        if contains_secret(str(row.get("content") or "")):
+            return _unresolved("secret_screen")
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        return _unresolved("clock_unverified")
+    now = now.astimezone(timezone.utc)
+    cutoff = now - timedelta(hours=24)
+    db, _db_missing = _safe_profile_file_status(home, "plugin-data", "astakos-followup-bridge", "bridge.db")
+    if db is None:
+        return None
+    window = timedelta(seconds=_RECEIPT_WINDOW_SECONDS)
+    verified_bindings: list[tuple[str, int]] = []
+    verified_lines: list[str] = []
+    seen_fids: set[str] = set()
+    try:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            for row in rows:
+                raw = str(row.get("content") or "")
+                merged = _split_merged_reminder_lines(raw)
+                if merged is not None:
+                    # Merged row holds 2+ consecutive single deliveries; verify each line
+                    # uniquely within the 24h window by exact summary/digest.
+                    for line in merged:
+                        hit = _verify_single_advisory_line(
+                            conn, ctx, actor, line,
+                            cutoff=cutoff, now=now, observed=None, window=window,
+                        )
+                        if hit is not None and hit[0] == "BATCH":
+                            return _unresolved("batch_order_unverified")
+                        if hit is not None and hit[0] == "AMBIGUOUS":
+                            return _unresolved("receipt_ambiguous")
+                        if hit is not None and hit[0] not in seen_fids:
+                            seen_fids.add(hit[0])
+                            verified_bindings.append((hit[0], hit[1]))
+                            verified_lines.append(hit[2])
+                    continue
+                if _has_batch_format(raw):
+                    continue
+                line = _text(raw)
+                stamp = row.get("timestamp")
+                if "message_uid" in row:
+                    durable = _durable_stamp(home, ctx, row)
+                    if durable is None:
+                        continue
+                    if stamp is not None:
+                        try:
+                            if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp != durable:
+                                continue
+                        except (TypeError, OverflowError):
+                            continue
+                    stamp = durable
+                observed = None
+                if type(stamp) in (int, float):
+                    try:
+                        if math.isfinite(stamp):
+                            observed = datetime.fromtimestamp(stamp, timezone.utc)
+                    except (ValueError, OverflowError, OSError):
+                        observed = None
+                if observed is None or not cutoff <= observed <= now:
+                    continue
+                hit = _verify_single_advisory_line(
+                    conn, ctx, actor, line,
+                    cutoff=cutoff, now=now, observed=observed, window=window,
+                )
+                if hit is not None and hit[0] in {"BATCH", "AMBIGUOUS"}:
+                    if row is rows[-1]:
+                        reason = "batch_order_unverified" if hit[0] == "BATCH" else "receipt_ambiguous"
+                        return _unresolved(reason)
+                    continue
+                if hit is not None and hit[0] not in seen_fids:
+                    seen_fids.add(hit[0])
+                    verified_bindings.append((hit[0], hit[1]))
+                    verified_lines.append(hit[2])
+    except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
+        return None
+    if not verified_bindings:
+        return None
+    fid0, rev0 = verified_bindings[0]
+    return ReminderReference(
+        fid0,
+        rev0,
+        "\n".join(verified_lines),
+        additional_facts=tuple(verified_bindings[1:]),
+        member_texts=tuple(verified_lines),
+        strict_binding=False,
+    )
+
 
 def select_batch_member(reference: ReminderReference, user: str,
                         titles: Mapping[str, Optional[str]]) -> Optional[str]:
