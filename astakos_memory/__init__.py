@@ -1025,7 +1025,12 @@ class AstakosMemoryProvider(MemoryProvider):
 
     def _resolve_delegated_readonly_ctx(self) -> Tuple[Optional[AccessContext], Optional["AstakosMemoryProvider"]]:
         with self._lock:
-            if self._closed or self._ctx is None or self._ctx.agent_context != "subagent":
+            if (
+                self._closed
+                or not self._delegated_memory_enabled
+                or self._ctx is None
+                or self._ctx.agent_context != "subagent"
+            ):
                 return None, None
             prof_id = self._ctx.profile_id
             child_sid = self._ctx.session_id

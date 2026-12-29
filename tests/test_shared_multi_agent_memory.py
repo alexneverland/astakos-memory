@@ -559,6 +559,14 @@ class SharedMultiAgentMemoryTests(unittest.TestCase):
         self.assertIsNone(off_child._store)
         self.assertEqual(off_child.prefetch("omega"), "")
 
+        # Child opt-out remains effective even when parent allows delegation and subagent_start binds the child
+        on_delegation_subagent_start(parent_session_id="p-lang", child_session_id="c-child-optout")
+        opted_out_child = self._make_subagent("c-child-optout", "p-lang", delegated_memory_enabled=False)
+        self.assertIsNone(opted_out_child._store)
+        self.assertEqual(opted_out_child.prefetch("Backup storage NVMe"), "")
+        self.assertEqual(json.loads(opted_out_child.handle_tool_call("astakos_recall", {"query": "NVMe"}))["count"], 0)
+        self.assertEqual(json.loads(opted_out_child.handle_tool_call("astakos_search", {"query": "NVMe"}))["reason"], "verified_owner_required")
+
     def test_multiplexed_gateway_session_delegation_and_shutdown_cascade(self) -> None:
         self._write_owner_links({"telegram": {"tg-actor": "alex"}})
         gw = self._track(AstakosMemoryProvider())
