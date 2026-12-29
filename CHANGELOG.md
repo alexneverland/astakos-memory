@@ -2,6 +2,33 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-rc.16] - 2026-12-30
+
+Follow-up regression simplification (PR #65, merged at `bd188fc`), paired with Follow-up Bridge `v0.1.0-rc.8` (schema v6, unchanged) and Memory Explorer `v1.0.0-rc.3` (unchanged). Schema v3 unchanged; zero new dependencies; zero extra runtime LLM calls.
+
+- **Ambiguity detection simplification (`astakos_memory/followup.py`, `astakos_memory/__init__.py`)**:
+  - Removed unconditional category-only competition from `competing_pending_followups()` (correcting the `37be563` / `a7d5fef` regression).
+  - Excluded `responsibility="agent"` tasks from owner-facing ambiguity detection.
+  - Allowed explicit authorized `astakos_remember(replaces_id, expected_revision)` updates to proceed when unrelated tasks exist, while still refusing to guess on genuinely ambiguous same-entity items even when a model supplies an ID.
+- **Strict native/batch binding vs. advisory unthreaded reminders (`astakos_memory/reminder_context.py`, `astakos_memory/batch_confirmation.py`, `astakos_memory/curator.py`)**:
+  - Kept strict target binding for native Telegram swipe replies (`reply_to_message_id`) and interactive multi-item batch confirmations (`astakos_confirm_batch`), including genuine `batch_size > 1` and shared `message_id` batches.
+  - Treated unthreaded consecutive and Hermes-merged single `Astakos · ` reminders as advisory context pinned alongside normal retrieval (`<untrusted_recent_reminders>`), so stale/closed single receipts never suppress ordinary memory extraction.
+  - Evaluated candidate receipts individually inside the 5-second receipt window before declaring `BATCH`, returning `("AMBIGUOUS", 0, "")` → `_unresolved("receipt_ambiguous")` for distinct single deliveries with identical text (preserving fail-closed blocking).
+  - Supported digest-backed truncated `last_sent_summary` values (`<= 240` chars ending in `…`) when verifying Hermes-merged reminders longer than 240 characters (`observed=None`), keeping full SHA-256 verification and negative-control rejection intact.
+- **Abandoned status canonicalization & privacy-safe observability (`astakos_memory/followup.py`, `astakos_memory/curator.py`)**:
+  - Canonicalized `abandoned`, `εγκαταλείφθηκε`, and `egkataleifthike` to `cancelled` in `canonical_status()` without weakening envelope validation.
+  - Replaced collapsed `invalid_op` metrics with static ASCII outcome codes (`clarification_required`, `reminder_target_mismatch`, `invalid_schema`, `stale_revision`, `auth_rejected`) with zero private user text in metrics or logs.
+- **Separately tracked (out of scope)**:
+  - Date-only `appointment → outcome_checkin` category transitions.
+  - Bridge `REVOKE`/`RESTORE` proposal reactivation (kept separate so revocation safety invariants are not weakened).
+- **Verification (Hermes Python `3.14.9`)**:
+  - Full Memory suite (complete paired env: `HERMES_WORKSPACE`, `ASTAKOS_BRIDGE_REPO`, `ASTAKOS_EXPLORER_REPO`): `580` ran (`579` passed, `0` failed, `0` errors, `1` skipped: POSIX-only `test_markdown_export.py::test_posix_permission_fail_closed` on Windows; runs on Linux CI Python `3.11` & `3.12`).
+  - Paired Bridge `v0.1.0-rc.8` suite (`BRIDGE_TEST_HERMES=1`, `ASTAKOS_REQUIRE_PAIRED_MEMORY=1`): `311/311` passed (`0` failed, `0` errors, `0` skipped).
+  - Explorer `v1.0.0-rc.3` compatibility suite: `38/38` Python + `1/1` Node JS (`0` skipped).
+  - Hermes `plugins_install_scan.scan_plugin`: `verdict=safe` (`5` pre-existing baseline findings, `0` new).
+  - Bounded isolated live curator evaluation on `fb2c001` (`openai-codex` / `gpt-6.2-sol`, `allow_fallback=False`, real MPNet embedder, synthetic anonymized fixtures, `prod_untouched=True`): `3/3` passed (nearby consecutive single reminders 1s apart, Hermes-merged 283-char truncated reminder + short reminder, explicit Greek cancellation alongside unrelated owner & agent tasks). Prior `2b7b40a` evaluation also passed `5/5`.
+  - GitHub CI `3/3` green on PR #65 (`fb2c001`); Codex review clean (`0` findings).
+
 ## [0.2.0-rc.15] - 2026-12-29
 
 Phase 3 real-world follow-up reliability hardening (PR #63), paired with Follow-up Bridge `v0.1.0-rc.8` (schema v6) and Memory Explorer `v1.0.0-rc.3`. Schema v3 unchanged; zero new dependencies; zero extra LLM calls.
