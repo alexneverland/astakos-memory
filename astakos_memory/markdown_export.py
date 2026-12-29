@@ -971,27 +971,55 @@ def _write_staged_export(
         raise ExportDestinationError("Staging directory collision.")
 
     written = 0
-    staging.mkdir(parents=False, exist_ok=False)
+    staging.mkdir(mode=0o700, parents=False, exist_ok=False)
     try:
+        try:
+            os.chmod(staging, 0o700)
+        except OSError:
+            pass
         for rel_posix in sorted(files.keys()):
             dest = _validate_relative_export_path(staging, rel_posix)
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             if _is_reparse_or_symlink(dest.parent):
                 raise ExportDestinationError("Refusing symlink inside staging directory.")
-            with open(dest, "w", encoding="utf-8", newline="\n") as fh:
+            if dest.parent != staging:
+                try:
+                    os.chmod(dest.parent, 0o700)
+                except OSError:
+                    pass
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                open_flags |= os.O_NOFOLLOW
+            fd = os.open(dest, open_flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(files[rel_posix])
+            try:
+                os.chmod(dest, 0o600)
+            except OSError:
+                pass
             written += 1
 
         if target_existed_empty:
             if _is_reparse_or_symlink(target_dir) or not target_dir.is_dir():
                 raise ExportDestinationError("Export destination changed during export.")
+            orig_mode = stat.S_IMODE(target_dir.lstat().st_mode)
+            safe_dir_mode = (orig_mode & 0o700) or 0o700
             if any(target_dir.iterdir()):
                 raise ExportDestinationError("Export destination became non-empty; aborting swap.")
             target_dir.rmdir()
             try:
                 os.rename(staging, target_dir)
+                if safe_dir_mode != 0o700:
+                    try:
+                        os.chmod(target_dir, safe_dir_mode)
+                    except OSError:
+                        pass
             except OSError:
-                target_dir.mkdir(exist_ok=True)
+                target_dir.mkdir(mode=safe_dir_mode, exist_ok=True)
+                try:
+                    os.chmod(target_dir, safe_dir_mode)
+                except OSError:
+                    pass
                 raise
         else:
             if target_dir.exists() or _is_reparse_or_symlink(target_dir):

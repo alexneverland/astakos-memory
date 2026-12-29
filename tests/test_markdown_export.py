@@ -517,22 +517,60 @@ class MarkdownExportTests(unittest.TestCase):
 
         # Mid-write failure leaves no partial export or staging directory.
         fail_out = self.root / "fail_export"
-        real_open = open
+        real_os_open = os.open
         calls = {"n": 0}
 
-        def flaky_open(path, *args, **kwargs):
+        def flaky_os_open(path, *args, **kwargs):
             if ".astakos-md-export-" in str(path):
                 calls["n"] += 1
                 if calls["n"] >= 2:
                     raise OSError("simulated disk full")
-            return real_open(path, *args, **kwargs)
+            return real_os_open(path, *args, **kwargs)
 
-        with patch("builtins.open", side_effect=flaky_open):
+        with patch("os.open", side_effect=flaky_os_open):
             with self.assertRaises(OSError):
                 export_markdown(hermes_home=self.home, output_dir=fail_out, as_of=self.as_of)
         self.assertFalse(fail_out.exists())
         leftover_staging = [p for p in self.root.iterdir() if p.name.startswith(".astakos-md-export-")]
         self.assertEqual(leftover_staging, [])
+
+    def test_owner_only_permissions_enforced_on_export_and_replace(self) -> None:
+        import stat as _stat
+
+        # Verify staging and files request owner-only modes (0o700 / 0o600) across all platforms,
+        # and verify actual POSIX modes when replacing an existing 0o700 directory.
+        priv_dest = self.root / "priv_out"
+        priv_dest.mkdir(mode=0o700)
+        if os.name == "posix":
+            os.chmod(priv_dest, 0o700)
+        seen_file_modes: list[int] = []
+        seen_dir_chmods: list[int] = []
+        real_os_open = os.open
+        real_chmod = os.chmod
+
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            if ".astakos-md-export-" in str(path):
+                seen_file_modes.append(mode)
+            return real_os_open(path, flags, mode, *args, **kwargs)
+
+        def spy_chmod(path, mode, *args, **kwargs):
+            if ".astakos-md-export-" in str(path):
+                seen_dir_chmods.append(mode)
+            return real_chmod(path, mode, *args, **kwargs)
+
+        with patch("os.open", side_effect=spy_open), patch("os.chmod", side_effect=spy_chmod):
+            export_markdown(hermes_home=self.home, output_dir=priv_dest, as_of=self.as_of)
+
+        self.assertTrue(seen_file_modes)
+        self.assertTrue(all(m == 0o600 for m in seen_file_modes), seen_file_modes)
+        self.assertIn(0o700, seen_dir_chmods)
+        if os.name == "posix":
+            self.assertEqual(_stat.S_IMODE(priv_dest.lstat().st_mode), 0o700)
+            for md_file in priv_dest.rglob("*.md"):
+                self.assertEqual(_stat.S_IMODE(md_file.lstat().st_mode), 0o600)
+            for sub_dir in priv_dest.rglob("*"):
+                if sub_dir.is_dir():
+                    self.assertEqual(_stat.S_IMODE(sub_dir.lstat().st_mode), 0o700)
 
     def test_symlink_destination_rejected_when_supported(self) -> None:
         real_dir = self.root / "real_target"
