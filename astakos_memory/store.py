@@ -2362,6 +2362,7 @@ class AstakosStore:
             f"  json_extract(structured_value_json, '$.followup_v1.state'), "
             f"  ''"
             f")) NOT IN ({resolved_placeholders}) "
+            f"AND COALESCE(json_type(structured_value_json, '$.followup_v1.acknowledged'), '') != 'true' "
             f"AND expiry_is_current(valid_until, ?) AND {clause} "
             f"ORDER BY updated_at DESC",
             (ctx.user_id, *resolved_tokens, now_iso, *params),
