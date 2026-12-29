@@ -520,12 +520,12 @@ class MarkdownExportTests(unittest.TestCase):
         real_os_open = os.open
         calls = {"n": 0}
 
-        def flaky_os_open(path, *args, **kwargs):
-            if ".astakos-md-export-" in str(path):
+        def flaky_os_open(path, flags, *args, **kwargs):
+            if ".astakos-md-export-" in str(path) and (flags & os.O_CREAT):
                 calls["n"] += 1
                 if calls["n"] >= 2:
                     raise OSError("simulated disk full")
-            return real_os_open(path, *args, **kwargs)
+            return real_os_open(path, flags, *args, **kwargs)
 
         with patch("os.open", side_effect=flaky_os_open):
             with self.assertRaises(OSError):
