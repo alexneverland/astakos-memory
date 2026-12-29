@@ -2,16 +2,25 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
-## [Unreleased]
+## [0.2.0-rc.14] - 2026-12-29
 
-- **Phase 3.2 — Markdown / Obsidian Export (`astakos_memory/markdown_export.py`, `scripts/install_plugin.py`, `docs/MARKDOWN-EXPORT.md`)**:
-  - Add optional, explicitly owner-authorized, strictly read-only CLI exporter (`python -m astakos_memory.markdown_export --output <DIR> [--channel ...] [--include-historical] [--dry-run] [--owner ...] [--as-of ...]`).
+Phase 3.2 [Markdown / Obsidian Export](docs/MARKDOWN-EXPORT.md), paired with Follow-up Bridge `v0.1.0-rc.7` (schema v6) and Memory Explorer `v1.0.0-rc.3` (PR #61). Schema v3 unchanged; zero new dependencies; zero extra LLM calls.
+
+- **Optional, owner-authorized, strictly read-only CLI export (`astakos_memory/markdown_export.py`, `scripts/install_plugin.py`, `docs/MARKDOWN-EXPORT.md`)**:
+  - Run via `python -m astakos_memory.markdown_export --output <DIR> [--channel ...] [--include-historical] [--dry-run] [--owner ...] [--as-of ...]`.
   - Fail-closed owner verification via `owner-links.json` (refusing missing, corrupt, symlinked, or conflicting mappings); strictly excludes `forgotten`, `revoked`, erased, `session`, foreign-owner, other-profile, unverified-channel, secret, and `<private>` rows, plus embeddings, `structured_value_json` (`followup_v1` / Bridge data), `provenance_ref`, `last_feedback_by`, recall traces, and recovery queues.
   - Defaults to currently valid (`active`) records; historical (`expired`, `future`, `superseded`, `archived`) export requires explicit `--include-historical` opt-in.
   - Generates deterministic UTF-8 Obsidian-compatible Markdown notes (`README.md`, `memories/`, `entities/`, `categories/`) with YAML-safe frontmatter, escaped wikilinks/inline Markdown, Greek/Greeklish/emoji preservation, and collision-safe `<slug>--<hash8>.md` filenames (including Windows reserved-name protection).
-  - Enforces `--output` safety (no overwrite of non-empty dirs, no path traversal, no symlink/reparse points, no overlap with `$HERMES_HOME`), atomic sibling staging swap with cleanup on failure, fail-closed private permissions (POSIX `0700`/`0600` + `lstat()` check; Windows native Win32 NTFS protected DACLs via `CreateDirectoryW`/`SetNamedSecurityInfoW`/`GetNamedSecurityInfoW` for Python `3.11–3.14` with `FILE_PERSISTENT_ACLS` check), and zero database writes or LLM calls.
+  - Enforces `--output` safety (no overwrite of non-empty dirs, no path traversal, no symlink/reparse points, no overlap with `$HERMES_HOME`), atomic sibling staging swap with cleanup on failure, and zero database writes or LLM calls.
+  - **Fail-closed private permissions**: POSIX enforces and verifies `0700`/`0600` via `os.chmod` + `lstat()`. Windows (Python `3.11–3.14`) verifies `FILE_PERSISTENT_ACLS`, creates directories atomically via Win32 `CreateDirectoryW` with protected owner-only NTFS DACLs (`SY`, `BA`, current user SID), applies `SetNamedSecurityInfoW` with `PROTECTED_DACL_SECURITY_INFORMATION` to files, and verifies SDDLs via `GetNamedSecurityInfoW` during staging and after swap (does not rely on `os.chmod()` or Python `<3.13` `os.mkdir(mode=0o700)`).
   - Clearly documents that exported Markdown is a static external copy (later forgetting/erasure cannot revoke already exported files).
-  - Added `markdown_export.py` to `scripts/install_plugin.py` `PLUGIN_FILES` and comprehensive regression suite `tests/test_markdown_export.py`.
+  - Added `markdown_export.py` to `scripts/install_plugin.py` `PLUGIN_FILES` and regression suite `tests/test_markdown_export.py`.
+- **Verification (Hermes Python `3.14.9`)**:
+  - Paired Memory suite (`HERMES_WORKSPACE`, `ASTAKOS_BRIDGE_REPO`, `ASTAKOS_EXPLORER_REPO`): `562` ran (`561` passed, `0` failed, `0` errored, `1` skipped: POSIX-only `test_posix_permission_fail_closed` on Windows, verified on Linux CI Python `3.11` & `3.12`).
+  - Paired Bridge `v0.1.0-rc.7` suite (`ASTAKOS_REQUIRE_PAIRED_MEMORY=1`, `BRIDGE_TEST_HERMES=1`): `296/296` passed (`0` skips).
+  - Explorer `v1.0.0-rc.3` compatibility suite: `38/38` Python + `1/1` Node JS (`test_activity_refresh.js`), `0` skips.
+  - Hermes `plugins_install_scan.scan_plugin` on installed `plugins/astakos-memory`: `verdict=safe` (`5` pre-existing `unicode_escape_chain` baseline findings, `0` new).
+  - GitHub CI `3/3` green on PR #61 (`f74df32`); Codex review completed with `0` findings.
 
 ## [0.2.0-rc.13] - 2026-12-29
 
