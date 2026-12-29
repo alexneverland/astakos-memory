@@ -2599,7 +2599,8 @@ class AstakosMemoryProvider(MemoryProvider):
                         or fact.get("verification_state") != "user_confirmed"
                         or fact.get("visibility") not in {"global", "user_private"}
                         or not is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"),
-                                                           fact.get("structured_value"))):
+                                                           fact.get("structured_value"),
+                                                           include_acknowledged=True)):
                     return reject("reminder_unavailable_or_stale")
                 old = project_followup_for_shortlist(fact.get("structured_value"))
                 if not old or old.get("responsibility") == "agent" or not lifecycle_schedule_allowed(fact, check_at, now):

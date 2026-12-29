@@ -365,11 +365,21 @@ def is_tracked_followup_fact(memory_type: Any, relation_type: Any, structured_va
     return bool(envelope and envelope.get("episode_key"))
 
 
-def is_pending_tracked_followup(memory_type: Any, relation_type: Any, structured_value: Any) -> bool:
+def is_pending_tracked_followup(
+    memory_type: Any,
+    relation_type: Any,
+    structured_value: Any,
+    *,
+    include_acknowledged: bool = False,
+) -> bool:
     if not is_tracked_followup_fact(memory_type, relation_type, structured_value):
         return False
     envelope = project_followup_for_shortlist(structured_value)
-    return bool(envelope and envelope["status"] in FOLLOWUP_PENDING and envelope.get("acknowledged") is not True)
+    return bool(
+        envelope
+        and envelope["status"] in FOLLOWUP_PENDING
+        and (include_acknowledged or envelope.get("acknowledged") is not True)
+    )
 
 
 def followup_sort_key(fact: Mapping[str, Any]) -> Tuple[str, str, str]:

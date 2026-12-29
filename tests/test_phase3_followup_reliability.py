@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
+from astakos_memory import AstakosMemoryProvider
 from astakos_memory.authz import AccessContext, canonical_profile_id
 from astakos_memory.curator import AstakosCurator, _CURATOR_SYSTEM_PROMPT
 from astakos_memory.embedder import HashEmbedder
@@ -422,6 +423,61 @@ class Phase3FollowupReliabilityTests(unittest.TestCase):
         amb_res = amb_curator.curate_turn("Got the shoes for Jordan.", "Great.", ctx=self.desktop_ctx, now=t2)
         self.assertEqual(amb_res["ops_applied"], 0)
         self.assertEqual(amb_res["results"][0]["reason"], "clarification_required")
+
+    def test_schedule_reminder_allows_rescheduling_acknowledged_ongoing_item(self) -> None:
+        (self.mem_dir / "owner-links.json").write_text(
+            json.dumps({"desktop": {"desk-actor": self.owner}}),
+            encoding="utf-8",
+        )
+        (self.mem_dir / "config.json").write_text(json.dumps({}), encoding="utf-8")
+        pv = AstakosMemoryProvider()
+        self.addCleanup(pv.shutdown)
+        pv.initialize(
+            "desk-sched",
+            hermes_home=str(self.home),
+            db_path=str(self.mem_dir / "astakos_memory.db"),
+            platform="desktop",
+            gateway_session_key="agent:main:local:dm:desk-actor",
+            embedder=HashEmbedder(),
+            is_multiplexed=True,
+        )
+        pv.on_turn_start(1, "Check back on Maya's shift in two hours.", author_id="desk-actor")
+        tctx = pv._turn_ctx()
+        now = datetime.now(timezone.utc)
+        added = pv._store.add_fact(
+            "Maya is on shift today.",
+            ctx=tctx,
+            entity="Maya",
+            attribute="shift",
+            memory_type="fact",
+            visibility="user_private",
+            verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "commitment",
+                "status": "in_progress",
+                "responsibility": "owner",
+                "episode_key": "maya-ack-resched",
+                "start_at": now.isoformat(),
+                "acknowledged": True,
+            }},
+            now=now,
+        )
+        self.assertEqual(added["status"], "added", added)
+        self.assertEqual(pv._store.list_active_pending_followups(tctx, now=now), [])
+        future = (now + timedelta(hours=2)).replace(microsecond=0).isoformat()
+        res = json.loads(pv.handle_tool_call("astakos_schedule_reminder", {
+            "action": "reschedule",
+            "fact_id": added["id"],
+            "expected_revision": added["revision"],
+            "check_at": future,
+        }))
+        self.assertEqual(res["status"], "committed", res)
+        pending = pv._store.list_active_pending_followups(tctx, now=datetime.now(timezone.utc) + timedelta(seconds=1))
+        self.assertEqual(len(pending), 1)
+        env = pending[0]["structured_value"]["followup_v1"]
+        self.assertNotIn("acknowledged", env)
+        self.assertEqual(env["check_at"], future)
+        self.assertEqual(env["status"], "scheduled")
 
     def test_prompt_contract_is_language_agnostic_and_covers_all_four_cases(self) -> None:
         self.assertIn("acknowledged", _CURATOR_SYSTEM_PROMPT)
