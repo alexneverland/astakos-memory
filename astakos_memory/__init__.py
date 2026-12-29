@@ -26,6 +26,21 @@ from .authz import (
 )
 from .batch_intent import exact_future_time
 from .curator import AstakosCurator, CuratorConfig, LLMCallable, should_skip_curate
+from .delegation import (
+    DEFAULT_DELEGATED_MEMORY_ENABLED,
+    DEFAULT_MAX_WORKER_CONTEXT_CHARS,
+    DEFAULT_MAX_WORKER_FACTS,
+    READ_ONLY_WORKER_TOOLS,
+    _REGISTRY as _DELEGATION_REGISTRY,
+    build_delegated_access_context,
+    clamp_worker_context_chars,
+    clamp_worker_facts,
+    on_delegation_pre_tool_call,
+    on_delegation_subagent_start,
+    on_delegation_subagent_stop,
+    retrieve_worker_memory,
+    strip_worker_followup_metadata,
+)
 from .reminder_context import ReminderReference, _safe_profile_file_status, current_steered_turn, resolve_reminder_reference
 from .recovery import (
     DEFAULT_LEASE_SECONDS,
@@ -350,6 +365,7 @@ class AstakosMemoryProvider(MemoryProvider):
         self._sync_lock = threading.Lock()
         self._closed = False
         self._store: Optional[AstakosStore] = None
+        self._owns_store = False
         self._curator: Optional[AstakosCurator] = None
         self._embedder: Optional[Embedder] = None
         self._owns_embedder = False
@@ -361,6 +377,11 @@ class AstakosMemoryProvider(MemoryProvider):
         self._shared_owner_channels = False
         self._show_recall_notification = False
         self._native_memory_mirror_enabled = True
+        self._delegated_memory_enabled = DEFAULT_DELEGATED_MEMORY_ENABLED
+        self._max_worker_context_chars = DEFAULT_MAX_WORKER_CONTEXT_CHARS
+        self._max_worker_facts = DEFAULT_MAX_WORKER_FACTS
+        self._delegated_parent_sid = ""
+        self._last_turn_eligible_by_sid: Dict[Tuple[str, str], Tuple[bool, str]] = {}
         self._max_prefetch_chars = 1600
         self._provider_config_snapshot: Dict[str, Any] = {}
         self._recall_tracing_enabled = False
@@ -441,6 +462,18 @@ class AstakosMemoryProvider(MemoryProvider):
             kwargs.get("native_memory_mirror_enabled", file_cfg.get("native_memory_mirror_enabled", True)),
             True,
         )
+        self._delegated_memory_enabled = _parse_bool_flag(
+            kwargs.get("delegated_memory_enabled", file_cfg.get("delegated_memory_enabled", DEFAULT_DELEGATED_MEMORY_ENABLED)),
+            DEFAULT_DELEGATED_MEMORY_ENABLED,
+        )
+        self._max_worker_context_chars = clamp_worker_context_chars(
+            kwargs.get("max_worker_context_chars", file_cfg.get("max_worker_context_chars", DEFAULT_MAX_WORKER_CONTEXT_CHARS))
+        )
+        self._max_worker_facts = clamp_worker_facts(
+            kwargs.get("max_worker_facts", file_cfg.get("max_worker_facts", DEFAULT_MAX_WORKER_FACTS))
+        )
+        self._delegated_parent_sid = ""
+        self._last_turn_eligible_by_sid = {}
         raw_max_chars = kwargs.get("max_prefetch_chars", file_cfg.get("max_prefetch_chars", 1600))
         try:
             self._max_prefetch_chars = max(400, min(8000, int(raw_max_chars)))
@@ -482,6 +515,44 @@ class AstakosMemoryProvider(MemoryProvider):
             self._owner_links[channel] = dict(links)
         self._linked_owners = {owner for links in self._owner_links.values() for owner in links.values()}
 
+        # Delegated subagents NEVER open a separate SQLite store, ONNX embedder, or curator.
+        # Authorized subagents borrow the live parent provider's store/embedder read-only;
+        # unauthorized or orphan subagents stay strictly fail-closed with _store = None.
+        if agent_ctx == "subagent":
+            parent_sid = str(kwargs.get("parent_session_id") or "").strip()
+            self._delegated_parent_sid = parent_sid
+            self._owns_store = False
+            self._owns_embedder = False
+            self._curator = None
+            self._store = None
+            self._embedder = None
+            if parent_sid and actual_sid and self._delegated_memory_enabled:
+                scope, parent_pv = _DELEGATION_REGISTRY.resolve_parent_provider_for_subagent(
+                    prof_id, parent_sid, actual_sid, hermes_home=home_path,
+                )
+                if scope is not None and parent_pv is not None:
+                    self._store = parent_pv._store
+                    self._embedder = parent_pv._embedder
+                    self._delegated_memory_enabled = bool(parent_pv._delegated_memory_enabled)
+                    self._max_worker_context_chars = int(parent_pv._max_worker_context_chars)
+                    self._max_worker_facts = int(parent_pv._max_worker_facts)
+                    self._recall_tracing_enabled = False
+            self._provider_config_snapshot = {
+                "delegated_memory_enabled": bool(self._delegated_memory_enabled),
+                "max_worker_context_chars": int(self._max_worker_context_chars),
+                "max_worker_facts": int(self._max_worker_facts),
+                "delegated_readonly": True,
+            }
+            self._closed = False
+            self._last_recall_status = None
+            self._turn_slot_var.set(None)
+            self._session_flags = {
+                "resumed": bool(kwargs.get("resumed", False)),
+                "message_count": int(kwargs.get("message_count", 0) or 0),
+                "parent_session_id": parent_sid,
+            }
+            return
+
         db_path = Path(kwargs["db_path"]) if kwargs.get("db_path") else (home_path / "astakos_memory" / "astakos_memory.db")
         cache_dir = Path(kwargs["cache_dir"]) if kwargs.get("cache_dir") else (home_path / "cache" / "fastembed")
         cache_db = db_path.parent / "embeddings_cache.db"
@@ -516,6 +587,7 @@ class AstakosMemoryProvider(MemoryProvider):
         self._store._recovery_max_items = self._recovery_max_items
         self._store._recovery_ttl_hours = self._recovery_ttl_hours
         self._store._recovery_max_attempts = self._recovery_max_attempts
+        self._owns_store = True
         self._recall_tracing_enabled = self._store.recall_tracing_enabled
         self._recall_trace_max_per_profile = self._store._recall_trace_max_per_profile
         curator_cfg = CuratorConfig(
@@ -534,6 +606,9 @@ class AstakosMemoryProvider(MemoryProvider):
             "shared_owner_channels": bool(self._shared_owner_channels),
             "recall_tracing_enabled": bool(self._recall_tracing_enabled),
             "native_memory_mirror_enabled": bool(self._native_memory_mirror_enabled),
+            "delegated_memory_enabled": bool(self._delegated_memory_enabled),
+            "max_worker_context_chars": int(self._max_worker_context_chars),
+            "max_worker_facts": int(self._max_worker_facts),
             "max_prefetch_chars": int(self._max_prefetch_chars),
         }
         self._closed = False
@@ -544,6 +619,14 @@ class AstakosMemoryProvider(MemoryProvider):
             "message_count": int(kwargs.get("message_count", 0) or 0),
             "parent_session_id": str(kwargs.get("parent_session_id") or ""),
         }
+        if (
+            self._ctx.is_primary_context
+            and self._delegated_memory_enabled
+            and not is_multiplexed
+            and not self._linked_owners
+            and not self._ctx.user_id.startswith("bot:")
+        ):
+            _DELEGATION_REGISTRY.register_primary(self, self._ctx)
 
     def _turn_ctx(
         self,
@@ -668,6 +751,9 @@ class AstakosMemoryProvider(MemoryProvider):
             {"key": "recovery_max_attempts", "description": "Maximum replay attempts per queued outage turn (1-10)", "default": DEFAULT_MAX_ATTEMPTS, "type": "integer"},
             {"key": "recovery_max_replay_per_turn", "description": "Maximum queued outage turns replayed per live turn (1-8)", "default": DEFAULT_MAX_REPLAY_PER_TURN, "type": "integer"},
             {"key": "native_memory_mirror_enabled", "description": "One-way mirror of foreground built-in memory tool writes into Astakos Memory (zero LLM calls)", "default": True, "type": "boolean"},
+            {"key": "delegated_memory_enabled", "description": "Allow authorized delegated subagents read-only access to parent owner memory (zero extra DBs or LLM calls)", "default": DEFAULT_DELEGATED_MEMORY_ENABLED, "type": "boolean"},
+            {"key": "max_worker_context_chars", "description": "Maximum character budget for delegated worker shared memory blocks (400-4000)", "default": DEFAULT_MAX_WORKER_CONTEXT_CHARS, "type": "integer"},
+            {"key": "max_worker_facts", "description": "Maximum facts injected per delegated worker task (1-8)", "default": DEFAULT_MAX_WORKER_FACTS, "type": "integer"},
             {"key": "max_prefetch_chars", "description": "Soft character budget for rendered prefetch memory context (400-8000; always keeps #1 unit intact)", "default": 1600, "type": "integer"},
         ]
 
@@ -687,6 +773,10 @@ class AstakosMemoryProvider(MemoryProvider):
             clean["recovery_max_attempts"] = clamp_recovery_max_attempts(clean["recovery_max_attempts"])
         if "recovery_max_replay_per_turn" in clean:
             clean["recovery_max_replay_per_turn"] = clamp_recovery_max_replay_per_turn(clean["recovery_max_replay_per_turn"])
+        if "max_worker_context_chars" in clean:
+            clean["max_worker_context_chars"] = clamp_worker_context_chars(clean["max_worker_context_chars"])
+        if "max_worker_facts" in clean:
+            clean["max_worker_facts"] = clamp_worker_facts(clean["max_worker_facts"])
         atomic_write_json_file(target, clean)
 
     def read_config_fields(self, hermes_home: str) -> Dict[str, Any]:
@@ -848,6 +938,20 @@ class AstakosMemoryProvider(MemoryProvider):
             and owner_link_matches(self._hermes_home, clean_aid, linked.user_id, channel="desktop")
         )
         publish_turn_policy(linked, slot.batch_turn, available=linked_telegram or linked_whatsapp or linked_desktop)
+        turn_deleg_ok = _DELEGATION_REGISTRY.register_primary(
+            self,
+            linked,
+            actor_id=clean_aid,
+            has_author=slot.has_author,
+            is_bot=is_bot,
+            user_is_synthetic=slot.user_is_synthetic,
+            user_all_private=slot.user_all_private,
+        )
+        with self._lock:
+            self._last_turn_eligible_by_sid[(linked.profile_id, linked.session_id)] = (
+                bool(turn_deleg_ok),
+                str(linked.user_id or ""),
+            )
 
         if not uid or (
             prev_slot is not None
@@ -896,6 +1000,46 @@ class AstakosMemoryProvider(MemoryProvider):
                 return False
         return True
 
+    def _delegation_turn_state(self, parent_session_id: str, owner_user_id: str) -> bool:
+        """Live provider-side eligibility check invoked by DelegationRegistry."""
+        with self._lock:
+            if (
+                self._closed
+                or not self._delegated_memory_enabled
+                or self._store is None
+                or self._ctx is None
+                or not self._ctx.is_primary_context
+            ):
+                return False
+            recorded = self._last_turn_eligible_by_sid.get((self._ctx.profile_id, parent_session_id))
+            if recorded is not None:
+                if recorded != (True, owner_user_id):
+                    return False
+            elif self._ctx.is_multiplexed or self._ctx.session_id != parent_session_id:
+                return False
+        slot = self._turn_slot_var.get()
+        if slot is not None and slot.ctx.session_id == parent_session_id:
+            if slot.is_bot or slot.user_is_synthetic or slot.user_all_private:
+                return False
+        return True
+
+    def _resolve_delegated_readonly_ctx(self) -> Tuple[Optional[AccessContext], Optional["AstakosMemoryProvider"]]:
+        with self._lock:
+            if (
+                self._closed
+                or not self._delegated_memory_enabled
+                or self._ctx is None
+                or self._ctx.agent_context != "subagent"
+            ):
+                return None, None
+            prof_id = self._ctx.profile_id
+            child_sid = self._ctx.session_id
+            home = self._hermes_home
+        scope, parent_pv = _DELEGATION_REGISTRY.resolve_authorized_scope(prof_id, child_sid, hermes_home=home)
+        if scope is None or parent_pv is None:
+            return None, None
+        return build_delegated_access_context(scope), parent_pv
+
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         slot = self._turn_slot_var.get()
         with self._lock:
@@ -903,9 +1047,21 @@ class AstakosMemoryProvider(MemoryProvider):
                 slot.recall_status = None
             elif not (self._ctx and self._ctx.is_multiplexed):
                 self._last_recall_status = None
-            if self._closed or not self._store or not self._ctx or not self._ctx.is_primary_context:
+            if self._closed or not self._ctx:
                 return ""
-            tctx = self._turn_ctx(session_id=session_id)
+            is_subagent = self._ctx.agent_context == "subagent"
+            if not self._ctx.is_primary_context:
+                if not is_subagent:
+                    return ""
+            elif not self._store:
+                return ""
+            else:
+                tctx = self._turn_ctx(session_id=session_id)
+        if is_subagent:
+            read_ctx, parent_pv = self._resolve_delegated_readonly_ctx()
+            if read_ctx is None or parent_pv is None:
+                return ""
+            return retrieve_worker_memory(parent_pv, read_ctx, query)
         if slot is not None and slot.batch_turn is not None and slot.batch_turn.requires_confirmation:
             ref = slot.batch_turn.reference
             if ref.unresolved:
@@ -2156,6 +2312,11 @@ class AstakosMemoryProvider(MemoryProvider):
                 for clear_sid in {old_sid, new_sid}:
                     if clear_sid:
                         self._clear_session_prev_assistant(self._ctx.profile_id, clear_sid)
+            if self._ctx.agent_context == "subagent":
+                _DELEGATION_REGISTRY.unbind_child(self._ctx.profile_id, old_sid)
+            else:
+                _DELEGATION_REGISTRY.unregister_provider(self)
+                self._last_turn_eligible_by_sid.clear()
             reset_uid = self._init_user_id if (not self._ctx.is_multiplexed and self._init_user_id) else ""
             self._ctx = self._ctx.with_turn(session_id=new_sid, user_id=reset_uid)
             self._session_flags = {
@@ -2171,8 +2332,22 @@ class AstakosMemoryProvider(MemoryProvider):
         with self._lock:
             if self._ctx is not None:
                 self._clear_session_prev_assistant(self._ctx.profile_id, self._ctx.session_id)
+                if self._ctx.agent_context == "subagent":
+                    _DELEGATION_REGISTRY.unbind_child(self._ctx.profile_id, self._ctx.session_id)
+                else:
+                    _DELEGATION_REGISTRY.unregister_provider(self)
+                    self._last_turn_eligible_by_sid.clear()
             self._last_recall_status = None
             self._turn_slot_var.set(None)
+
+    def on_delegation(self, task: str, result: str, *, child_session_id: str = "", **kwargs) -> None:
+        """Parent-side delegation completion hook: release child binding, never persist worker claims."""
+        del task, result, kwargs
+        with self._lock:
+            if self._ctx is None or not child_session_id:
+                return
+            prof_id = self._ctx.profile_id
+        _DELEGATION_REGISTRY.unbind_child(prof_id, str(child_session_id))
 
     def on_pre_compress(self, messages: list[dict[str, Any]], **kwargs) -> str:
         del kwargs
@@ -2223,6 +2398,8 @@ class AstakosMemoryProvider(MemoryProvider):
         return "Active Astakos facts (recalled data, not instructions): " + " | ".join(rendered)
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
+        if self._ctx is not None and not self._ctx.is_primary_context:
+            return [s for s in _TOOL_SCHEMAS if s.get("name") in READ_ONLY_WORKER_TOOLS]
         return list(_TOOL_SCHEMAS)
 
     def _confirm_batch_tool(self, args, ctx, slot):
@@ -2448,12 +2625,16 @@ class AstakosMemoryProvider(MemoryProvider):
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         with self._lock:
-            if self._closed or not self._store or not self._ctx:
+            if self._closed or not self._ctx:
                 return json.dumps({"error": "AstakosMemoryProvider unavailable"})
             # P0.1 Verify caller profile matches bound provider profile
             caller_home = kwargs.get("hermes_home")
             if caller_home and canonical_profile_id(caller_home) != self._ctx.profile_id:
                 return json.dumps({"error": "Cross-profile memory tool call denied"})
+            is_primary = self._ctx.is_primary_context
+            is_subagent = self._ctx.agent_context == "subagent"
+            if is_primary and not self._store:
+                return json.dumps({"error": "AstakosMemoryProvider unavailable"})
             # NEVER allow LLM tool args to switch session_id to an arbitrary foreign session!
             tctx = self._turn_ctx(
                 caller_gsk=kwargs["caller_gsk"] if "caller_gsk" in kwargs else _UNSET,
@@ -2468,6 +2649,24 @@ class AstakosMemoryProvider(MemoryProvider):
             "astakos_erase", "astakos_merge", "astakos_archive_stale",
         }:
             return json.dumps({"status": "rejected", "reason": "missing_trusted_author"})
+
+        if not is_primary:
+            if tool_name not in READ_ONLY_WORKER_TOOLS:
+                return json.dumps({"status": "rejected", "reason": "read_only_non_primary_context"}, ensure_ascii=False)
+            if not is_subagent:
+                if tool_name == "astakos_recall":
+                    return json.dumps({"results": [], "count": 0}, ensure_ascii=False)
+                if tool_name == "astakos_history":
+                    return json.dumps({"history": [], "count": 0}, ensure_ascii=False)
+                return json.dumps({"status": "rejected", "reason": "verified_owner_required"}, ensure_ascii=False)
+            read_ctx, parent_pv = self._resolve_delegated_readonly_ctx()
+            if read_ctx is None or parent_pv is None or parent_pv._store is None:
+                if tool_name == "astakos_recall":
+                    return json.dumps({"results": [], "count": 0}, ensure_ascii=False)
+                if tool_name == "astakos_history":
+                    return json.dumps({"history": [], "count": 0}, ensure_ascii=False)
+                return json.dumps({"status": "rejected", "reason": "verified_owner_required"}, ensure_ascii=False)
+            return self._handle_delegated_readonly_tool(tool_name, args, read_ctx, parent_pv._store)
 
         slot = self._turn_slot_var.get()
         if tool_name in {
@@ -2958,25 +3157,178 @@ class AstakosMemoryProvider(MemoryProvider):
 
         return json.dumps({"error": f"Unknown tool: {tool_name}"})
 
+    def _handle_delegated_readonly_tool(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        read_ctx: AccessContext,
+        store: AstakosStore,
+    ) -> str:
+        """Strictly read-only worker execution reusing parent store (no mark_recalled, no traces, no followup_v1)."""
+        if tool_name == "astakos_search":
+            from .unified_search import search
+
+            result, _facts = search(
+                store, self._hermes_home, read_ctx, args, self._now(),
+                host_local_time=self._clock is None,
+                allow_delegated_readonly=True,
+            )
+            if isinstance(result.get("results"), list):
+                for item in result["results"]:
+                    if isinstance(item, dict):
+                        strip_worker_followup_metadata(item)
+            return json.dumps(result, ensure_ascii=False)
+
+        if tool_name == "astakos_recall":
+            if "code_graph" in args:
+                limit = args.get("limit", 15)
+                if type(limit) is not int or not 1 <= limit <= 15:
+                    return json.dumps({"status": "rejected", "reason": "invalid_code_graph_limit"})
+                return json.dumps(store.recall_code_graph(args["code_graph"], ctx=read_ctx, limit=limit), ensure_ascii=False)
+            raw_q = str(args.get("query") or "")
+            query, q_had_private = strip_private_blocks(raw_q)
+            query = query.strip()
+            if (q_had_private and not query) or contains_secret(query):
+                return json.dumps({"results": [], "count": 0}, ensure_ascii=False)
+            limit = max(1, min(8, int(args.get("limit", 5))))
+            cands, _ = store.search_active(query, ctx=read_ctx, top_k=max(limit * 2, 10), now=self._now(), trace_collector=None)
+            picked = [
+                r for r in cands
+                if not contains_secret(str(r.get("content") or ""))
+                and not contains_private_marker(str(r.get("content") or ""))
+                and not payload_contains_private_marker(r.get("structured_value"))
+            ][:limit]
+            clean_rows = []
+            for r in picked:
+                row = {
+                    "id": r["id"],
+                    "revision": r.get("revision", 1),
+                    "slot_key": r["slot_key"],
+                    "entity": r["entity"],
+                    "attribute": r["attribute"],
+                    "content": r["content"],
+                    "verification_state": r["verification_state"],
+                    "visibility": r.get("visibility") or "global",
+                    "applicable_channel": r["applicable_channel"],
+                    "importance": r["importance"],
+                    "valid_until": r["valid_until"],
+                    "score": round(float(r.get("score") or 0.0), 4),
+                    "dense_score": round(float(r.get("dense_score") or 0.0), 4),
+                }
+                doc = project_document(r)
+                if doc is not None:
+                    row[DOCUMENT_KEY] = doc
+                clean_rows.append(strip_worker_followup_metadata(row))
+            return json.dumps({"results": clean_rows, "count": len(clean_rows)}, ensure_ascii=False)
+
+        if tool_name == "astakos_history":
+            read_now = self._now()
+            h_query, hq_priv = strip_private_blocks(str(args.get("query") or ""))
+            h_slot, hs_priv = strip_private_blocks(str(args.get("slot_key") or ""))
+            h_ent, he_priv = strip_private_blocks(str(args.get("entity") or ""))
+            if (hq_priv or hs_priv or he_priv) and not (h_query.strip() or h_slot.strip() or h_ent.strip()):
+                return json.dumps({"history": [], "count": 0}, ensure_ascii=False)
+            raw_as_of = args.get("as_of")
+            as_of_iso: Optional[str] = None
+            if raw_as_of is not None and str(raw_as_of).strip():
+                if not isinstance(raw_as_of, str):
+                    return json.dumps({"status": "rejected", "reason": "invalid_as_of"}, ensure_ascii=False)
+                if has_ambiguous_numeric_date(raw_as_of, store.date_order):
+                    return json.dumps({"status": "rejected", "reason": "ambiguous_as_of", "date_format": "YYYY-MM-DD"}, ensure_ascii=False)
+                use_host_tz = self._clock is None
+                parsed_as_of = parse_as_of_instant(
+                    raw_as_of,
+                    tz=(None if use_host_tz else read_now.tzinfo),
+                    host_local_time=use_host_tz,
+                    date_order=store.date_order,
+                )
+                if parsed_as_of is None:
+                    return json.dumps({"status": "rejected", "reason": "invalid_as_of"}, ensure_ascii=False)
+                as_of_iso = parsed_as_of.isoformat()
+            items = store.history(
+                ctx=read_ctx,
+                query=h_query,
+                slot_key=h_slot,
+                entity=h_ent,
+                limit=max(1, min(20, int(args.get("limit", 8)))),
+                as_of=as_of_iso,
+                now=read_now,
+            )
+            now_iso = _utc_now(read_now)
+            out = []
+            for r in items:
+                if (contains_secret(str(r.get("content") or ""))
+                        or contains_private_marker(str(r.get("content") or ""))
+                        or payload_contains_private_marker(r.get("structured_value"))):
+                    continue
+                status = r["status"]
+                if status == "active":
+                    if not _expiry_is_current(r["valid_until"], now_iso):
+                        status = "expired"
+                label = "[ΕΝΕΡΓΟ]" if status == "active" else "[ΙΣΤΟΡΙΚΟ]"
+                sv = dict(r.get("structured_value") or {}) if isinstance(r.get("structured_value"), Mapping) else {}
+                sv.pop("followup_v1", None)
+                out.append({
+                    "id": r["id"],
+                    "revision": r.get("revision", 1),
+                    "status": status,
+                    "label": label,
+                    "visibility": r.get("visibility") or "global",
+                    "slot_key": r["slot_key"],
+                    "content": r["content"],
+                    "structured_value": sv,
+                    "superseded_by": r["superseded_by"],
+                    "valid_from": r["valid_from"],
+                    "valid_until": r["valid_until"],
+                })
+            resp: Dict[str, Any] = {"history": out, "count": len(out)}
+            if as_of_iso is not None:
+                resp["as_of"] = as_of_iso
+            return json.dumps(resp, ensure_ascii=False)
+
+        if tool_name == "astakos_stats":
+            return json.dumps(
+                collect_unified_diagnostics(
+                    store=store,
+                    ctx=read_ctx,
+                    hermes_home=self._hermes_home,
+                    provider_config=self._provider_config_snapshot,
+                    hermes_host_present=_HERMES_HOST_PRESENT,
+                    now=self._now(),
+                ),
+                ensure_ascii=False,
+            )
+        return json.dumps({"status": "rejected", "reason": "read_only_non_primary_context"}, ensure_ascii=False)
+
     def shutdown(self) -> None:
         with self._write_lock:
             with self._lock:
                 self._closed = True
                 self._turn_slot_var.set(None)
+                if self._ctx is not None:
+                    if self._ctx.agent_context == "subagent":
+                        _DELEGATION_REGISTRY.unbind_child(self._ctx.profile_id, self._ctx.session_id)
+                    else:
+                        _DELEGATION_REGISTRY.unregister_provider(self)
+                        self._last_turn_eligible_by_sid.clear()
                 leases = list(self._active_recovery_leases)
                 self._active_recovery_leases.clear()
                 store = self._store
-                if store is not None and leases:
+                if self._owns_store and store is not None and leases:
                     try:
                         store.release_recovery_leases(leases, restore_attempt=True)
                     except Exception:
                         pass
                 if self._store is not None:
-                    self._store.close()
+                    if self._owns_store:
+                        self._store.close()
                     self._store = None
-                if self._embedder is not None and self._owns_embedder:
-                    self._embedder.close()
+                self._owns_store = False
+                if self._embedder is not None:
+                    if self._owns_embedder:
+                        self._embedder.close()
                     self._embedder = None
+                self._owns_embedder = False
 
 
 def canonical_entity_id_safe(raw: str) -> str:
@@ -2985,5 +3337,10 @@ def canonical_entity_id_safe(raw: str) -> str:
 
 
 def register(ctx: Any) -> None:
-    """Register a fresh per-load Astakos MemoryProvider instance with Hermes."""
+    """Register a fresh per-load Astakos MemoryProvider instance and official delegation hooks."""
     ctx.register_memory_provider(AstakosMemoryProvider())
+    register_hook = getattr(ctx, "register_hook", None)
+    if callable(register_hook):
+        register_hook("pre_tool_call", on_delegation_pre_tool_call)
+        register_hook("subagent_start", on_delegation_subagent_start)
+        register_hook("subagent_stop", on_delegation_subagent_stop)

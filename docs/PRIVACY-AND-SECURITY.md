@@ -72,6 +72,12 @@ Astakos Memory keeps `schema_meta.schema_version = '3'` (no coordinated Bridge o
 - **No reverse writes or dual-write corruption**: Astakos never modifies `MEMORY.md` or `USER.md`. Because Hermes lacks an SDK API to suppress native prompt snapshots or propagate Astakos erasures back to native files, users who permanently erase a fact in Astakos must separately remove any copy in `MEMORY.md` / `USER.md`.
 - **Read-only, zero-PII unified diagnostics**: `astakos_memory/diagnostics.py` opens foreign/standalone databases with `mode=ro`, `PRAGMA query_only=ON`, and `PRAGMA trusted_schema=OFF`, uses symlink-safe checks (`_safe_profile_file_status`), inspects `MEMORY.md`/`USER.md` for existence only (never content), and emits only versions, schema numbers, integrity flags, channel names, and aggregate counters—never fact text, credentials, `.env` values, or native actor/owner IDs.
 
+## Shared Multi-Agent Memory Delegation (Phase 3.4)
+
+- **Single owner, strictly read-only workers**: Authorized delegated subagents borrow the live parent provider's store and embedder read-only (`_owns_store = False`, `_owns_embedder = False`, `_curator = None`). Non-primary contexts never expose write schemas and unconditionally reject write tools (`read_only_non_primary_context`, preserving `missing_trusted_author` for unauthenticated linked-owner write attempts).
+- **Live revocation & isolation**: `DelegationRegistry` resolves callers fail-closed on multiplexed gateways, revalidates live parent session state (non-bot, non-synthetic, non-all-private, DM route) and live `owner-links.json` on every access, enforces `MAX_DELEGATION_DEPTH = 4`, and cascades revocation on parent `shutdown()`, `on_session_end()`, `on_session_switch()`, `on_delegation()`, and `subagent_stop`.
+- **No Bridge, write, or circular leakage**: Read-only worker retrieval never calls `mark_recalled()`, never records recall traces, strips `followup_v1` / `followups` metadata, filters out private/secret/expired/revoked/forgotten/erased facts, and wraps `delegate_task` context inside `<astakos-shared-memory>` tags stripped by `hygiene.py`. See [Shared multi-agent memory](SHARED-MULTI-AGENT-MEMORY.md).
+
 ## Grouped reminder confirmation
 
 Grouped turns deny ordinary Memory writes and share their mutation verdict with
