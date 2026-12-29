@@ -21,6 +21,10 @@ from astakos_memory.markdown_export import (
     ExportDestinationError,
     _note_stem,
     _safe_slug,
+    _win_current_user_sid,
+    _win_read_dacl_sddl,
+    _win_set_private_dacl,
+    _win_verify_private_dacl_sddl,
     export_markdown,
     main as export_main,
     resolve_export_scope,
@@ -537,8 +541,6 @@ class MarkdownExportTests(unittest.TestCase):
     def test_owner_only_permissions_enforced_on_export_and_replace(self) -> None:
         import stat as _stat
 
-        # Verify staging and files request owner-only modes (0o700 / 0o600) across all platforms,
-        # and verify actual POSIX modes when replacing an existing 0o700 directory.
         priv_dest = self.root / "priv_out"
         priv_dest.mkdir(mode=0o700)
         if os.name == "posix":
@@ -549,7 +551,7 @@ class MarkdownExportTests(unittest.TestCase):
         real_chmod = os.chmod
 
         def spy_open(path, flags, mode=0o777, *args, **kwargs):
-            if ".astakos-md-export-" in str(path):
+            if ".astakos-md-export-" in str(path) and (flags & os.O_CREAT):
                 seen_file_modes.append(mode)
             return real_os_open(path, flags, mode, *args, **kwargs)
 
@@ -563,14 +565,186 @@ class MarkdownExportTests(unittest.TestCase):
 
         self.assertTrue(seen_file_modes)
         self.assertTrue(all(m == 0o600 for m in seen_file_modes), seen_file_modes)
-        self.assertIn(0o700, seen_dir_chmods)
         if os.name == "posix":
+            self.assertIn(0o700, seen_dir_chmods)
             self.assertEqual(_stat.S_IMODE(priv_dest.lstat().st_mode), 0o700)
             for md_file in priv_dest.rglob("*.md"):
                 self.assertEqual(_stat.S_IMODE(md_file.lstat().st_mode), 0o600)
             for sub_dir in priv_dest.rglob("*"):
                 if sub_dir.is_dir():
                     self.assertEqual(_stat.S_IMODE(sub_dir.lstat().st_mode), 0o700)
+        else:
+            # Windows must not claim or depend on POSIX chmod for NTFS ACL enforcement.
+            self.assertEqual(seen_dir_chmods, [])
+            user_sid = _win_current_user_sid()
+            for p in [priv_dest, *priv_dest.rglob("*")]:
+                sddl = _win_read_dacl_sddl(p)
+                _win_verify_private_dacl_sddl(sddl, user_sid)
+
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS ACL test")
+    def test_windows_ntfs_acls_enforced_on_staging_notes_new_and_replaced_targets(self) -> None:
+        user_sid = _win_current_user_sid()
+        shared_parent = self.root / "shared_parent"
+        shared_parent.mkdir()
+        subprocess.check_call(
+            ["icacls", str(shared_parent), "/grant", "BUILTIN\\Users:(OI)(CI)(RX)"],
+            stdout=subprocess.DEVNULL,
+        )
+        parent_sddl = _win_read_dacl_sddl(shared_parent)
+        with self.assertRaises(ExportDestinationError):
+            _win_verify_private_dacl_sddl(parent_sddl, user_sid)
+
+        # Simulate older Windows Python (3.11/3.12) where os.mkdir(mode=0o700) inherits broad ACLs,
+        # and verify _win_set_private_dacl tightens and protects it.
+        legacy_dir = shared_parent / "sim_legacy_py311_dir"
+        legacy_dir.mkdir()
+        with self.assertRaises(ExportDestinationError):
+            _win_verify_private_dacl_sddl(_win_read_dacl_sddl(legacy_dir), user_sid)
+        _win_set_private_dacl(legacy_dir, is_dir=True, user_sid=user_sid)
+        _win_verify_private_dacl_sddl(_win_read_dacl_sddl(legacy_dir), user_sid)
+
+        # Capture staging directory ACLs while files are being written (before atomic rename).
+        captured_staging_sddls: list[str] = []
+        real_os_open = os.open
+
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            p = Path(path)
+            if (flags & os.O_CREAT) and any(part.startswith(".astakos-md-export-") for part in p.parts):
+                staging_root = next(
+                    parent for parent in [p, *p.parents] if parent.name.startswith(".astakos-md-export-")
+                )
+                captured_staging_sddls.append(_win_read_dacl_sddl(staging_root))
+            return real_os_open(path, flags, mode, *args, **kwargs)
+
+        new_dest = shared_parent / "new_export"
+        with patch("os.open", side_effect=spy_open):
+            export_markdown(hermes_home=self.home, output_dir=new_dest, as_of=self.as_of)
+
+        self.assertTrue(captured_staging_sddls)
+        for sddl in captured_staging_sddls:
+            _win_verify_private_dacl_sddl(sddl, user_sid)
+
+        # Replacement of a pre-existing empty directory that currently inherits BUILTIN\Users:(OI)(CI)(RX).
+        replace_dest = shared_parent / "replace_export"
+        replace_dest.mkdir()
+        with self.assertRaises(ExportDestinationError):
+            _win_verify_private_dacl_sddl(_win_read_dacl_sddl(replace_dest), user_sid)
+        export_markdown(hermes_home=self.home, output_dir=replace_dest, as_of=self.as_of)
+
+        for target in (new_dest, replace_dest):
+            for p in [target, *target.rglob("*")]:
+                sddl = _win_read_dacl_sddl(p)
+                _win_verify_private_dacl_sddl(sddl, user_sid)
+                icacls_out = subprocess.check_output(["icacls", str(p)], text=True)
+                self.assertNotIn("BUILTIN\\Users", icacls_out, icacls_out)
+                self.assertNotIn("Everyone", icacls_out, icacls_out)
+            self.assertTrue((target / "memories").is_dir())
+            self.assertTrue((target / "entities").is_dir())
+            self.assertTrue((target / "categories").is_dir())
+            self.assertTrue(list((target / "memories").glob("*.md")))
+
+    def test_windows_acl_sddl_validator_and_fail_closed_guards(self) -> None:
+        sid = "S-1-5-21-1000-2000-3000-1001"
+        # Valid protected owner-only SDDLs.
+        _win_verify_private_dacl_sddl(
+            f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})", sid
+        )
+        _win_verify_private_dacl_sddl(
+            f"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})", sid
+        )
+        _win_verify_private_dacl_sddl(
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)", sid
+        )
+        _win_verify_private_dacl_sddl(
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)", "S-1-5-18"
+        )
+        _win_verify_private_dacl_sddl(
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)", "S-1-5-32-544"
+        )
+
+        # Invalid or overly broad SDDLs must fail closed.
+        bad_sddls = [
+            "",
+            "S:P(A;;FA;;;SY)",
+            f"D:AI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})",
+            f"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})(A;;0x1200a9;;;BU)",
+            f"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})(A;;FA;;;WD)",
+            f"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})(A;;FA;;;AU)",
+            f"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})(A;;FA;;;S-1-5-21-9-9-9-9999)",
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)",
+            "D:P",
+            "D:P(malformed)",
+            f"D:P(ZA;;FA;;;{sid})",
+        ]
+        for sddl in bad_sddls:
+            with self.assertRaises(ExportDestinationError, msg=sddl):
+                _win_verify_private_dacl_sddl(sddl, sid)
+
+        if os.name == "nt":
+            # Non-ACL filesystem (e.g. FAT32/exFAT) fails closed for BOTH dry-run and real export.
+            no_acl_dest = self.root / "no_acl_export"
+            with patch("astakos_memory.markdown_export._win_supports_persistent_acls", return_value=False):
+                with self.assertRaises(ExportDestinationError):
+                    export_markdown(hermes_home=self.home, output_dir=no_acl_dest, dry_run=True, as_of=self.as_of)
+                with self.assertRaises(ExportDestinationError):
+                    export_markdown(hermes_home=self.home, output_dir=no_acl_dest, dry_run=False, as_of=self.as_of)
+            self.assertFalse(no_acl_dest.exists())
+
+            # Broad/unprotected DACL observed during staging fails closed and cleans up staging.
+            bad_stage = self.root / "bad_stage_acl"
+            broad_sddl = f"D:AI(A;OICI;0x1200a9;;;BU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_win_current_user_sid()})"
+            with patch("astakos_memory.markdown_export._win_read_dacl_sddl", return_value=broad_sddl):
+                with self.assertRaises(ExportDestinationError):
+                    export_markdown(hermes_home=self.home, output_dir=bad_stage, as_of=self.as_of)
+            self.assertFalse(bad_stage.exists())
+            self.assertEqual([p for p in self.root.iterdir() if p.name.startswith(".astakos-md-export-")], [])
+
+            # Broad DACL observed after swap cleans up written output and fails closed.
+            bad_post = self.root / "bad_post_swap_acl"
+            real_read = _win_read_dacl_sddl
+
+            def post_swap_broad(path: Path) -> str:
+                if path == bad_post:
+                    return broad_sddl
+                return real_read(path)
+
+            with patch("astakos_memory.markdown_export._win_read_dacl_sddl", side_effect=post_swap_broad):
+                with self.assertRaises(ExportDestinationError):
+                    export_markdown(hermes_home=self.home, output_dir=bad_post, as_of=self.as_of)
+            self.assertFalse(bad_post.exists())
+            self.assertEqual([p for p in self.root.iterdir() if p.name.startswith(".astakos-md-export-")], [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission fail-closed test")
+    def test_posix_permission_fail_closed(self) -> None:
+        fail_chmod_dest = self.root / "posix_chmod_fail"
+        with patch("os.chmod", side_effect=OSError("chmod denied")):
+            with self.assertRaises(ExportDestinationError):
+                export_markdown(hermes_home=self.home, output_dir=fail_chmod_dest, as_of=self.as_of)
+        self.assertFalse(fail_chmod_dest.exists())
+        self.assertEqual([p for p in self.root.iterdir() if p.name.startswith(".astakos-md-export-")], [])
+
+        wide_mode_dest = self.root / "posix_wide_mode"
+        real_lstat = Path.lstat
+
+        class _FakeStat:
+            def __init__(self, orig, mode):
+                self._orig = orig
+                self.st_mode = mode
+
+            def __getattr__(self, name):
+                return getattr(self._orig, name)
+
+        def fake_lstat(self_path, *args, **kwargs):
+            st = real_lstat(self_path, *args, **kwargs)
+            if ".astakos-md-export-" in self_path.name:
+                return _FakeStat(st, (st.st_mode & ~0o777) | 0o755)
+            return st
+
+        with patch.object(Path, "lstat", fake_lstat):
+            with self.assertRaises(ExportDestinationError):
+                export_markdown(hermes_home=self.home, output_dir=wide_mode_dest, as_of=self.as_of)
+        self.assertFalse(wide_mode_dest.exists())
+        self.assertEqual([p for p in self.root.iterdir() if p.name.startswith(".astakos-md-export-")], [])
 
     def test_symlink_destination_rejected_when_supported(self) -> None:
         real_dir = self.root / "real_target"

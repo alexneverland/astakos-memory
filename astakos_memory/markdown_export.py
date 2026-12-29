@@ -57,6 +57,12 @@ _WINDOWS_RESERVED_NAMES = frozenset({
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 })
+_WIN_SID_RE = re.compile(r"^S-1-\d+(?:-\d+)+$")
+_WIN_FILE_PERSISTENT_ACLS = 0x00000008
+_WIN_ALLOW_ACE_TYPES = frozenset({"A", "OA", "XA"})
+_WIN_KNOWN_DACL_ACE_TYPES = _WIN_ALLOW_ACE_TYPES | frozenset({"D", "OD", "XD"})
+_WIN_WELL_KNOWN_ADMIN_SIDS = {"S-1-5-18": "SY", "S-1-5-32-544": "BA"}
+_WIN_API_CACHE: Optional[Tuple[Any, Any, Any]] = None
 _NON_SLUG_RE = re.compile(r"[^\w]+", re.UNICODE)
 _MULTI_DASH_RE = re.compile(r"-{2,}")
 _INVALID_TAG_RE = re.compile(r"[^\w-]+", re.UNICODE)
@@ -911,7 +917,315 @@ def _check_no_reparse_ancestors(target: Path) -> None:
             raise ExportDestinationError(f"Refusing symlink/reparse point in destination path: {cur}")
 
 
+def _win_api() -> Tuple[Any, Any, Any]:
+    """Lazily initialize Win32 advapi32/kernel32 bindings (stdlib ctypes only)."""
+    global _WIN_API_CACHE
+    if _WIN_API_CACHE is not None:
+        return _WIN_API_CACHE
+    import ctypes
+    from ctypes import wintypes
+
+    class _SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", wintypes.LPVOID),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+    kernel32.GetVolumePathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    kernel32.GetVolumePathNameW.restype = wintypes.BOOL
+    kernel32.GetVolumeInformationW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD,
+    ]
+    kernel32.GetVolumeInformationW.restype = wintypes.BOOL
+    kernel32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_SECURITY_ATTRIBUTES)]
+    kernel32.CreateDirectoryW.restype = wintypes.BOOL
+
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.LPWSTR)]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.LPVOID),
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        wintypes.LPVOID, ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.LPVOID, wintypes.LPVOID, wintypes.LPVOID,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.LPVOID),
+        ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.LPVOID),
+        ctypes.POINTER(wintypes.LPVOID),
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(wintypes.ULONG),
+    ]
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = wintypes.BOOL
+
+    _WIN_API_CACHE = (advapi32, kernel32, _SECURITY_ATTRIBUTES)
+    return _WIN_API_CACHE
+
+
+def _win_current_user_sid() -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32, kernel32, _ = _win_api()
+    token_query = 0x0008
+    token_user = 1
+    h_tok = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), token_query, ctypes.byref(h_tok)):
+        raise ExportDestinationError(f"Cannot inspect Windows process token (err={ctypes.get_last_error()}).")
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(h_tok, token_user, None, 0, ctypes.byref(needed))
+        if needed.value == 0:
+            raise ExportDestinationError("Cannot determine Windows current user SID buffer size.")
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(h_tok, token_user, buf, needed.value, ctypes.byref(needed)):
+            raise ExportDestinationError(f"Cannot read Windows current user SID (err={ctypes.get_last_error()}).")
+        sid_ptr = ctypes.cast(buf, ctypes.POINTER(wintypes.LPVOID)).contents
+        s_ptr = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(s_ptr)):
+            raise ExportDestinationError(f"Cannot format Windows current user SID (err={ctypes.get_last_error()}).")
+        try:
+            sid = str(s_ptr.value or "")
+        finally:
+            kernel32.LocalFree(s_ptr)
+    finally:
+        kernel32.CloseHandle(h_tok)
+    if not _WIN_SID_RE.fullmatch(sid):
+        raise ExportDestinationError("Unexpected Windows user SID format; refusing private export.")
+    return sid
+
+
+def _win_supports_persistent_acls(path: Path) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    _, kernel32, _ = _win_api()
+    probe = path
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    vol_buf = ctypes.create_unicode_buffer(1024)
+    if not kernel32.GetVolumePathNameW(str(probe), vol_buf, len(vol_buf)):
+        return False
+    flags = wintypes.DWORD(0)
+    if not kernel32.GetVolumeInformationW(
+        vol_buf.value, None, 0, None, None, ctypes.byref(flags), None, 0
+    ):
+        return False
+    return bool(flags.value & _WIN_FILE_PERSISTENT_ACLS)
+
+
+def _win_make_protected_sddl(user_sid: str, *, is_dir: bool) -> str:
+    if not _WIN_SID_RE.fullmatch(user_sid):
+        raise ExportDestinationError("Invalid Windows user SID.")
+    trustees = ["SY", "BA"]
+    if user_sid not in _WIN_WELL_KNOWN_ADMIN_SIDS:
+        trustees.append(user_sid)
+    ace_flags = "OICI" if is_dir else ""
+    return "D:P" + "".join(f"(A;{ace_flags};FA;;;{t})" for t in trustees)
+
+
+def _win_read_dacl_sddl(path: Path) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32, kernel32, _ = _win_api()
+    se_file_object = 1
+    dacl_security_information = 0x00000004
+    sddl_revision_1 = 1
+    sd = wintypes.LPVOID()
+    err = advapi32.GetNamedSecurityInfoW(
+        str(path), se_file_object, dacl_security_information,
+        None, None, None, None, ctypes.byref(sd),
+    )
+    if err != 0:
+        raise ExportDestinationError(f"Cannot read Windows NTFS ACL for {path} (err={err}).")
+    try:
+        s_ptr = wintypes.LPWSTR()
+        if not advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd, sddl_revision_1, dacl_security_information, ctypes.byref(s_ptr), None
+        ):
+            raise ExportDestinationError(
+                f"Cannot inspect Windows NTFS ACL SDDL for {path} (err={ctypes.get_last_error()})."
+            )
+        try:
+            return str(s_ptr.value or "")
+        finally:
+            kernel32.LocalFree(s_ptr)
+    finally:
+        kernel32.LocalFree(sd)
+
+
+def _win_verify_private_dacl_sddl(sddl: str, user_sid: str) -> None:
+    """Validate that an NTFS DACL SDDL blocks inheritance and grants allow access only to SY/BA/owner."""
+    if not _WIN_SID_RE.fullmatch(user_sid):
+        raise ExportDestinationError("Invalid Windows user SID for ACL verification.")
+    if not isinstance(sddl, str) or not sddl.startswith("D:"):
+        raise ExportDestinationError("Windows NTFS DACL is missing or invalid; refusing private export.")
+    body = sddl[2:]
+    idx = body.find("(")
+    if idx == -1:
+        raise ExportDestinationError("Windows NTFS DACL contains no access control entries.")
+    flags = body[:idx]
+    if "P" not in flags:
+        raise ExportDestinationError("Windows NTFS DACL is not protected against inheritance.")
+    aces_raw = body[idx:]
+    aces = re.findall(r"\(([^()]*)\)", aces_raw)
+    if not aces or "".join(f"({a})" for a in aces) != aces_raw:
+        raise ExportDestinationError("Windows NTFS DACL ACE list could not be parsed strictly.")
+    owner_alias = _WIN_WELL_KNOWN_ADMIN_SIDS.get(user_sid)
+    allowed_trustees = {"SY", "BA", "OW", user_sid}
+    has_owner_grant = False
+    for ace in aces:
+        parts = ace.split(";")
+        if len(parts) != 6:
+            raise ExportDestinationError(f"Unsupported Windows NTFS ACE format: {ace!r}")
+        ace_type, _ace_flags, _rights, _obj_guid, _inh_guid, trustee = parts
+        if ace_type not in _WIN_KNOWN_DACL_ACE_TYPES:
+            raise ExportDestinationError(f"Unsupported Windows NTFS ACE type: {ace_type!r}")
+        if ace_type in _WIN_ALLOW_ACE_TYPES:
+            if trustee not in allowed_trustees:
+                raise ExportDestinationError(
+                    f"Windows NTFS ACL grants access to non-owner trustee {trustee!r}; refusing private export."
+                )
+            if trustee == user_sid or trustee == "OW" or (owner_alias is not None and trustee == owner_alias):
+                has_owner_grant = True
+    if not has_owner_grant:
+        raise ExportDestinationError("Windows NTFS ACL does not grant access to the current owner.")
+
+
+def _win_verify_private_path(path: Path, user_sid: str) -> None:
+    if _is_reparse_or_symlink(path):
+        raise ExportDestinationError(f"Refusing symlink/reparse point during ACL check: {path}")
+    sddl = _win_read_dacl_sddl(path)
+    _win_verify_private_dacl_sddl(sddl, user_sid)
+
+
+def _win_mkdir_private(path: Path, user_sid: str) -> None:
+    """Create a directory atomically with a protected owner-only NTFS DACL (Python 3.11-3.14 safe)."""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32, kernel32, security_attrs_cls = _win_api()
+    sddl_revision_1 = 1
+    sddl = _win_make_protected_sddl(user_sid, is_dir=True)
+    sd = wintypes.LPVOID()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, sddl_revision_1, ctypes.byref(sd), None
+    ):
+        raise ExportDestinationError(
+            f"Cannot build private Windows security descriptor (err={ctypes.get_last_error()})."
+        )
+    try:
+        sa = security_attrs_cls()
+        sa.nLength = ctypes.sizeof(security_attrs_cls)
+        sa.lpSecurityDescriptor = sd
+        sa.bInheritHandle = False
+        if not kernel32.CreateDirectoryW(str(path), ctypes.byref(sa)):
+            err = ctypes.get_last_error()
+            raise ExportDestinationError(f"Cannot create private Windows directory {path} (err={err}).")
+    finally:
+        kernel32.LocalFree(sd)
+    try:
+        _win_verify_private_path(path, user_sid)
+    except Exception:
+        shutil.rmtree(path, ignore_errors=True)
+        raise
+
+
+def _win_set_private_dacl(path: Path, *, is_dir: bool, user_sid: str) -> None:
+    """Apply and verify a protected owner-only NTFS DACL on an existing non-symlink file or directory."""
+    import ctypes
+    from ctypes import wintypes
+
+    if _is_reparse_or_symlink(path):
+        raise ExportDestinationError(f"Refusing to modify ACL on symlink/reparse point: {path}")
+    advapi32, kernel32, _ = _win_api()
+    se_file_object = 1
+    dacl_security_information = 0x00000004
+    protected_dacl_security_information = 0x80000000
+    sddl_revision_1 = 1
+    sddl = _win_make_protected_sddl(user_sid, is_dir=is_dir)
+    sd = wintypes.LPVOID()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, sddl_revision_1, ctypes.byref(sd), None
+    ):
+        raise ExportDestinationError(
+            f"Cannot build private Windows security descriptor (err={ctypes.get_last_error()})."
+        )
+    try:
+        dacl_present = wintypes.BOOL(0)
+        dacl_defaulted = wintypes.BOOL(0)
+        p_dacl = wintypes.LPVOID()
+        if not advapi32.GetSecurityDescriptorDacl(
+            sd, ctypes.byref(dacl_present), ctypes.byref(p_dacl), ctypes.byref(dacl_defaulted)
+        ):
+            raise ExportDestinationError(
+                f"Cannot extract Windows DACL (err={ctypes.get_last_error()})."
+            )
+        if not dacl_present.value or not p_dacl.value:
+            raise ExportDestinationError("Constructed Windows security descriptor is missing a DACL.")
+        err = advapi32.SetNamedSecurityInfoW(
+            str(path), se_file_object,
+            dacl_security_information | protected_dacl_security_information,
+            None, None, p_dacl, None,
+        )
+        if err != 0:
+            raise ExportDestinationError(f"Cannot apply private Windows NTFS ACL to {path} (err={err}).")
+    finally:
+        kernel32.LocalFree(sd)
+    _win_verify_private_path(path, user_sid)
+
+
+def _posix_enforce_and_verify_mode(path: Path, required_mode: int) -> None:
+    """Enforce and verify strict owner-only POSIX mode; fail closed if chmod or verification fails."""
+    if _is_reparse_or_symlink(path):
+        raise ExportDestinationError(f"Refusing symlink during permission enforcement: {path}")
+    try:
+        os.chmod(path, required_mode)
+    except OSError as exc:
+        raise ExportDestinationError(f"Cannot enforce owner-only permissions on {path}: {exc}") from exc
+    actual = stat.S_IMODE(path.lstat().st_mode)
+    if (actual & 0o077) != 0 or (actual & required_mode) != required_mode:
+        raise ExportDestinationError(
+            f"Owner-only POSIX permissions could not be guaranteed on {path} (mode={oct(actual)})."
+        )
+
+
 def _validate_output_destination(output_dir: Optional[Path], hermes_home: Path) -> Tuple[Path, bool]:
+    if os.name not in ("posix", "nt"):
+        raise ExportDestinationError(f"Unsupported OS for private Markdown export: {os.name!r}")
     if output_dir is None or not str(output_dir).strip():
         raise ExportDestinationError("An explicit --output directory is required.")
     raw = Path(str(output_dir)).expanduser()
@@ -920,6 +1234,12 @@ def _validate_output_destination(output_dir: Optional[Path], hermes_home: Path) 
         raise ExportDestinationError("Path traversal ('..') is not allowed in --output.")
     abs_target = Path(os.path.abspath(str(raw)))
     _check_no_reparse_ancestors(abs_target)
+
+    if os.name == "nt" and not _win_supports_persistent_acls(abs_target):
+        raise ExportDestinationError(
+            "Export destination filesystem does not support persistent Windows NTFS ACLs; "
+            "refusing private export."
+        )
 
     resolved_home = hermes_home.resolve()
     resolved_target = abs_target.resolve()
@@ -954,81 +1274,159 @@ def _validate_relative_export_path(staging_root: Path, rel_posix: str) -> Path:
     return dest
 
 
+def _ensure_private_subdirs(staging_root: Path, parent_dir: Path, *, user_sid: Optional[str]) -> None:
+    """Create missing subdirectories beneath staging_root with private permissions on every OS."""
+    rel = parent_dir.relative_to(staging_root)
+    cur = staging_root
+    for part in rel.parts:
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            raise ExportDestinationError("Refusing symlink inside staging directory.")
+        if not cur.exists():
+            if os.name == "nt":
+                assert user_sid is not None
+                _win_mkdir_private(cur, user_sid)
+            else:
+                cur.mkdir(mode=0o700, parents=False, exist_ok=False)
+                _posix_enforce_and_verify_mode(cur, 0o700)
+        elif os.name == "posix":
+            _posix_enforce_and_verify_mode(cur, 0o700)
+
+
+def _cleanup_failed_post_swap(target_dir: Path, target_existed_empty: bool) -> None:
+    if not target_existed_empty:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        return
+    try:
+        for child in list(target_dir.iterdir()):
+            if child.is_dir() and not _is_reparse_or_symlink(child):
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                try:
+                    child.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def _write_staged_export(
     target_dir: Path,
     target_existed_empty: bool,
     files: Mapping[str, str],
 ) -> int:
     """Write all planned files into a sibling staging directory and atomically swap into place."""
+    if os.name not in ("posix", "nt"):
+        raise ExportDestinationError(f"Unsupported OS for private Markdown export: {os.name!r}")
+
     parent = target_dir.parent
     _check_no_reparse_ancestors(parent)
     parent.mkdir(parents=True, exist_ok=True)
     if _is_reparse_or_symlink(parent) or not parent.is_dir():
         raise ExportDestinationError("Unsafe export parent directory.")
 
+    user_sid: Optional[str] = None
+    if os.name == "nt":
+        if not _win_supports_persistent_acls(parent):
+            raise ExportDestinationError(
+                "Export destination filesystem does not support persistent Windows NTFS ACLs; "
+                "refusing private export."
+            )
+        user_sid = _win_current_user_sid()
+
     staging = parent / f".astakos-md-export-{secrets.token_hex(8)}"
     if staging.exists() or _is_reparse_or_symlink(staging):
         raise ExportDestinationError("Staging directory collision.")
 
     written = 0
-    staging.mkdir(mode=0o700, parents=False, exist_ok=False)
+    created_subdirs: List[Path] = []
+    seen_rel_dirs = set()
     try:
-        try:
-            os.chmod(staging, 0o700)
-        except OSError:
-            pass
+        if os.name == "nt":
+            assert user_sid is not None
+            _win_mkdir_private(staging, user_sid)
+        else:
+            staging.mkdir(mode=0o700, parents=False, exist_ok=False)
+            _posix_enforce_and_verify_mode(staging, 0o700)
         for rel_posix in sorted(files.keys()):
             dest = _validate_relative_export_path(staging, rel_posix)
-            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if dest.parent != staging:
+                _ensure_private_subdirs(staging, dest.parent, user_sid=user_sid)
+                rel_dir = dest.parent.relative_to(staging).as_posix()
+                if rel_dir not in seen_rel_dirs:
+                    seen_rel_dirs.add(rel_dir)
+                    created_subdirs.append(Path(rel_dir))
             if _is_reparse_or_symlink(dest.parent):
                 raise ExportDestinationError("Refusing symlink inside staging directory.")
-            if dest.parent != staging:
-                try:
-                    os.chmod(dest.parent, 0o700)
-                except OSError:
-                    pass
             open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
             if hasattr(os, "O_NOFOLLOW"):
                 open_flags |= os.O_NOFOLLOW
             fd = os.open(dest, open_flags, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(files[rel_posix])
-            try:
-                os.chmod(dest, 0o600)
-            except OSError:
-                pass
+            if os.name == "nt":
+                assert user_sid is not None
+                _win_set_private_dacl(dest, is_dir=False, user_sid=user_sid)
+            else:
+                _posix_enforce_and_verify_mode(dest, 0o600)
             written += 1
 
+        safe_dir_mode = 0o700
         if target_existed_empty:
             if _is_reparse_or_symlink(target_dir) or not target_dir.is_dir():
                 raise ExportDestinationError("Export destination changed during export.")
-            orig_mode = stat.S_IMODE(target_dir.lstat().st_mode)
-            safe_dir_mode = (orig_mode & 0o700) or 0o700
+            if os.name == "posix":
+                orig_mode = stat.S_IMODE(target_dir.lstat().st_mode)
+                safe_dir_mode = (orig_mode & 0o700) or 0o700
             if any(target_dir.iterdir()):
                 raise ExportDestinationError("Export destination became non-empty; aborting swap.")
             target_dir.rmdir()
             try:
                 os.rename(staging, target_dir)
-                if safe_dir_mode != 0o700:
+                if os.name == "posix" and safe_dir_mode != 0o700:
+                    _posix_enforce_and_verify_mode(target_dir, safe_dir_mode)
+            except OSError:
+                if os.name == "nt":
+                    assert user_sid is not None
                     try:
-                        os.chmod(target_dir, safe_dir_mode)
+                        _win_mkdir_private(target_dir, user_sid)
                     except OSError:
                         pass
-            except OSError:
-                target_dir.mkdir(mode=safe_dir_mode, exist_ok=True)
-                try:
-                    os.chmod(target_dir, safe_dir_mode)
-                except OSError:
-                    pass
+                else:
+                    target_dir.mkdir(mode=safe_dir_mode, exist_ok=True)
+                    try:
+                        _posix_enforce_and_verify_mode(target_dir, safe_dir_mode)
+                    except ExportDestinationError:
+                        pass
                 raise
         else:
             if target_dir.exists() or _is_reparse_or_symlink(target_dir):
                 raise ExportDestinationError("Export destination appeared during export; aborting swap.")
             os.rename(staging, target_dir)
-        return written
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+
+    # Post-swap permission verification on the final target location.
+    try:
+        if os.name == "nt":
+            assert user_sid is not None
+            _win_verify_private_path(target_dir, user_sid)
+            for rel_dir in created_subdirs:
+                _win_verify_private_path(target_dir / rel_dir, user_sid)
+            for rel_posix in sorted(files.keys()):
+                _win_verify_private_path(target_dir / rel_posix, user_sid)
+        else:
+            actual_root = stat.S_IMODE(target_dir.lstat().st_mode)
+            if (actual_root & 0o077) != 0:
+                raise ExportDestinationError(
+                    f"Owner-only POSIX permissions lost after swap on {target_dir} (mode={oct(actual_root)})."
+                )
+    except Exception:
+        _cleanup_failed_post_swap(target_dir, target_existed_empty)
+        raise
+
+    return written
 
 
 def export_markdown(
