@@ -414,7 +414,8 @@ def competing_pending_followups(
 
     by_id: Dict[str, Dict[str, Any]] = {}
     if target_id and is_pending_tracked_followup(
-        target.get("memory_type"), target.get("relation_type"), target.get("structured_value")
+        target.get("memory_type"), target.get("relation_type"), target.get("structured_value"),
+        include_acknowledged=True,
     ):
         by_id[target_id] = dict(target)
 
@@ -425,7 +426,8 @@ def competing_pending_followups(
         if str(candidate.get("owner_user_id") or "") != owner:
             continue
         if not is_pending_tracked_followup(
-            candidate.get("memory_type"), candidate.get("relation_type"), candidate.get("structured_value")
+            candidate.get("memory_type"), candidate.get("relation_type"), candidate.get("structured_value"),
+            include_acknowledged=True,
         ):
             continue
         cand_ent = fold_greek(str(candidate.get("entity") or "")).strip()

@@ -558,13 +558,115 @@ class Phase3FollowupReliabilityTests(unittest.TestCase):
         self.assertIsNone(recalled[0].get("valid_until"))
         self.assertTrue(recalled[0]["structured_value"]["followup_v1"]["acknowledged"])
 
+    def test_acknowledged_episode_stays_in_ambiguity_checks_and_blocks_outdated_feedback(self) -> None:
+        t0 = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+        (self.mem_dir / "owner-links.json").write_text(
+            json.dumps({"desktop": {"desk-actor": self.owner}}),
+            encoding="utf-8",
+        )
+        (self.mem_dir / "config.json").write_text(json.dumps({}), encoding="utf-8")
+        # Two competing commitments under the same owner and entity/category; one is acknowledged.
+        ack_item = self.store.add_fact(
+            "Maya morning shift on 2026-12-26.",
+            ctx=self.desktop_ctx,
+            entity="Maya",
+            attribute="shift_am",
+            memory_type="fact",
+            visibility="user_private",
+            verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "commitment",
+                "status": "in_progress",
+                "responsibility": "owner",
+                "episode_key": "maya-shift-am",
+                "acknowledged": True,
+            }},
+            now=t0,
+        )
+        pend_item = self.store.add_fact(
+            "Maya evening shift on 2026-12-26.",
+            ctx=self.desktop_ctx,
+            entity="Maya",
+            attribute="shift_pm",
+            memory_type="fact",
+            visibility="user_private",
+            verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "commitment",
+                "status": "scheduled",
+                "responsibility": "owner",
+                "episode_key": "maya-shift-pm",
+            }},
+            now=t0,
+        )
+
+        # Notification shortlist suppresses the acknowledged one, but include_acknowledged=True retains both.
+        self.assertEqual([f["id"] for f in self.store.list_active_pending_followups(self.desktop_ctx, now=t0)], [pend_item["id"]])
+        self.assertEqual(
+            {f["id"] for f in self.store.list_active_pending_followups(self.desktop_ctx, now=t0, include_acknowledged=True)},
+            {ack_item["id"], pend_item["id"]},
+        )
+
+        # Completing EITHER item without a receipt must fail with clarification_required.
+        for target_item, ep_key in ((pend_item, "maya-shift-pm"), (ack_item, "maya-shift-am")):
+            cur = AstakosCurator(self.store, llm_fn=lambda s, u, tid=target_item["id"], ek=ep_key: json.dumps({"ops": [{
+                "action": "UPDATE",
+                "replaces_id": tid,
+                "content": "Maya finished her shift.",
+                "memory_type": "fact",
+                "entity": "Maya",
+                "attribute": "shift",
+                "verification_state": "user_confirmed",
+                "structured_value": {"followup_v1": {
+                    "category": "commitment", "status": "completed", "responsibility": "owner", "episode_key": ek,
+                }},
+            }]}))
+            res = cur.curate_turn("Maya finished the shift.", "Noted.", ctx=self.desktop_ctx, now=t0)
+            self.assertEqual(res["ops_applied"], 0, res)
+            self.assertEqual(res["results"][0]["reason"], "clarification_required", res)
+
+        # Tool update completing either without disambiguation must also return clarification_required.
+        pv = AstakosMemoryProvider()
+        self.addCleanup(pv.shutdown)
+        pv.initialize(
+            "desk-amb",
+            hermes_home=str(self.home),
+            db_path=str(self.mem_dir / "astakos_memory.db"),
+            platform="desktop",
+            gateway_session_key="agent:main:local:dm:desk-actor",
+            embedder=HashEmbedder(),
+            is_multiplexed=True,
+        )
+        pv.on_turn_start(1, "Maya finished her shift.", author_id="desk-actor")
+        tool_res = json.loads(pv.handle_tool_call("astakos_remember", {
+            "content": "Maya finished her shift.",
+            "replaces_id": ack_item["id"],
+            "expected_revision": ack_item["revision"],
+            "memory_type": "fact",
+            "entity": "Maya",
+            "attribute": "shift_am",
+            "structured_value": {"followup_v1": {
+                "category": "commitment", "status": "completed", "responsibility": "owner", "episode_key": "maya-shift-am",
+            }},
+        }))
+        self.assertEqual(tool_res["status"], "rejected", tool_res)
+        self.assertEqual(tool_res["reason"], "clarification_required", tool_res)
+
+        # Outdated feedback on an acknowledged unresolved commitment must be rejected.
+        fb = self.store.record_feedback(ack_item["id"], "outdated", ctx=self.desktop_ctx, reason="stale", now=t0)
+        self.assertEqual(fb["status"], "rejected", fb)
+        self.assertEqual(fb["reason"], "tracked_followup_requires_explicit_resolution", fb)
+
     def test_prompt_contract_is_language_agnostic_and_covers_all_four_cases(self) -> None:
         self.assertIn("acknowledged", _CURATOR_SYSTEM_PROMPT)
         self.assertIn("in_progress", _CURATOR_SYSTEM_PROMPT)
         self.assertIn("outcome_checkin", _CURATOR_SYSTEM_PROMPT)
+        self.assertIn('"responsibility":"owner"', _CURATOR_SYSTEM_PROMPT)
+        self.assertIn('"verification_state":"user_confirmed"', _CURATOR_SYSTEM_PROMPT)
         self.assertIn("unmistakable indirect evidence", _CURATOR_SYSTEM_PROMPT)
         self.assertIn("never invent an exact clock time", _CURATOR_SYSTEM_PROMPT)
         self.assertIn("end_at", _CURATOR_SYSTEM_PROMPT)
+        self.assertLess(len(_CURATOR_SYSTEM_PROMPT), 5900)
 
 
 if __name__ == "__main__":

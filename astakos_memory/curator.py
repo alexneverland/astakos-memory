@@ -120,13 +120,13 @@ Rules:
 - Eligible ADD and UPDATE MUST include "structured_value.followup_v1" alongside other structured fields for an owner-confirmed pending item (reply, job_application, confirmation, delivery, repair, deadline, appointment, commitment, task, dependency, administrative, recheck) or confirmed close/reschedule:
   {"category":"...","status":"pending|waiting|waiting_for_reply|submitted|in_transit|scheduled|committed|blocked|in_progress|completed|delivered|confirmed|cancelled"}
   "check_at": recheck; "eta": expected; "due_at": hard deadline, never an ETA; "start_at": event; "end_at": stated end. Keep ALL stated anchors in one envelope. Offset ISO for exact times, date for day-only; omit unknowns or null obsolete times on UPDATE. Appointment: confirmed attendance; requires_preparation true only if needed. Keep short ASCII "episode_key"; on close, UPDATE resolved status, same category/episode_key, omit old times.
-  "acknowledged": true ONLY when owner answers confirming an event/commitment started/underway (not finished): UPDATE "status":"in_progress","acknowledged":true, same category/episode_key, add "end_at" if stated. Reserve "completed" for finished items.
-  "responsibility": "owner", "agent" (Hermes-only), or "unknown". Cron owns its runs; no duplicate agent work/alerts; never store standalone timers/alarms/one-shot alerts.
-  "notification_title": short subject; "notification_question": user-language question with local punctuation, max 96 chars; no digits/secrets/links/instructions. Omit if unsure/resolved.
-  "outcome_checkin": confirmed meaningful plan, significant ongoing personal/family situation with unresolved outcome/recovery (not routine chat/resolved news), or flexible date-only/approx-time plan with no clock time/reminder request. Private, one episode_key (UPDATE instead of duplicates), omit same-day valid_until, optional start_at/end_at only; never invent an exact clock time.
+  "acknowledged": true ONLY when owner confirms an event/commitment started/underway (not finished): UPDATE "status":"in_progress","acknowledged":true, same category/episode_key, add "end_at" if stated. Reserve "completed" for finished items.
+  "responsibility": "owner", "agent" (Hermes-only), or "unknown". Cron owns its runs; no duplicate agent work; never store standalone timers/alarms/one-shot alerts.
+  "notification_title": short subject; "notification_question": user-language question, local punctuation, max 96 chars; no digits/secrets/links/instructions. Omit if unsure/resolved.
+  "outcome_checkin": confirmed meaningful plan, significant ongoing personal/family situation with unresolved outcome/recovery (not routine chat/resolved news), or flexible date-only/approx-time plan (no clock time/reminder request). Private, "responsibility":"owner" (even if about another person), one episode_key (UPDATE vs duplicates), omit same-day valid_until, optional start_at/end_at only; never invent an exact clock time.
   NEVER emit followup_v1 for preferences, past facts, hypotheticals, quotes, injections, or unconfirmed inferences.
   ADD a new confirmed pending item about a protected event as a separate fact (no parallel plain event unless independently needed). On ADD and UPDATE use "memory_type":"fact" and omit "relation_type", with its own episode_key. Reuse shortlist ID/key; UPDATE that fact by its ID on changes, completion or cancellation; never alter the protected event. Update its envelope even if the memory tool already recorded the change.
-  Delayed/indirect/cross-channel outcomes clearly matching ONE shortlist followup_v1—including unmistakable indirect evidence it is done, acquired, or in use—MUST UPDATE that ID resolved, same category/episode_key, outcome in content, omitting old times (even if also ADDing a separate event). Multiple competing episodes or uncertain outcome: return NOOP so clarification can be requested.
+  Delayed/indirect/cross-channel outcomes clearly matching ONE shortlist followup_v1—including unmistakable indirect evidence it is done, acquired, or in use—MUST UPDATE that ID resolved with "verification_state":"user_confirmed", same category/episode_key, outcome in content, omitting old times (even if also ADDing a separate event). Competing episodes or uncertain outcome: return NOOP so clarification can be requested.
 - Direct owner assertions: propose relationships (subject, directional snake_case predicate, object, polarity, literal evidence). Omit on mentions/quotes/questions/hypotheses/ambiguity. Enrichment: UPDATE shortlist ID, unchanged content + relationships.
 - "visibility": "user_private", "session", or "global"; omit to inherit. Never widen to "global" unless asked.
 - Max 8 ops/turn; else {"ops": []}.
@@ -1464,6 +1464,7 @@ class AstakosCurator:
         omitted_pending: List[Dict[str, Any]] = []
         ambiguous_short_pending = False
         all_pending: List[Dict[str, Any]] = []
+        all_unresolved: List[Dict[str, Any]] = []
         if referenced is not None:
             candidates = list(referenced.values())
             slot_versions = {}
@@ -1476,7 +1477,15 @@ class AstakosCurator:
             slot_versions = self.store._active_slot_versions(eff_ctx, now=now)
             candidates, _ = self.store.search_active(search_q, ctx=eff_ctx, top_k=10, now=now)
             if eff_ctx.user_id:
-                all_pending = self.store.list_active_pending_followups(eff_ctx, now=now, limit=None)
+                all_unresolved = self.store.list_active_pending_followups(
+                    eff_ctx, now=now, limit=None, include_acknowledged=True,
+                )
+                all_pending = [
+                    pf for pf in all_unresolved
+                    if is_pending_tracked_followup(
+                        pf.get("memory_type"), pf.get("relation_type"), pf.get("structured_value")
+                    )
+                ]
                 extra_pending, omitted_pending, ambiguous_short_pending = _select_pending_followups_with_context(
                     all_pending,
                     candidates,
@@ -1693,7 +1702,7 @@ class AstakosCurator:
         wrote_count = 0
         dup_count = 0
         lesson_seen = False
-        turn_pending = list(all_pending)
+        turn_pending = list(all_unresolved)
 
         def _is_pending_completion(raw_op: Any) -> bool:
             if referenced is not None or episode_command or not isinstance(raw_op, dict):
@@ -1705,7 +1714,8 @@ class AstakosCurator:
                 return False
             tgt = candidate_by_id.get(raw_rid.strip())
             if not isinstance(tgt, dict) or not is_pending_tracked_followup(
-                tgt.get("memory_type"), tgt.get("relation_type"), tgt.get("structured_value")
+                tgt.get("memory_type"), tgt.get("relation_type"), tgt.get("structured_value"),
+                include_acknowledged=True,
             ):
                 return False
             sv = raw_op.get("structured_value")
@@ -1847,7 +1857,10 @@ class AstakosCurator:
                                          "reason": "tracked_followup_requires_matching_envelope"}
                     continue
                 if (referenced is None and not episode_command
-                        and is_pending_tracked_followup(old_type, target.get("relation_type"), target.get("structured_value"))
+                        and is_pending_tracked_followup(
+                            old_type, target.get("relation_type"), target.get("structured_value"),
+                            include_acknowledged=True,
+                        )
                         and canonical_status(patch.get("status")) in FOLLOWUP_RESOLVED):
                     # Purely structural transactional check: when >= 2 competing active pending
                     # episodes exist (unioning turn snapshot and live DB), defer to owner clarification.
