@@ -250,6 +250,15 @@ def sanitize_followup_v1(
         elif cat == "appointment":
             return None
 
+    if "acknowledged" in raw and type(raw["acknowledged"]) is bool:
+        if raw["acknowledged"] is True:
+            if status in FOLLOWUP_PENDING and not any(
+                raw.get(k) is not None for k in ("check_at", "recheck_at")
+            ):
+                clean["acknowledged"] = True
+        elif allow_partial_update or allow_null_schedule:
+            clean["acknowledged"] = False
+
     if "episode_key" in raw:
         ep = raw["episode_key"]
         if isinstance(ep, str):
@@ -356,10 +365,21 @@ def is_tracked_followup_fact(memory_type: Any, relation_type: Any, structured_va
     return bool(envelope and envelope.get("episode_key"))
 
 
-def is_pending_tracked_followup(memory_type: Any, relation_type: Any, structured_value: Any) -> bool:
+def is_pending_tracked_followup(
+    memory_type: Any,
+    relation_type: Any,
+    structured_value: Any,
+    *,
+    include_acknowledged: bool = False,
+) -> bool:
     if not is_tracked_followup_fact(memory_type, relation_type, structured_value):
         return False
-    return project_followup_for_shortlist(structured_value)["status"] in FOLLOWUP_PENDING
+    envelope = project_followup_for_shortlist(structured_value)
+    return bool(
+        envelope
+        and envelope["status"] in FOLLOWUP_PENDING
+        and (include_acknowledged or envelope.get("acknowledged") is not True)
+    )
 
 
 def followup_sort_key(fact: Mapping[str, Any]) -> Tuple[str, str, str]:
@@ -394,7 +414,8 @@ def competing_pending_followups(
 
     by_id: Dict[str, Dict[str, Any]] = {}
     if target_id and is_pending_tracked_followup(
-        target.get("memory_type"), target.get("relation_type"), target.get("structured_value")
+        target.get("memory_type"), target.get("relation_type"), target.get("structured_value"),
+        include_acknowledged=True,
     ):
         by_id[target_id] = dict(target)
 
@@ -405,7 +426,8 @@ def competing_pending_followups(
         if str(candidate.get("owner_user_id") or "") != owner:
             continue
         if not is_pending_tracked_followup(
-            candidate.get("memory_type"), candidate.get("relation_type"), candidate.get("structured_value")
+            candidate.get("memory_type"), candidate.get("relation_type"), candidate.get("structured_value"),
+            include_acknowledged=True,
         ):
             continue
         cand_ent = fold_greek(str(candidate.get("entity") or "")).strip()
@@ -623,6 +645,7 @@ def reconcile_followup_patch(
             return out
 
         if new_status in FOLLOWUP_RESOLVED:
+            merged_fv.pop("acknowledged", None)
             _strip_schedule_keys(merged_fv)
             _clear_legacy_pending_statuses(
                 out, new_status, target_cat=target_cat, target_episode=target_episode,
@@ -638,6 +661,18 @@ def reconcile_followup_patch(
                     for key in group:
                         if key not in active:
                             merged_fv.pop(key, None)
+            sets_recheck = any(new_fv.get(key) is not None for key in ("check_at", "recheck_at"))
+            sets_other_schedule = any(
+                (key in new_fv and new_fv[key] is not None
+                 and not (key == "event" and isinstance(new_fv[key], dict) and new_fv[key].get("start_at") is None))
+                for key in ("start_at", "due_at", "deadline", "eta", "event")
+            )
+            if (new_fv.get("acknowledged") is False
+                    or sets_recheck
+                    or (sets_other_schedule and new_fv.get("acknowledged") is not True)):
+                merged_fv.pop("acknowledged", None)
+            elif merged_fv.get("acknowledged") is True:
+                merged_fv.pop("notification_question", None)
 
         if "responsibility" in merged_fv:
             merged_fv["responsibility"] = normalize_followup_responsibility(merged_fv["responsibility"])

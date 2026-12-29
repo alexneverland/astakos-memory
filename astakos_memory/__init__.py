@@ -2599,7 +2599,8 @@ class AstakosMemoryProvider(MemoryProvider):
                         or fact.get("verification_state") != "user_confirmed"
                         or fact.get("visibility") not in {"global", "user_private"}
                         or not is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"),
-                                                           fact.get("structured_value"))):
+                                                           fact.get("structured_value"),
+                                                           include_acknowledged=True)):
                     return reject("reminder_unavailable_or_stale")
                 old = project_followup_for_shortlist(fact.get("structured_value"))
                 if not old or old.get("responsibility") == "agent" or not lifecycle_schedule_allowed(fact, check_at, now):
@@ -2791,7 +2792,9 @@ class AstakosMemoryProvider(MemoryProvider):
                     host_local_time=use_host_tz,
                     date_order=self._store.date_order,
                     preserve_fact_type=is_tracked_update or is_tracked_followup_fact(mtype, "", args.get("structured_value")),
-                    preserve_pending_lifecycle=is_tracked_update or is_pending_tracked_followup(mtype, "", args.get("structured_value")),
+                    preserve_pending_lifecycle=is_tracked_update or is_pending_tracked_followup(
+                        mtype, "", args.get("structured_value"), include_acknowledged=True,
+                    ),
                 )
             except (ValueError, TypeError, OverflowError):
                 return json.dumps({"status": "rejected", "reason": "invalid_valid_until"})

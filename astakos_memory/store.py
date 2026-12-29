@@ -2013,7 +2013,9 @@ class AstakosStore:
                     relation_type=relation_type,
                     host_local_time=(False if replay_observed_at is not None else host_local_time),
                     preserve_fact_type=verification_state == "user_confirmed" and is_tracked_followup_fact(mtype, relation_type, struct_val),
-                    preserve_pending_lifecycle=verification_state == "user_confirmed" and is_pending_tracked_followup(mtype, relation_type, struct_val),
+                    preserve_pending_lifecycle=verification_state == "user_confirmed" and is_pending_tracked_followup(
+                        mtype, relation_type, struct_val, include_acknowledged=True,
+                    ),
                 )
         except (ValueError, TypeError, OverflowError):
             return {"status": "rejected", "reason": "invalid_valid_until"}
@@ -2344,6 +2346,7 @@ class AstakosStore:
         now_iso: str,
         now_dt: datetime,
         limit: Optional[int] = None,
+        include_acknowledged: bool = False,
     ) -> List[Dict[str, Any]]:
         """Query authorized active owner-confirmed pending ``followup_v1`` facts on ``conn``."""
         if not ctx.user_id or (limit is not None and limit <= 0):
@@ -2351,6 +2354,17 @@ class AstakosStore:
         clause, params = sql_retrieval_filter(ctx, alias="")
         resolved_tokens = sorted(FOLLOWUP_RESOLVED)
         resolved_placeholders = ",".join("?" for _ in resolved_tokens)
+        ack_clause = (
+            ""
+            if include_acknowledged
+            else (
+                "AND NOT ("
+                "  COALESCE(json_type(structured_value_json, '$.followup_v1.acknowledged'), '') = 'true' "
+                "  AND COALESCE(json_type(structured_value_json, '$.followup_v1.check_at'), 'null') = 'null' "
+                "  AND COALESCE(json_type(structured_value_json, '$.followup_v1.recheck_at'), 'null') = 'null' "
+                ") "
+            )
+        )
         rows = conn.execute(
             f"SELECT * FROM facts WHERE status = 'active' AND owner_user_id = ? "
             f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
@@ -2362,6 +2376,7 @@ class AstakosStore:
             f"  json_extract(structured_value_json, '$.followup_v1.state'), "
             f"  ''"
             f")) NOT IN ({resolved_placeholders}) "
+            f"{ack_clause}"
             f"AND expiry_is_current(valid_until, ?) AND {clause} "
             f"ORDER BY updated_at DESC",
             (ctx.user_id, *resolved_tokens, now_iso, *params),
@@ -2377,7 +2392,8 @@ class AstakosStore:
             if not can_read_fact(ctx, fact)[0]:
                 continue
             if is_pending_tracked_followup(
-                fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")
+                fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value"),
+                include_acknowledged=include_acknowledged,
             ):
                 out.append(fact)
                 if limit is not None and len(out) >= limit:
@@ -2385,7 +2401,12 @@ class AstakosStore:
         return out
 
     def list_active_pending_followups(
-        self, ctx: AccessContext, *, now: Optional[datetime] = None, limit: Optional[int] = None
+        self,
+        ctx: AccessContext,
+        *,
+        now: Optional[datetime] = None,
+        limit: Optional[int] = None,
+        include_acknowledged: bool = False,
     ) -> List[Dict[str, Any]]:
         """Return authorized active owner-confirmed pending ``followup_v1`` facts.
 
@@ -2403,7 +2424,8 @@ class AstakosStore:
         with self._lock:
             self._ensure_open()
             return self._list_active_pending_followups_tx(
-                self._conn, ctx, now_iso=now_iso, now_dt=now_dt, limit=limit
+                self._conn, ctx, now_iso=now_iso, now_dt=now_dt, limit=limit,
+                include_acknowledged=include_acknowledged,
             )
 
     def enrich_relationships(
@@ -2772,7 +2794,8 @@ class AstakosStore:
                 (require_followup_envelope_if_tracked or not replaces_id)
                 and primary.get("verification_state") == "user_confirmed"
                 and is_pending_tracked_followup(
-                    primary.get("memory_type"), primary.get("relation_type"), old_struct
+                    primary.get("memory_type"), primary.get("relation_type"), old_struct,
+                    include_acknowledged=True,
                 )
                 and not sanitize_followup_v1(
                     struct_val.get("followup_v1"),
@@ -2814,7 +2837,8 @@ class AstakosStore:
             if (
                 pending_completion_validator is not None
                 and is_pending_tracked_followup(
-                    primary.get("memory_type"), primary.get("relation_type"), old_struct
+                    primary.get("memory_type"), primary.get("relation_type"), old_struct,
+                    include_acknowledged=True,
                 )
                 and isinstance(eff_struct.get("followup_v1"), dict)
                 and canonical_status(eff_struct["followup_v1"].get("status")) in FOLLOWUP_RESOLVED
@@ -2829,7 +2853,8 @@ class AstakosStore:
                         return {"status": "rejected", "reason": "invalid_now"}
                     tx_now_iso = now_iso
                 live_pending = self._list_active_pending_followups_tx(
-                    conn, eff_ctx, now_iso=tx_now_iso, now_dt=tx_now_dt, limit=None
+                    conn, eff_ctx, now_iso=tx_now_iso, now_dt=tx_now_dt, limit=None,
+                    include_acknowledged=True,
                 )
                 comp_err = pending_completion_validator(primary, live_pending)
                 if isinstance(comp_err, dict):
@@ -2857,7 +2882,7 @@ class AstakosStore:
                         and is_tracked_followup_fact(eff_mtype, eff_relation, eff_struct),
                         preserve_pending_lifecycle=not old_episode and vstate == "user_confirmed"
                         and (
-                            is_pending_tracked_followup(eff_mtype, eff_relation, eff_struct)
+                            is_pending_tracked_followup(eff_mtype, eff_relation, eff_struct, include_acknowledged=True)
                             or (
                                 is_tracked_followup_fact(old_type, old_relation, old_struct)
                                 and is_tracked_followup_fact(eff_mtype, eff_relation, eff_struct)
@@ -4137,7 +4162,10 @@ class AstakosStore:
                 return {"status": "updated", "id": clean_id, "revision": next_rev, "verification_state": next_vstate, "feedback_kind": "helpful"}
 
             if clean_kind == "outdated":
-                if is_pending_tracked_followup(fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")):
+                if is_pending_tracked_followup(
+                    fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value"),
+                    include_acknowledged=True,
+                ):
                     return {"status": "rejected", "reason": "tracked_followup_requires_explicit_resolution"}
                 next_rev = int(fact.get("revision") or 1) + 1
                 eff_until = _earliest_expiry(fact.get("valid_until"), now_iso)
