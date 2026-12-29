@@ -23,6 +23,7 @@ PLUGIN_FILES = (
     "batch_confirmation.py",
     "gates.py",
     "hygiene.py",
+    "markdown_export.py",
     "migration.py",
     "recall_trace.py",
     "recovery.py",
