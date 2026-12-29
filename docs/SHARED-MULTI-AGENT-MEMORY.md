@@ -42,6 +42,7 @@ Does **not** enable additional agents or change Hermes delegation settings by de
 ## Limitations
 
 - Memory sharing is strictly read-only and process-local (in-memory `DelegationRegistry`); cross-process workers do not inherit parent bindings.
-- `pre_tool_call` enrichment runs only at `delegate_task` spawn time; mid-run follow-up messages (`action="send"`) are intentionally not modified.
+- By default, Hermes spawns subagents with `skip_memory=True` (provider-less), so delegated tasks receive shared memory via the official `pre_tool_call` `delegate_task` enrichment hook at spawn time. Mid-run follow-up messages (`action="send"`) are intentionally not modified.
+- When `compression.checkpoint_required` causes Hermes to load a child `AstakosMemoryProvider`, Hermes `MemoryManager._fork_turn_hooks_suppressed()` still suppresses automatic `prefetch_all()`, `sync_all()`, `queue_prefetch()`, and child-side `on_delegation()` hooks; on-demand read-only tools (`astakos_search`, `astakos_recall`, `astakos_history`, `astakos_stats`) remain available through the borrowed parent store and embedder.
 - Read-only context blocks inherit the same defense-in-depth caveats as primary render sanitization (they reduce prompt-injection risk but do not eliminate it).
 - Conversation history search remains under native Hermes `session_search`.

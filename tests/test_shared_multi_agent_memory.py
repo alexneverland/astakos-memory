@@ -732,6 +732,324 @@ class SharedMultiAgentMemoryTests(unittest.TestCase):
         single.on_session_end([])
         self.assertEqual(ov_child.prefetch("Single override note GammaThree"), "")
 
+    @unittest.skipUnless(
+        bool(os.environ.get("HERMES_WORKSPACE")),
+        "Set HERMES_WORKSPACE to run native Hermes delegation test",
+    )
+    def test_native_hermes_delegation_end_to_end(self) -> None:
+        import shutil
+        import subprocess
+        import sys
+
+        ws = str(Path(os.environ["HERMES_WORKSPACE"]).resolve())
+        repo_root = Path(__file__).resolve().parent.parent
+        installer = repo_root / "scripts" / "install_plugin.py"
+        added_ws = False
+        if ws not in sys.path:
+            sys.path.insert(0, ws)
+            added_ws = True
+
+        hermes_tmp = Path(tempfile.mkdtemp(prefix="astakos_native_deleg_"))
+        other_tmp = Path(tempfile.mkdtemp(prefix="astakos_native_foreign_"))
+        old_env = os.environ.get("HERMES_HOME")
+        saved_hooks: dict[str, list] = {}
+        pm = None
+        pre_modules = set(sys.modules.keys())
+        managers = []
+        native_llm_calls = 0
+
+        def native_llm(_sys: str, _usr: str) -> str:
+            nonlocal native_llm_calls
+            native_llm_calls += 1
+            return json.dumps({"ops": []})
+
+        try:
+            os.environ["HERMES_HOME"] = str(hermes_tmp)
+            subprocess.check_call(
+                [sys.executable, str(installer), "--hermes-home", str(hermes_tmp)],
+                stdout=subprocess.DEVNULL,
+            )
+            (hermes_tmp / "config.yaml").write_text(
+                "memory:\n  provider: astakos-memory\n",
+                encoding="utf-8",
+            )
+            (hermes_tmp / "astakos_memory").mkdir(parents=True, exist_ok=True)
+            links_path = hermes_tmp / "astakos_memory" / "owner-links.json"
+            links_path.write_text(
+                json.dumps({
+                    "desktop": {"desk-actor": "alex"},
+                    "telegram": {"tg-bob": "bob"},
+                }),
+                encoding="utf-8",
+            )
+
+            from agent.memory_manager import MemoryManager  # type: ignore
+            from hermes_cli.plugins import (  # type: ignore
+                _dispatch_pre_tool_call_hooks,
+                get_plugin_manager,
+                invoke_hook,
+            )
+            from plugins.memory import load_memory_provider  # type: ignore
+
+            pm = get_plugin_manager()
+            for hk in ("pre_tool_call", "subagent_start", "subagent_stop"):
+                saved_hooks[hk] = list(pm._hooks.get(hk, []))
+            pm.discover_and_load()
+
+            parent_prov = load_memory_provider("astakos-memory", register_skills=False)
+            self.assertIsNotNone(parent_prov)
+            self.assertEqual(len(pm._hooks.get("pre_tool_call", [])), len(saved_hooks["pre_tool_call"]) + 1)
+            self.assertEqual(len(pm._hooks.get("subagent_start", [])), len(saved_hooks["subagent_start"]) + 1)
+            self.assertEqual(len(pm._hooks.get("subagent_stop", [])), len(saved_hooks["subagent_stop"]) + 1)
+
+            parent_mgr = MemoryManager()
+            managers.append(parent_mgr)
+            parent_mgr.add_provider(parent_prov)
+            parent_mgr.initialize_for_agent(
+                session_id="native-parent-1",
+                hermes_home=str(hermes_tmp),
+                platform="desktop",
+                gateway_session_key="agent:main:local:dm:desk-actor",
+                user_id="",
+                is_multiplexed=True,
+                embedder=self.embedder,
+                local_files_only=True,
+                llm_fn=native_llm,
+            )
+            parent_mgr.on_turn_start(
+                1,
+                "Research dark roast coffee options",
+                session_id="native-parent-1",
+                author_id="desk-actor",
+                caller_gsk="agent:main:local:dm:desk-actor",
+                platform="desktop",
+            )
+            added = json.loads(parent_mgr.handle_tool_call("astakos_remember", {
+                "content": "Alex prefers dark roast coffee in the morning",
+                "entity": "Alex",
+                "visibility": "user_private",
+            }))
+            self.assertEqual(added["status"], "added")
+            rev_added = json.loads(parent_mgr.handle_tool_call("astakos_remember", {
+                "content": "Revoked secret espresso recipe ZephyrNine",
+                "visibility": "user_private",
+            }))
+            parent_mgr.handle_tool_call("astakos_revoke", {"fact_id": rev_added["id"]})
+            tg_only = json.loads(parent_mgr.handle_tool_call("astakos_remember", {
+                "content": "Telegram-only token note OrionSeven",
+                "visibility": "user_private",
+                "applicable_channel": "telegram",
+            }))
+            self.assertEqual(tg_only["status"], "added")
+
+            # 1. Native pre_tool_call enriches delegate_task for authorized owner turn
+            block_msg, mod_args = _dispatch_pre_tool_call_hooks(
+                "delegate_task",
+                {"tasks": [{"goal": "Prepare dark roast coffee briefing", "context": "Be brief."}]},
+                session_id="native-parent-1",
+                task_id="t-1",
+                tool_call_id="tc-1",
+            )
+            self.assertIsNone(block_msg)
+            self.assertIsNotNone(mod_args)
+            injected_ctx = mod_args["tasks"][0]["context"]
+            self.assertIn("<astakos-shared-memory", injected_ctx)
+            self.assertIn("dark roast coffee", injected_ctx)
+            self.assertNotIn("ZephyrNine", injected_ctx)
+            self.assertNotIn("OrionSeven", injected_ctx)
+
+            # Echoed shared-memory blocks are stripped before primary curation
+            cleaned_echo, echo_changed = strip_injected_memory_blocks(injected_ctx)
+            self.assertTrue(echo_changed)
+            self.assertNotIn("dark roast coffee", cleaned_echo)
+            self.assertIn("Be brief.", cleaned_echo)
+
+            # 2. Child loads from the exact same plugin module namespace & borrows store/embedder
+            invoke_hook(
+                "subagent_start",
+                parent_session_id="native-parent-1",
+                child_session_id="native-child-1",
+                child_role="leaf",
+                child_goal="coffee",
+            )
+            child_prov = load_memory_provider("astakos-memory", register_skills=False)
+            self.assertIs(type(child_prov), type(parent_prov))
+            # No duplicate hook registration on repeated provider loads
+            self.assertEqual(len(pm._hooks.get("pre_tool_call", [])), len(saved_hooks["pre_tool_call"]) + 1)
+
+            child_mgr = MemoryManager()
+            managers.append(child_mgr)
+            child_mgr.add_provider(child_prov)
+            child_mgr.initialize_for_agent(
+                session_id="native-child-1",
+                hermes_home=str(hermes_tmp),
+                platform="subagent",
+                agent_context="subagent",
+                parent_session_id="native-parent-1",
+                embedder=self.embedder,
+                local_files_only=True,
+            )
+            self.assertIs(child_prov._store, parent_prov._store)
+            self.assertIs(child_prov._embedder, parent_prov._embedder)
+            self.assertFalse(child_prov._owns_store)
+            self.assertFalse(child_prov._owns_embedder)
+
+            # Real Hermes behavior: MemoryManager._fork_turn_hooks_suppressed() suppresses fork prefetch_all
+            self.assertEqual(child_mgr.prefetch_all("dark roast coffee", session_id="native-child-1"), "")
+            # Direct provider prefetch and on-demand read tools work read-only
+            self.assertIn("dark roast coffee", child_prov.prefetch("dark roast coffee"))
+            sr = json.loads(child_mgr.handle_tool_call("astakos_search", {"query": "coffee"}))
+            self.assertEqual(sr["sources"]["bridge"], "restricted")
+            self.assertTrue(any("dark roast coffee" in r["content"] for r in sr["results"]))
+            rc = json.loads(child_mgr.handle_tool_call("astakos_recall", {"query": "coffee"}))
+            self.assertTrue(any("dark roast coffee" in r["content"] for r in rc["results"]))
+            self.assertFalse(any("ZephyrNine" in r["content"] or "OrionSeven" in r["content"] for r in rc["results"]))
+            hist = json.loads(child_mgr.handle_tool_call("astakos_history", {"entity": "Alex"}))
+            self.assertGreaterEqual(hist["count"], 1)
+            stats = json.loads(child_mgr.handle_tool_call("astakos_stats", {}))
+            self.assertEqual(stats["schema_version"], 3)
+
+            # 3. Child cannot mutate memory or schedule reminders (linked-owner profile fails closed on missing_trusted_author first)
+            for tool, args, expected_reason in [
+                ("astakos_remember", {"content": "Worker mutation blocked"}, "missing_trusted_author"),
+                ("astakos_forget", {"fact_id": added["id"]}, "missing_trusted_author"),
+                ("astakos_revoke", {"fact_id": added["id"]}, "missing_trusted_author"),
+                ("astakos_erase", {"fact_id": added["id"], "confirm": True}, "missing_trusted_author"),
+                ("astakos_schedule_reminder", {"action": "create", "content": "x", "delay_seconds": 60, "title": "t"}, "read_only_non_primary_context"),
+            ]:
+                rej = json.loads(child_mgr.handle_tool_call(tool, args))
+                self.assertEqual(rej["status"], "rejected", tool)
+                self.assertEqual(rej["reason"], expected_reason, tool)
+
+            # 4. Revocation on subagent_stop
+            invoke_hook("subagent_stop", parent_session_id="native-parent-1", child_session_id="native-child-1")
+            self.assertEqual(child_prov.prefetch("dark roast coffee"), "")
+            self.assertEqual(json.loads(child_mgr.handle_tool_call("astakos_search", {"query": "coffee"}))["reason"], "verified_owner_required")
+
+            # 5. Revocation on parent_mgr.on_delegation()
+            child_prov2 = load_memory_provider("astakos-memory", register_skills=False)
+            child_mgr2 = MemoryManager()
+            managers.append(child_mgr2)
+            child_mgr2.add_provider(child_prov2)
+            child_mgr2.initialize_for_agent(
+                session_id="native-child-2",
+                hermes_home=str(hermes_tmp),
+                platform="subagent",
+                agent_context="subagent",
+                parent_session_id="native-parent-1",
+                embedder=self.embedder,
+                local_files_only=True,
+            )
+            self.assertIn("dark roast coffee", child_prov2.prefetch("dark roast coffee"))
+            parent_mgr.on_delegation("coffee", "Claim: worker changed preference", child_session_id="native-child-2")
+            self.assertEqual(child_prov2.prefetch("dark roast coffee"), "")
+
+            # 6. Revocation on live owner-links.json change & same-session scope change
+            child_prov3 = load_memory_provider("astakos-memory", register_skills=False)
+            child_mgr3 = MemoryManager()
+            managers.append(child_mgr3)
+            child_mgr3.add_provider(child_prov3)
+            child_mgr3.initialize_for_agent(
+                session_id="native-child-3",
+                hermes_home=str(hermes_tmp),
+                platform="subagent",
+                agent_context="subagent",
+                parent_session_id="native-parent-1",
+                embedder=self.embedder,
+                local_files_only=True,
+            )
+            self.assertIn("dark roast coffee", child_prov3.prefetch("dark roast coffee"))
+            links_path.write_text(json.dumps({"telegram": {"tg-bob": "bob"}}), encoding="utf-8")
+            self.assertEqual(child_prov3.prefetch("dark roast coffee"), "")
+            # Switch same session to bob -> still revoked for alex's child
+            parent_mgr.on_turn_start(
+                2, "bob turn", session_id="native-parent-1",
+                author_id="tg-bob", caller_gsk="agent:main:telegram:dm:tg-bob", platform="telegram",
+            )
+            self.assertEqual(child_prov3.prefetch("dark roast coffee"), "")
+
+            # 7. Bob sees only Bob's facts, never Alex's OrionSeven; on_session_switch revokes Bob's child
+            bob_added = json.loads(parent_mgr.handle_tool_call("astakos_remember", {
+                "content": "Bob prefers green tea in the afternoon NovaEight",
+                "visibility": "user_private",
+            }))
+            self.assertEqual(bob_added["status"], "added")
+            bob_child = load_memory_provider("astakos-memory", register_skills=False)
+            bob_mgr = MemoryManager()
+            managers.append(bob_mgr)
+            bob_mgr.add_provider(bob_child)
+            bob_mgr.initialize_for_agent(
+                session_id="native-child-bob",
+                hermes_home=str(hermes_tmp),
+                platform="subagent",
+                agent_context="subagent",
+                parent_session_id="native-parent-1",
+                embedder=self.embedder,
+                local_files_only=True,
+            )
+            self.assertIn("NovaEight", bob_child.prefetch("green tea NovaEight"))
+            self.assertEqual(bob_child.prefetch("Telegram token OrionSeven"), "")
+            parent_mgr.on_session_switch("native-parent-2")
+            self.assertEqual(bob_child.prefetch("NovaEight"), "")
+
+            # 8. Cross-profile and orphan workers fail closed
+            orphan_prov = load_memory_provider("astakos-memory", register_skills=False)
+            orphan_mgr = MemoryManager()
+            managers.append(orphan_mgr)
+            orphan_mgr.add_provider(orphan_prov)
+            orphan_mgr.initialize_for_agent(
+                session_id="native-orphan",
+                hermes_home=str(hermes_tmp),
+                platform="subagent",
+                agent_context="subagent",
+                parent_session_id="nonexistent-parent",
+                embedder=self.embedder,
+                local_files_only=True,
+            )
+            self.assertIsNone(orphan_prov._store)
+            self.assertEqual(orphan_prov.prefetch("coffee"), "")
+            self.assertEqual(
+                json.loads(orphan_mgr.handle_tool_call("astakos_search", {"query": "coffee"}))["reason"],
+                "verified_owner_required",
+            )
+
+            foreign_prov = load_memory_provider("astakos-memory", register_skills=False)
+            foreign_mgr = MemoryManager()
+            managers.append(foreign_mgr)
+            foreign_mgr.add_provider(foreign_prov)
+            foreign_mgr.initialize_for_agent(
+                session_id="native-foreign",
+                hermes_home=str(other_tmp),
+                platform="subagent",
+                agent_context="subagent",
+                parent_session_id="native-parent-1",
+                embedder=self.embedder,
+                local_files_only=True,
+            )
+            self.assertIsNone(foreign_prov._store)
+            self.assertEqual(foreign_prov.prefetch("coffee"), "")
+            self.assertEqual(native_llm_calls, 0)
+        finally:
+            for mgr in reversed(managers):
+                try:
+                    mgr.shutdown_all()
+                except Exception:
+                    pass
+            if pm is not None:
+                for hk, orig in saved_hooks.items():
+                    pm._hooks[hk] = orig
+            for mod_name in list(sys.modules.keys()):
+                if mod_name not in pre_modules and mod_name.startswith("_hermes_user_memory."):
+                    sys.modules.pop(mod_name, None)
+            if old_env is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = old_env
+            if added_ws and ws in sys.path:
+                sys.path.remove(ws)
+            shutil.rmtree(hermes_tmp, ignore_errors=True)
+            shutil.rmtree(other_tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
