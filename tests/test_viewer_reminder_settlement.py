@@ -541,6 +541,8 @@ class ViewerReminderSettlementTests(unittest.TestCase):
             channel="telegram", recipient=ACTOR, language="en",
             automatic=auto, cron_enabled=True, links=lambda: {ACTOR: OWNER},
         )
+        # Clear the unrelated setUp Sofia fact so the paired test has a single Sofia commitment.
+        self.store.forget_fact(self.fact_id, ctx=self.ctx, reason="test_isolation", source="tool")
         # Re-add Sofia fact after enabling policy so cursor captures it cleanly.
         proc = CandidateProcessor(cfg, bctx, bstore, ro_client, clock=lambda: self.sent_at - timedelta(hours=2))
         proc.set_policy(3)

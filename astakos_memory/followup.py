@@ -10,7 +10,16 @@ import re
 import unicodedata
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .text_norm import contains_secret, fold_greek, payload_contains_secret, redact_secrets
+from .text_norm import (
+    contains_secret,
+    fold_greek,
+    folded_tokens,
+    greek_phonetic_key,
+    greek_stem,
+    payload_contains_secret,
+    redact_secrets,
+    transliterate_greeklish_word,
+)
 
 FOLLOWUP_CATEGORIES = frozenset({
     "reply",
@@ -104,6 +113,12 @@ FOLLOWUP_CANCELLED = frozenset({
     "akyrothike",
 })
 
+FOLLOWUP_STATUS_ALIASES = {
+    "abandoned": "cancelled",
+    "εγκαταλειφθηκε": "cancelled",
+    "egkataleifthike": "cancelled",
+}
+
 FOLLOWUP_RESOLVED = FOLLOWUP_COMPLETED | FOLLOWUP_CANCELLED
 
 FOLLOWUP_NON_ASSERTIONS = frozenset({
@@ -144,6 +159,8 @@ def canonical_category(value: Any) -> str:
 
 def canonical_status(value: Any) -> str:
     token = _norm_token(value)
+    if token in FOLLOWUP_STATUS_ALIASES:
+        return FOLLOWUP_STATUS_ALIASES[token]
     if token in FOLLOWUP_PENDING or token in FOLLOWUP_RESOLVED:
         return token
     return ""
@@ -397,31 +414,159 @@ def followup_sort_key(fact: Mapping[str, Any]) -> Tuple[str, str, str]:
     return (anchor or "9999-99-99", created, str(fact.get("id") or ""))
 
 
+_AMBIGUITY_STOPWORDS = frozenset({
+    "στο", "στη", "στην", "στον", "στου", "στησ", "στα", "στις", "στους",
+    "του", "τησ", "των", "τον", "την", "τοις", "το", "τα", "τις", "τους",
+    "ενα", "ενας", "μια", "για", "απο", "και", "που", "πωσ", "οτι", "εδω",
+    "εκει", "αυτο", "αυτη", "αυτοσ", "οταν", "ειναι", "εχει", "ηταν", "δεν",
+    "μην", "ποι", "ποια", "ποιο", "ποιοσ",
+    "the", "and", "for", "with", "from", "this", "that", "what", "which",
+    "when", "where", "how", "does", "are", "was", "her", "his", "its", "our",
+    "your", "their", "them", "been", "have", "has", "had", "not", "yes", "all",
+    "one", "already", "done", "just", "now", "about",
+})
+_HEX_ID_RE = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
+
+
+def _bilingual_identifying_stems(text: str) -> set[str]:
+    """Language-independent Greek/Greeklish/English stems excluding short/stopword tokens."""
+    out: set[str] = set()
+    for tok in folded_tokens(text):
+        if len(tok) < 3 or tok in _AMBIGUITY_STOPWORDS:
+            continue
+        out.add(tok)
+        st = greek_stem(tok)
+        if len(st) >= 3 and st not in _AMBIGUITY_STOPWORDS:
+            out.add(st)
+        if tok.isascii() and tok.isalpha():
+            tr = transliterate_greeklish_word(tok)
+            if tr and tr != tok:
+                tr_folded = fold_greek(tr)
+                if len(tr_folded) >= 3 and tr_folded not in _AMBIGUITY_STOPWORDS:
+                    out.add(tr_folded)
+                    tr_st = greek_stem(tr_folded)
+                    if len(tr_st) >= 3 and tr_st not in _AMBIGUITY_STOPWORDS:
+                        out.add(tr_st)
+                tr_pk = greek_phonetic_key(tr)
+                if len(tr_pk) >= 4:
+                    out.add(tr_pk)
+        else:
+            pk = greek_phonetic_key(tok)
+            if len(pk) >= 4:
+                out.add(pk)
+    return out
+
+
+def _owner_identifying_tokens(text: str) -> set[str]:
+    """Extract identifying stems and numeric date tokens from owner-authored text."""
+    raw = text or ""
+    tokens = _bilingual_identifying_stems(raw)
+    for num in re.findall(r"(?<!\w)\d{1,4}(?!\w)", raw):
+        tokens.add(num)
+        stripped = num.lstrip("0")
+        if stripped:
+            tokens.add(stripped)
+    for iso in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", raw):
+        tokens.add(iso)
+        _y, m, d = iso.split("-")
+        tokens.add(f"{d.lstrip('0') or '0'}/{m.lstrip('0') or '0'}")
+    for dm in re.findall(r"\b(\d{1,2})/(\d{1,2})(?:/\d{2,4})?\b", raw):
+        d, m = dm[0].lstrip("0") or "0", dm[1].lstrip("0") or "0"
+        tokens.add(f"{d}/{m}")
+        tokens.add(d)
+    return tokens
+
+
+def _episode_identifying_tokens(fact: Mapping[str, Any]) -> set[str]:
+    """Extract human-facing distinguishing stems and date anchors for a tracked follow-up.
+
+    Intentionally excludes internal IDs, ``slot_key``, and ``episode_key`` so generic
+    ordinal prose (e.g. "the second one") never matches an internal key like ``ep_second``.
+    """
+    fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
+    cat = canonical_category(fv.get("category"))
+    body = " ".join(
+        part for part in (
+            str(fact.get("entity") or ""),
+            str(fact.get("attribute") or ""),
+            str(fact.get("content") or ""),
+            str(fv.get("notification_title") or ""),
+            cat,
+        )
+        if part
+    )
+    tokens = _owner_identifying_tokens(body)
+    for key in ("start_at", "due_at", "check_at", "eta", "end_at"):
+        raw_date = fv.get(key)
+        if isinstance(raw_date, str) and raw_date.strip():
+            d10 = raw_date.strip()[:10]
+            parts = d10.split("-")
+            if len(parts) == 3 and all(p.isdigit() for p in parts):
+                y, m, d = parts
+                tokens.add(d10)
+                tokens.add(y)
+                tokens.add(d)
+                tokens.add(d.lstrip("0") or "0")
+                tokens.add(f"{d.lstrip('0') or '0'}/{m.lstrip('0') or '0'}")
+    return tokens
+
+
+def _episode_topic_stems(fact: Mapping[str, Any]) -> set[str]:
+    fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
+    parts = (
+        str(fact.get("attribute") or ""),
+        str(fv.get("notification_title") or ""),
+    )
+    return _bilingual_identifying_stems(" ".join(p for p in parts if p))
+
+
+def _followup_is_agent_owned(fv: Mapping[str, Any]) -> bool:
+    return "responsibility" in fv and normalize_followup_responsibility(fv.get("responsibility")) == "agent"
+
+
 def competing_pending_followups(
     target: Mapping[str, Any],
     all_pending: Sequence[Mapping[str, Any]],
+    *,
+    owner_text: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Return active pending follow-ups sharing owner and entity or canonical category.
+    """Return genuinely competing active pending follow-ups for ``target``.
 
-    Purely structural (zero natural-language heuristics); ordered deterministically by
-    ``followup_sort_key`` and always includes ``target`` when it is a pending tracked follow-up.
+    Rules:
+    - Always scope to same ``owner_user_id`` and matching responsibility class
+      (``responsibility="agent"`` tasks never compete with owner-facing follow-ups).
+    - Do NOT treat unrelated non-empty entities as competing solely because they
+      share a canonical category (e.g. two unrelated ``task`` items).
+    - Structural competition holds when:
+      1. Both share the same normalized entity (or intersecting entity stems), OR
+      2. They share a canonical category AND at least one has an empty entity, OR
+      3. They share a canonical category AND overlapping topic stems (attribute/title).
+    - When ``owner_text`` is provided (live completion disambiguation), allow
+      resolution when owner-authored evidence uniquely identifies ``target`` (via
+      explicit 32-hex ID or unique identifying tokens/date anchors not present in any
+      other matched candidate), while refusing to guess on bare/generic replies or
+      model-selected IDs alone.
     """
     owner = str(target.get("owner_user_id") or "")
     target_id = str(target.get("id") or "")
     target_ent = fold_greek(str(target.get("entity") or "")).strip()
+    target_ent_stems = _bilingual_identifying_stems(str(target.get("entity") or ""))
     target_fv = project_followup_for_shortlist(target.get("structured_value")) or {}
     target_cat = canonical_category(target_fv.get("category"))
+    target_is_agent = _followup_is_agent_owned(target_fv)
+    target_topic = _episode_topic_stems(target)
 
-    by_id: Dict[str, Dict[str, Any]] = {}
+    same_owner_by_id: Dict[str, Dict[str, Any]] = {}
     if target_id and is_pending_tracked_followup(
         target.get("memory_type"), target.get("relation_type"), target.get("structured_value"),
         include_acknowledged=True,
     ):
-        by_id[target_id] = dict(target)
+        same_owner_by_id[target_id] = dict(target)
 
+    structural_by_id: Dict[str, Dict[str, Any]] = dict(same_owner_by_id)
     for candidate in all_pending:
         cid = str(candidate.get("id") or "")
-        if not cid or cid in by_id:
+        if not cid or cid in same_owner_by_id:
             continue
         if str(candidate.get("owner_user_id") or "") != owner:
             continue
@@ -430,13 +575,99 @@ def competing_pending_followups(
             include_acknowledged=True,
         ):
             continue
-        cand_ent = fold_greek(str(candidate.get("entity") or "")).strip()
         cand_fv = project_followup_for_shortlist(candidate.get("structured_value")) or {}
-        cand_cat = canonical_category(cand_fv.get("category"))
-        if (target_ent and cand_ent == target_ent) or (target_cat and cand_cat == target_cat):
-            by_id[cid] = dict(candidate)
+        if _followup_is_agent_owned(cand_fv) != target_is_agent:
+            continue
+        same_owner_by_id[cid] = dict(candidate)
 
-    return sorted(by_id.values(), key=followup_sort_key)
+        cand_ent = fold_greek(str(candidate.get("entity") or "")).strip()
+        cand_ent_stems = _bilingual_identifying_stems(str(candidate.get("entity") or ""))
+        cand_cat = canonical_category(cand_fv.get("category"))
+        same_entity = bool(
+            (target_ent and cand_ent and cand_ent == target_ent)
+            or (target_ent_stems and cand_ent_stems and (target_ent_stems & cand_ent_stems))
+        )
+        same_cat_unscoped_ent = bool(
+            target_cat and cand_cat == target_cat and (not target_ent or not cand_ent)
+        )
+        same_cat_shared_topic = bool(
+            target_cat and cand_cat == target_cat and target_topic and (target_topic & _episode_topic_stems(candidate))
+        )
+        if same_entity or same_cat_unscoped_ent or same_cat_shared_topic:
+            structural_by_id[cid] = dict(candidate)
+
+    if owner_text is None:
+        return sorted(structural_by_id.values(), key=followup_sort_key)
+
+    if len(same_owner_by_id) <= 1 or target_id not in same_owner_by_id:
+        return sorted(same_owner_by_id.values(), key=followup_sort_key)
+
+    # Explicit 32-hex fact ID stated by the owner uniquely selects that fact.
+    if _HEX_ID_RE.fullmatch(target_id) and re.search(
+        rf"(?<![0-9a-f]){re.escape(target_id.lower())}(?![0-9a-f])",
+        (owner_text or "").lower(),
+    ):
+        return [same_owner_by_id[target_id]]
+
+    owner_tokens = _owner_identifying_tokens(owner_text)
+    tokens_by_id = {cid: _episode_identifying_tokens(fact) for cid, fact in same_owner_by_id.items()}
+    target_tokens = tokens_by_id[target_id]
+    target_overlap = owner_tokens & target_tokens
+
+    if not target_overlap:
+        # Owner text names nothing from the target (e.g. bare "Done." / "The second one").
+        # Refuse to guess when structurally competing items OR another item in the same
+        # canonical category exists; allow when only unrelated-category items remain.
+        if len(structural_by_id) >= 2:
+            return sorted(structural_by_id.values(), key=followup_sort_key)
+        same_cat = {
+            cid: fact for cid, fact in same_owner_by_id.items()
+            if cid == target_id
+            or (target_cat and canonical_category(
+                (project_followup_for_shortlist(fact.get("structured_value")) or {}).get("category")
+            ) == target_cat)
+        }
+        if len(same_cat) >= 2:
+            return sorted(same_cat.values(), key=followup_sort_key)
+        return [same_owner_by_id[target_id]]
+
+    # Include any structurally competing item plus any same-owner item whose tokens
+    # also overlap the owner message (even if entity/category differ).
+    competing: Dict[str, Dict[str, Any]] = dict(structural_by_id)
+    for cid, fact in same_owner_by_id.items():
+        if cid not in competing and (owner_tokens & tokens_by_id[cid]):
+            competing[cid] = fact
+
+    if len(competing) <= 1:
+        return [same_owner_by_id[target_id]]
+
+    # Allow resolution only if owner evidence matches a token unique to target and
+    # matches NO unique token of any other competing candidate.
+    matched_ids = [cid for cid in competing if owner_tokens & tokens_by_id[cid]]
+    if len(matched_ids) <= 1:
+        return [same_owner_by_id[target_id]]
+
+    target_other_union: set[str] = set()
+    for cid in competing:
+        if cid != target_id:
+            target_other_union |= tokens_by_id[cid]
+    target_unique = owner_tokens & (target_tokens - target_other_union)
+    if target_unique:
+        other_unique_hit = False
+        for cid in competing:
+            if cid == target_id:
+                continue
+            other_union = target_tokens.copy()
+            for ocid in competing:
+                if ocid != cid and ocid != target_id:
+                    other_union |= tokens_by_id[ocid]
+            if owner_tokens & (tokens_by_id[cid] - other_union):
+                other_unique_hit = True
+                break
+        if not other_unique_hit:
+            return [same_owner_by_id[target_id]]
+
+    return sorted(competing.values(), key=followup_sort_key)
 
 
 def format_clarification_alternatives(

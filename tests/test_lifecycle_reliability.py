@@ -152,12 +152,14 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
         )
 
         # Outcome reported from Desktop (linked same owner) for the Dec 21 Agrotikos Asteras tournament
+        target_ref = [id21]
+
         def judge(_sys: str, _prompt: str) -> str:
             return json.dumps({
                 "ops": [
                     {
                         "action": "UPDATE",
-                        "replaces_id": id21,
+                        "replaces_id": target_ref[0],
                         "memory_type": "fact",
                         "verification_state": "user_confirmed",
                         "entity": "Alexandros",
@@ -174,8 +176,7 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
                 ]
             })
 
-        # With two competing pending episodes, background curator defers for owner clarification
-        # (never closes behind the user's back); explicit single-episode completion preserves validity.
+        # Uniquely disambiguated cross-channel completion closes only id21 and leaves id19 scheduled.
         curator = AstakosCurator(self.store, llm_fn=judge)
         res = curator.curate_turn(
             "Στο τουρνουά του Αγροτικού Αστέρα η ομάδα του Αλέξανδρου πήρε μετάλλιο.",
@@ -183,11 +184,27 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
             ctx=self.desk_ctx,
             now=t22,
         )
-        self.assertEqual(res["ops_applied"], 0, res)
-        self.assertEqual(res["results"][0]["reason"], "clarification_required")
-        self.assertEqual(len(res["results"][0]["alternatives"]), 2)
+        self.assertEqual(res["ops_applied"], 1, res)
+        self.assertEqual(res["results"][0]["status"], "updated")
         self.assertEqual(self.store._active_fact_by_id(id19, self.tg_ctx, now=t22)["structured_value"]["followup_v1"]["status"], "scheduled")
-        self.assertEqual(self.store._active_fact_by_id(id21, self.tg_ctx, now=t22)["structured_value"]["followup_v1"]["status"], "scheduled")
+        updated_21 = self.store._active_fact_by_id(res["results"][0]["id"], self.tg_ctx, now=t22)
+        self.assertEqual(updated_21["structured_value"]["followup_v1"]["status"], "completed")
+        self.assertIsNone(updated_21["valid_until"])
+
+        # Ambiguous mention without venue/date still defers for clarification.
+        id21_rev2 = updated_21["id"]
+        reopened = self.store.update_fact(
+            "Tournament organized by Agrotikos Asteras on 2026-12-21 for Alexandros",
+            replaces_id=id21_rev2, expected_revision=2, ctx=self.tg_ctx,
+            memory_type="fact", verification_state="user_confirmed",
+            structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "agrotikos_asteras_2026_12_21", "start_at": "2026-12-21"}},
+            now=t22,
+        )
+        target_ref[0] = reopened["id"]
+        res_amb = curator.curate_turn("Ο Αλέξανδρος πήρε μετάλλιο.", "Συγχαρητήρια!", ctx=self.desk_ctx, now=t22)
+        self.assertEqual(res_amb["ops_applied"], 0, res_amb)
+        self.assertEqual(res_amb["results"][0]["reason"], "clarification_required")
+        self.assertEqual(len(res_amb["results"][0]["alternatives"]), 2)
 
         # Single non-competing pending episode completes cross-channel with valid_until=None.
         with tempfile.TemporaryDirectory() as td:
@@ -673,15 +690,11 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
             })
 
         curator = AstakosCurator(self.store, llm_fn=aggressive_close)
-        # Under clarification-first architecture, background curator NEVER closes a competing episode;
-        # it defers with clarification_required and surfaces ordered alternatives for live disambiguation.
+        # Ambiguous replies MUST defer with clarification_required.
         for msg in (
             "Πήρε μετάλλιο.",
             "Pire metallio.",
             "Ο Αλέξανδρος πήρε μετάλλιο.",
-            "Στο τουρνουά του Αγροτικού Αστέρα πήρε μετάλλιο.",
-            "Sto agrotiko astera pire metallio",
-            "Στο τουρνουά στις 21 πήρε μετάλλιο",
         ):
             res = curator.curate_turn(msg, "Μπράβο!", ctx=self.desk_ctx, previous_assistant_text="", now=t22)
             self.assertEqual(res["ops_applied"], 0, f"Background curator must defer competing episode for {msg!r}: {res}")
@@ -689,6 +702,46 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
             self.assertEqual([a["id"] for a in res["results"][0]["alternatives"]], [id19, id21])
             self.assertEqual(self.store._active_fact_by_id(id19, self.tg_ctx, now=t22)["structured_value"]["followup_v1"]["status"], "scheduled")
             self.assertEqual(self.store._active_fact_by_id(id21, self.tg_ctx, now=t22)["structured_value"]["followup_v1"]["status"], "scheduled")
+
+        # Uniquely disambiguated replies (Greek, Greeklish, numeric date) MUST succeed without touching id19.
+        for msg in (
+            "Στο τουρνουά του Αγροτικού Αστέρα πήρε μετάλλιο.",
+            "Sto agrotiko astera pire metallio",
+            "Στο τουρνουά στις 21 πήρε μετάλλιο",
+        ):
+            with tempfile.TemporaryDirectory() as td_u:
+                su = AstakosStore(Path(td_u) / "u.db", HashEmbedder(), profile_id="prof-life")
+                try:
+                    c_tg = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-tg", origin_channel="telegram", verified_channel="telegram")
+                    c_dk = AccessContext(profile_id="prof-life", user_id="owner-1", session_id="s-dk", origin_channel="desktop", verified_channel="desktop")
+                    u19 = su.add_fact(
+                        content="Tournament at Dinos Kouis on 2026-12-19 for Alexandros",
+                        ctx=c_tg, slot_key="alexandros.tournament.dinos_kouis", entity="Alexandros", attribute="tournament",
+                        memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                        structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "dinos_kouis_2026_12_19", "start_at": "2026-12-19"}},
+                        now=t19,
+                    )["id"]
+                    u21 = su.add_fact(
+                        content="Tournament organized by Agrotikos Asteras on 2026-12-21 for Alexandros",
+                        ctx=c_tg, slot_key="alexandros.tournament.agrotikos_asteras", entity="Alexandros", attribute="tournament",
+                        memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+                        structured_value={"followup_v1": {"category": "appointment", "status": "scheduled", "responsibility": "owner", "episode_key": "agrotikos_asteras_2026_12_21", "start_at": "2026-12-21"}},
+                        now=t21,
+                    )["id"]
+                    cu = AstakosCurator(su, llm_fn=lambda _s, _p, tid=u21: json.dumps({
+                        "ops": [{
+                            "action": "UPDATE", "replaces_id": tid, "memory_type": "fact",
+                            "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                            "content": "Alexandros received a medal.",
+                            "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "agrotikos_asteras_2026_12_21"}},
+                        }]
+                    }))
+                    res_u = cu.curate_turn(msg, "Μπράβο!", ctx=c_dk, previous_assistant_text="", now=t22)
+                    self.assertEqual(res_u["ops_applied"], 1, f"Disambiguated reply failed for {msg!r}: {res_u}")
+                    self.assertEqual(su._active_fact_by_id(u19, c_tg, now=t22)["structured_value"]["followup_v1"]["status"], "scheduled")
+                    self.assertEqual(su._active_fact_by_id(res_u["results"][0]["id"], c_tg, now=t22)["structured_value"]["followup_v1"]["status"], "completed")
+                finally:
+                    su.close()
 
         # Genuinely unambiguous single tournament + unrelated repair -> short reply SUCCEEDS
         with tempfile.TemporaryDirectory() as td:
@@ -784,14 +837,13 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
             cur = AstakosCurator(st, llm_fn=lambda _s, _p: json.dumps({"ops": [op]}))
             return cur.curate_turn(msg, "Επιβεβαιώθηκε η απάντηση σου για το τουρνουά.", ctx=ctx, previous_assistant_text=prev_asst, now=t22)
 
-        # Every competing-episode curator proposal defers to owner clarification regardless of phrasing.
+        # Genuinely ambiguous competing-episode wording MUST defer to owner clarification.
         for msg, prev_asst in (
             ("Δεν θυμάμαι αν πήρε μετάλλιο στο East Hall ή στο West Hall", ""),
             ("Den thymamai an pire metallio sto East Hall i sto West Hall", ""),
             ("Όχι στο East Hall, στο West Hall πήρε μετάλλιο.", ""),
             ("Ναι", "Εννοείς το τουρνουά στο West Hall;"),
             ("Ναι", "Εννοείς το East Hall ή το West Hall;"),
-            ("Στο West Hall πήρε μετάλλιο.", ""),
         ):
             with tempfile.TemporaryDirectory() as td:
                 st, _c_tg, c_dk, east_id, west_id = _make_store(td)
@@ -802,6 +854,17 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
                     self.assertEqual([a["id"] for a in out["results"][0]["alternatives"]], [east_id, west_id])
                 finally:
                     st.close()
+
+        # Uniquely naming West Hall (without mentioning East Hall) resolves only west_id.
+        with tempfile.TemporaryDirectory() as td:
+            st, c_tg, c_dk, east_id, west_id = _make_store(td)
+            try:
+                out = _curate_update(st, c_dk, west_id, "ep_west", "Στο West Hall πήρε μετάλλιο.")
+                self.assertEqual(out["ops_applied"], 1, out)
+                self.assertEqual(st._active_fact_by_id(east_id, c_tg, now=t22)["structured_value"]["followup_v1"]["status"], "scheduled")
+                self.assertEqual(st._active_fact_by_id(out["results"][0]["id"], c_tg, now=t22)["structured_value"]["followup_v1"]["status"], "completed")
+            finally:
+                st.close()
 
         # Deprecated completion_evidence key is rejected by strict op schema.
         with tempfile.TemporaryDirectory() as td:
@@ -1001,7 +1064,7 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
                         }]
                     })
 
-                out_defer = AstakosCurator(st1, llm_fn=distinct_west_llm).curate_turn("Στο East Hall πήρε μετάλλιο.", "Μπράβο!", ctx=c_dk, now=t22)
+                out_defer = AstakosCurator(st1, llm_fn=distinct_west_llm).curate_turn("Πήρε μετάλλιο.", "Μπράβο!", ctx=c_dk, now=t22)
                 self.assertEqual(out_defer["ops_applied"], 0, out_defer)
                 self.assertEqual(out_defer["results"][0]["reason"], "clarification_required")
                 # Resolve east directly via store (simulating answered live clarification) so west is alone.
@@ -1248,14 +1311,14 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
                     out = AstakosCurator(st, llm_fn=lambda _s, _p, o=ops: json.dumps({"ops": o})).curate_turn(
                         "Στο East Hall πήρε μετάλλιο.", "Μπράβο!", ctx=c_dk, now=t22,
                     )
-                    self.assertEqual(out["ops_applied"], 0, f"{order_name} failed: {out}")
+                    self.assertEqual(out["ops_applied"], 1, f"{order_name} failed: {out}")
                     by_ep = {}
                     for op, res in zip(ops, out["results"]):
                         ep = op["structured_value"]["followup_v1"]["episode_key"]
                         by_ep[ep] = f"{res['status']}:{res.get('reason', '')}"
                     outcomes_by_order[order_name] = by_ep
                     rem = st.list_active_pending_followups(c_tg, now=t22)
-                    self.assertEqual(sorted(f["structured_value"]["followup_v1"]["episode_key"] for f in rem), ["ep_east", "ep_west"])
+                    self.assertEqual([f["structured_value"]["followup_v1"]["episode_key"] for f in rem], ["ep_west"])
                 finally:
                     st.close()
 
@@ -1264,8 +1327,41 @@ class TestFollowupLifecycleMemory(unittest.TestCase):
             outcomes_by_order["west_then_east"],
             f"Order-dependent outcomes: {outcomes_by_order}",
         )
-        self.assertEqual(outcomes_by_order["east_then_west"]["ep_east"], "rejected:clarification_required")
+        self.assertEqual(outcomes_by_order["east_then_west"]["ep_east"], "updated:")
         self.assertEqual(outcomes_by_order["east_then_west"]["ep_west"], "rejected:clarification_required")
+
+        # Ambiguous owner wording MUST defer BOTH ops in BOTH proposal orders.
+        amb_outcomes: Dict[str, Dict[str, str]] = {}
+        for order_name in ("east_then_west", "west_then_east"):
+            with tempfile.TemporaryDirectory() as td:
+                st, c_tg, c_dk, east_id, west_id = _setup(td)
+                try:
+                    op_east = {
+                        "action": "UPDATE", "replaces_id": east_id, "memory_type": "fact",
+                        "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                        "content": "Medal at East Hall.",
+                        "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_east"}},
+                    }
+                    op_west = {
+                        "action": "UPDATE", "replaces_id": west_id, "memory_type": "fact",
+                        "verification_state": "user_confirmed", "entity": "Alexandros", "attribute": "tournament",
+                        "content": "Medal at West Hall.",
+                        "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "episode_key": "ep_west"}},
+                    }
+                    ops = [op_east, op_west] if order_name == "east_then_west" else [op_west, op_east]
+                    out = AstakosCurator(st, llm_fn=lambda _s, _p, o=ops: json.dumps({"ops": o})).curate_turn(
+                        "Πήρε μετάλλιο.", "Μπράβο!", ctx=c_dk, now=t22,
+                    )
+                    self.assertEqual(out["ops_applied"], 0, f"amb {order_name} failed: {out}")
+                    amb_outcomes[order_name] = {
+                        op["structured_value"]["followup_v1"]["episode_key"]: f"{res['status']}:{res.get('reason', '')}"
+                        for op, res in zip(ops, out["results"])
+                    }
+                finally:
+                    st.close()
+        self.assertEqual(amb_outcomes["east_then_west"], amb_outcomes["west_then_east"])
+        self.assertEqual(amb_outcomes["east_then_west"]["ep_east"], "rejected:clarification_required")
+        self.assertEqual(amb_outcomes["east_then_west"]["ep_west"], "rejected:clarification_required")
 
     def test_mixed_add_update_batch_order_independence(self) -> None:
         """Competing episodes introduced by the same batch protect completions regardless of op order."""

@@ -20,7 +20,8 @@ from .batch_intent import exact_future_time, parse_batch_intent
 from .followup import clean_notification_title, is_pending_tracked_followup, project_followup_for_shortlist
 from .store import lifecycle_schedule_allowed
 from .reminder_context import (
-    BRIDGE_PREFIX, ReminderReference, _safe_profile_file, resolve_reminder_reference,
+    BRIDGE_PREFIX, ReminderReference, _has_batch_format, _safe_profile_file,
+    _split_merged_reminder_lines, resolve_advisory_reminders, resolve_reminder_reference,
 )
 from .text_norm import contains_private_marker, contains_secret, strip_private_blocks
 
@@ -42,7 +43,9 @@ class BatchTurn:
 
     @property
     def requires_confirmation(self):
-        return self.reference.unresolved or len(self.reference.bindings) > 1
+        return self.reference.strict_binding and (
+            self.reference.unresolved or len(self.reference.bindings) > 1
+        )
 
 
 # Shared by the Memory provider and Bridge through Hermes's provider-module loader.
@@ -360,6 +363,35 @@ def _rows(home, ctx, *, after_user=False, native=False, current_steer=False):
         return None
 
 
+def _consecutive_rows(home, ctx, *, max_rows=8):
+    """Read consecutive plain ``Astakos · `` assistant rows at the tail of ``state.db`` (oldest first)."""
+    path = _safe_profile_file(home, "state.db")
+    if path is None:
+        return None
+    cols = "id, role, content, timestamp, message_uid, tool_calls"
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.25)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            where = "session_id=? AND active=1 AND compacted=0"
+            tail = conn.execute(
+                f"SELECT {cols} FROM messages WHERE {where} ORDER BY id DESC LIMIT ?",
+                (ctx.session_id, max_rows),
+            ).fetchall()
+        out = []
+        for raw in tail:
+            row = dict(raw)
+            content = row.get("content")
+            if (row.get("role") != "assistant" or row.get("tool_calls") not in (None, "", "[]")
+                    or not isinstance(content, str) or not " ".join(content.split()).startswith(BRIDGE_PREFIX)):
+                break
+            out.append(row)
+        out.reverse()
+        return out
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return None
+
+
 def capture_batch_turn(home, ctx, actor, user, now=None):
     """The host calls on_turn_start before it persists this turn's user row."""
     if not host_dm_matches(ctx, actor):
@@ -386,14 +418,14 @@ def capture_batch_turn(home, ctx, actor, user, now=None):
             ref = ReminderReference("", 0, "", unresolved=True)
         return BatchTurn(ref, "", 0, user, actor, (_host_message_id(), reply_id, body), evidence)
     viewer_event = _viewer_telegram_event(ctx, actor) if event is None else None
-    rows = _rows(home, ctx)
+    rows = _consecutive_rows(home, ctx)
     if rows is None or ((_host_message_id() or _viewer_turn_active()) and event is None and viewer_event is None):
         return BatchTurn(ReminderReference("", 0, "", unresolved=True), "", 0, user, actor)
     if not rows:
         return None
-    prev = rows[0]
+    prev = rows[-1]
     content = prev.get("content")
-    if prev.get("role") != "assistant" or not isinstance(content, str) or not content.startswith(BRIDGE_PREFIX):
+    if not isinstance(content, str) or not " ".join(content.split()).startswith(BRIDGE_PREFIX):
         return None
     if not isinstance(user, str) or not user.strip() or len(user) > 4000 or contains_secret(user):
         return BatchTurn(ReminderReference("", 0, "", unresolved=True),
@@ -402,11 +434,18 @@ def capture_batch_turn(home, ctx, actor, user, now=None):
     if user_had_private and not clean_user.strip():
         return BatchTurn(ReminderReference("", 0, "", unresolved=True),
                          str(prev.get("message_uid") or ""), prev["id"], "", actor)
-    ref = resolve_reminder_reference(home, ctx, actor=actor,
-        messages=[prev, {"role": "user", "content": clean_user}],
+    if _has_batch_format(content):
+        ref = resolve_reminder_reference(home, ctx, actor=actor,
+            messages=[prev, {"role": "user", "content": clean_user}],
+            user=clean_user, assistant="Host pre-turn context", now=now)
+        if ref is None:
+            ref = ReminderReference("", 0, "", unresolved=True)
+        return BatchTurn(ref, str(prev.get("message_uid") or ""), prev["id"], user, actor)
+    ref = resolve_advisory_reminders(home, ctx, actor=actor,
+        messages=[*rows, {"role": "user", "content": clean_user}],
         user=clean_user, assistant="Host pre-turn context", now=now)
     if ref is None:
-        ref = ReminderReference("", 0, "", unresolved=True)
+        return None
     return BatchTurn(ref, str(prev.get("message_uid") or ""), prev["id"], user, actor)
 
 
@@ -435,6 +474,19 @@ def recheck_batch_turn(home, ctx, turn, *, user_uid=None, now=None, current_stee
         ref = resolve_reminder_reference(home, ctx, actor=turn.actor, messages=None,
             user="", assistant="", now=now, _native_reply=(reply_id, body))
         return uid if ref == turn.reference else None
+    if not turn.reference.strict_binding:
+        rows = _rows(home, ctx, after_user=True, current_steer=current_steer)
+        if not rows or len(rows) != 2:
+            return None
+        previous, current = rows
+        uid = current.get("message_uid")
+        if (previous.get("id") != turn.assistant_id or previous.get("message_uid") != turn.assistant_uid
+                or current.get("role") != "user" or not isinstance(uid, str)
+                or not re.fullmatch(r"[a-fA-F0-9]{32}", uid)
+                or (user_uid is not None and uid != user_uid)
+                or current.get("content") != turn.user):
+            return None
+        return uid
     rows = _rows(home, ctx, after_user=True, current_steer=current_steer)
     if not rows or len(rows) != 2:
         return None

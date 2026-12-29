@@ -41,7 +41,13 @@ from .delegation import (
     retrieve_worker_memory,
     strip_worker_followup_metadata,
 )
-from .reminder_context import ReminderReference, _safe_profile_file_status, current_steered_turn, resolve_reminder_reference
+from .reminder_context import (
+    ReminderReference,
+    _safe_profile_file_status,
+    current_steered_turn,
+    resolve_advisory_reminders,
+    resolve_reminder_reference,
+)
 from .recovery import (
     DEFAULT_LEASE_SECONDS,
     DEFAULT_MAX_ATTEMPTS,
@@ -183,6 +189,7 @@ class _TurnSlot:
     memory_read_tools_used: List[str] = field(default_factory=list)
     user_all_private: bool = False
     user_is_synthetic: bool = False
+    turn_user_text: str = ""
 
 
 def _schema(name: str, description: str, properties: Dict[str, Any], required: tuple = ()) -> Dict[str, Any]:
@@ -913,6 +920,7 @@ class AstakosMemoryProvider(MemoryProvider):
             display_metadata=display_metadata,
             user_all_private=bool(msg_had_private and not cleaned_msg.strip()),
             user_is_synthetic=bool(user_is_synthetic),
+            turn_user_text="" if (msg_had_private and not cleaned_msg.strip()) else cleaned_msg,
         )
         self._turn_slot_var.set(slot)
         linked = self._turn_ctx()
@@ -1799,9 +1807,23 @@ class AstakosMemoryProvider(MemoryProvider):
                 elif slot_same_sess and slot.batch_turn is not None:
                     if slot.batch_turn.requires_confirmation:
                         return
-                    if recheck_batch_turn(home, tctx, slot.batch_turn, current_steer=steered is not None) is None:
+                    if recheck_batch_turn(home, tctx, slot.batch_turn, current_steer=steered is not None) is not None:
+                        reminder = slot.batch_turn.reference
+                    elif slot.batch_turn.reference.strict_binding:
                         return
-                    reminder = slot.batch_turn.reference
+                    elif linked_actor and not turn_has_secret:
+                        rem_messages = messages
+                        rem_user = clean_user_priv
+                        rem_asst = "" if turn_had_private else clean_asst_priv
+                        if user_had_private and messages:
+                            rem_messages = list(messages)
+                            for idx in range(len(rem_messages) - 1, -1, -1):
+                                row = rem_messages[idx]
+                                if isinstance(row, Mapping) and row.get("role") == "user" and row.get("display_kind") != "steer":
+                                    rem_messages[idx] = {**row, "content": clean_user_priv}
+                                    break
+                        reminder = resolve_advisory_reminders(home, tctx, actor=actor, messages=rem_messages,
+                                                              user=rem_user, assistant=rem_asst)
                 elif linked_actor and not turn_has_secret:
                     rem_messages = messages
                     rem_user = clean_user_priv
@@ -1813,8 +1835,8 @@ class AstakosMemoryProvider(MemoryProvider):
                             if isinstance(row, Mapping) and row.get("role") == "user" and row.get("display_kind") != "steer":
                                 rem_messages[idx] = {**row, "content": clean_user_priv}
                                 break
-                    reminder = resolve_reminder_reference(home, tctx, actor=actor, messages=rem_messages,
-                                                         user=rem_user, assistant=rem_asst)
+                    reminder = resolve_advisory_reminders(home, tctx, actor=actor, messages=rem_messages,
+                                                          user=rem_user, assistant=rem_asst)
 
                 # Metadata-first synthetic Hermes notification guard (before shortlist/embeddings/LLM)
                 is_synthetic, synth_reason = classify_synthetic_user_turn(
@@ -2830,7 +2852,14 @@ class AstakosMemoryProvider(MemoryProvider):
                         live_target: Dict[str, Any],
                         live_pending: List[Dict[str, Any]],
                     ) -> Optional[Dict[str, Any]]:
-                        live_competing = competing_pending_followups(live_target, live_pending)
+                        owner_msg = (
+                            slot.turn_user_text
+                            if (slot is not None and slot.ctx.session_id == tctx.session_id)
+                            else ""
+                        )
+                        live_competing = competing_pending_followups(
+                            live_target, live_pending, owner_text=owner_msg,
+                        )
                         if len(live_competing) >= 2:
                             return {
                                 "reason": "clarification_required",
