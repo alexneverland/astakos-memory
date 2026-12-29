@@ -2013,7 +2013,9 @@ class AstakosStore:
                     relation_type=relation_type,
                     host_local_time=(False if replay_observed_at is not None else host_local_time),
                     preserve_fact_type=verification_state == "user_confirmed" and is_tracked_followup_fact(mtype, relation_type, struct_val),
-                    preserve_pending_lifecycle=verification_state == "user_confirmed" and is_pending_tracked_followup(mtype, relation_type, struct_val),
+                    preserve_pending_lifecycle=verification_state == "user_confirmed" and is_pending_tracked_followup(
+                        mtype, relation_type, struct_val, include_acknowledged=True,
+                    ),
                 )
         except (ValueError, TypeError, OverflowError):
             return {"status": "rejected", "reason": "invalid_valid_until"}
@@ -2862,7 +2864,7 @@ class AstakosStore:
                         and is_tracked_followup_fact(eff_mtype, eff_relation, eff_struct),
                         preserve_pending_lifecycle=not old_episode and vstate == "user_confirmed"
                         and (
-                            is_pending_tracked_followup(eff_mtype, eff_relation, eff_struct)
+                            is_pending_tracked_followup(eff_mtype, eff_relation, eff_struct, include_acknowledged=True)
                             or (
                                 is_tracked_followup_fact(old_type, old_relation, old_struct)
                                 and is_tracked_followup_fact(eff_mtype, eff_relation, eff_struct)

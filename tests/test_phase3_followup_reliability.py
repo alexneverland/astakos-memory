@@ -479,6 +479,85 @@ class Phase3FollowupReliabilityTests(unittest.TestCase):
         self.assertEqual(env["check_at"], future)
         self.assertEqual(env["status"], "scheduled")
 
+    def test_acknowledged_ongoing_fact_preserves_lifecycle_validity_with_day_bound_prose(self) -> None:
+        t0 = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+        added = self.store.add_fact(
+            "Maya has an overnight shift starting 2026-12-26.",
+            ctx=self.desktop_ctx,
+            entity="Maya",
+            attribute="overnight_shift",
+            memory_type="fact",
+            visibility="user_private",
+            verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "commitment",
+                "status": "scheduled",
+                "responsibility": "owner",
+                "episode_key": "maya-overnight-2026-12-26",
+                "start_at": "2026-12-26T22:00:00+02:00",
+                "end_at": "2026-12-27T06:00:00+02:00",
+            }},
+            now=t0,
+        )
+        self.assertIsNone(added.get("valid_until"))
+
+        # Direct update_fact with day-bound prose + acknowledged=True + end_at next morning.
+        updated = self.store.update_fact(
+            "Maya is on call today, shift ends tomorrow morning.",
+            replaces_id=added["id"],
+            ctx=self.desktop_ctx,
+            entity="Maya",
+            attribute="overnight_shift",
+            memory_type="fact",
+            visibility="user_private",
+            verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "commitment",
+                "status": "in_progress",
+                "responsibility": "owner",
+                "episode_key": "maya-overnight-2026-12-26",
+                "start_at": "2026-12-26T22:00:00+02:00",
+                "end_at": "2026-12-27T06:00:00+02:00",
+                "acknowledged": True,
+            }},
+            now=t0,
+        )
+        self.assertEqual(updated["status"], "updated", updated)
+        self.assertIsNone(updated.get("valid_until"))
+
+        # Curator UPDATE with day-bound prose + acknowledged=True must also avoid inferred midnight expiry.
+        curator = AstakosCurator(self.store, llm_fn=lambda s, u: json.dumps({"ops": [{
+            "action": "UPDATE",
+            "replaces_id": updated["id"],
+            "content": "Maya is on call today and confirmed underway until tomorrow morning.",
+            "memory_type": "fact",
+            "entity": "Maya",
+            "attribute": "overnight_shift",
+            "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "commitment",
+                "status": "in_progress",
+                "responsibility": "owner",
+                "episode_key": "maya-overnight-2026-12-26",
+                "start_at": "2026-12-26T22:00:00+02:00",
+                "end_at": "2026-12-27T06:00:00+02:00",
+                "acknowledged": True,
+            }},
+        }]}))
+        cur_res = curator.curate_turn(
+            "She is on call today, ends tomorrow morning.",
+            "Noted.",
+            ctx=self.desktop_ctx,
+            now=t0,
+        )
+        self.assertEqual(cur_res["ops_applied"], 1, cur_res)
+        # Still active & recallable after local midnight (2026-12-27T01:00 UTC = 03:00 Athens).
+        t_after_midnight = datetime(2026, 12, 27, 1, 0, tzinfo=timezone.utc)
+        recalled, _ = self.store.search_active("Maya on call", ctx=self.desktop_ctx, top_k=5, now=t_after_midnight)
+        self.assertEqual(len(recalled), 1)
+        self.assertIsNone(recalled[0].get("valid_until"))
+        self.assertTrue(recalled[0]["structured_value"]["followup_v1"]["acknowledged"])
+
     def test_prompt_contract_is_language_agnostic_and_covers_all_four_cases(self) -> None:
         self.assertIn("acknowledged", _CURATOR_SYSTEM_PROMPT)
         self.assertIn("in_progress", _CURATOR_SYSTEM_PROMPT)

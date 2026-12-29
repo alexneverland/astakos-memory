@@ -1983,7 +1983,10 @@ class AstakosCurator:
                             ),
                             preserve_pending_lifecycle=(
                                 entry.get("verification_state") == "user_confirmed"
-                                and is_pending_tracked_followup(prior_type, entry.get("relation_type"), entry.get("structured_value"))
+                                and is_pending_tracked_followup(
+                                    prior_type, entry.get("relation_type"), entry.get("structured_value"),
+                                    include_acknowledged=True,
+                                )
                             ) or (
                                 action == "UPDATE"
                                 and not old_episode

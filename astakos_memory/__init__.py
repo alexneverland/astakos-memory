@@ -2792,7 +2792,9 @@ class AstakosMemoryProvider(MemoryProvider):
                     host_local_time=use_host_tz,
                     date_order=self._store.date_order,
                     preserve_fact_type=is_tracked_update or is_tracked_followup_fact(mtype, "", args.get("structured_value")),
-                    preserve_pending_lifecycle=is_tracked_update or is_pending_tracked_followup(mtype, "", args.get("structured_value")),
+                    preserve_pending_lifecycle=is_tracked_update or is_pending_tracked_followup(
+                        mtype, "", args.get("structured_value"), include_acknowledged=True,
+                    ),
                 )
             except (ValueError, TypeError, OverflowError):
                 return json.dumps({"status": "rejected", "reason": "invalid_valid_until"})
