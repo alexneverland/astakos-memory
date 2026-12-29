@@ -536,7 +536,8 @@ def _verify_single_advisory_line(
 
     Returns ``(fact_id, revision, line)`` when uniquely verified, ``("BATCH", 0, "")``
     if the receipt actually belongs to a multi-item batch (caller must fail closed),
-    or ``None`` when stale/closed/missing/ambiguous.
+    ``("AMBIGUOUS", 0, "")`` if two or more active receipts match the exact same line,
+    or ``None`` when stale/closed/missing.
     """
     if not line.startswith(BRIDGE_PREFIX) or len(line) > _MAX_RECEIPT_MESSAGE_CHARS:
         return None
@@ -551,10 +552,18 @@ def _verify_single_advisory_line(
             (observed - timedelta(seconds=_UNFINISHED_CLAIM_WINDOW_SECONDS)).isoformat(),
         )
     else:
-        criterion = """f.last_sent_summary=?
-            AND julianday(a.finished_at_utc)>=julianday(?)
-            AND julianday(a.finished_at_utc)<=julianday(?)"""
-        receipt_args = (line, cutoff.isoformat(), now.isoformat())
+        if len(line) <= 240:
+            criterion = """f.last_sent_summary=?
+                AND julianday(a.finished_at_utc)>=julianday(?)
+                AND julianday(a.finished_at_utc)<=julianday(?)"""
+            receipt_args = (line, cutoff.isoformat(), now.isoformat())
+        else:
+            criterion = """length(f.last_sent_summary) BETWEEN 2 AND 240
+                AND substr(f.last_sent_summary, -1)=?
+                AND substr(?, 1, length(f.last_sent_summary) - 1)=substr(f.last_sent_summary, 1, length(f.last_sent_summary) - 1)
+                AND julianday(a.finished_at_utc)>=julianday(?)
+                AND julianday(a.finished_at_utc)<=julianday(?)"""
+            receipt_args = ("\u2026", line, cutoff.isoformat(), now.isoformat())
     rows = conn.execute(
         f"""
         SELECT f.bound_fact_id, f.bound_revision, f.last_sent_fact_id,
@@ -573,62 +582,74 @@ def _verify_single_advisory_line(
         """,
         (ctx.profile_id, ctx.user_id, "telegram:" + actor, *receipt_args),
     ).fetchall()
-    if not rows:
+    if not rows or len(rows) > _MAX_RECEIPT_BATCH:
         return None
-    if len(rows) > 1:
-        return ("BATCH", 0, "") if observed is not None else None
-    receipt = rows[0]
-    (fid, rev, sent_id, sent_rev, status, sent_at, attempt_id, attempt_rev,
-     finished, attempt_status, message_id, latest_id, summary, visibility, channel,
-     att_uid, fu_id) = receipt
-    details = conn.execute(
-        """SELECT detail_json FROM followup_events
-           WHERE followup_id=? AND event_type='SENT' AND source_channel='telegram'
-             AND ts_utc=? AND json_extract(detail_json, '$.attempt_id')=? LIMIT 2""",
-        (fu_id, finished, att_uid),
-    ).fetchall()
-    if len(details) > 1:
-        return None
-    detail = json.loads(details[0][0]) if details else {}
-    if not isinstance(detail, dict):
-        return None
-    if "batch_index" in detail or "batch_size" in detail:
-        position, size = detail.get("batch_index"), detail.get("batch_size")
-        if type(position) is not int or type(size) is not int:
+    matches: list[tuple[str, int, str]] = []
+    for receipt in rows:
+        (fid, rev, sent_id, sent_rev, status, sent_at, attempt_id, attempt_rev,
+         finished, attempt_status, message_id, latest_id, summary, visibility, channel,
+         att_uid, fu_id) = receipt
+        if not message_id or message_id != latest_id or sent_at != finished:
+            continue
+        details = conn.execute(
+            """SELECT detail_json FROM followup_events
+               WHERE followup_id=? AND event_type='SENT' AND source_channel='telegram'
+                 AND ts_utc=? AND json_extract(detail_json, '$.attempt_id')=? LIMIT 2""",
+            (fu_id, finished, att_uid),
+        ).fetchall()
+        if len(details) > 1:
+            continue
+        detail = json.loads(details[0][0]) if details else {}
+        if not isinstance(detail, dict):
+            continue
+        expected_digest = detail.get("message_sha256") if "message_sha256" in detail else None
+        if expected_digest is not None:
+            if (not isinstance(expected_digest, str) or re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None
+                    or detail.get("bound_fact_id") != fid or detail.get("bound_revision") != rev
+                    or detail.get("message_id") != message_id
+                    or expected_digest != message_sha):
+                continue
+            summary_ok = isinstance(summary, str) and (
+                (len(line) <= 240 and summary == line)
+                or (len(line) > 240 and len(summary) <= 240
+                    and summary.endswith("\u2026") and line.startswith(summary[:-1]))
+            )
+            content_ok = summary_ok
+        else:
+            content_ok = len(line) < 240 and line == summary
+        if not content_ok:
+            continue
+        if "batch_index" in detail or "batch_size" in detail:
+            position, size = detail.get("batch_index"), detail.get("batch_size")
+            if type(position) is not int or type(size) is not int:
+                return ("BATCH", 0, "")
+            if size > 1 or position != 1:
+                return ("BATCH", 0, "")
+            if (detail.get("bound_fact_id") != fid or detail.get("bound_revision") != rev
+                    or detail.get("message_id") != message_id):
+                return ("BATCH", 0, "")
+        sibling = conn.execute(
+            """SELECT 1 FROM delivery_attempts
+               WHERE target_channel='telegram' AND target_recipient=?
+                 AND message_id=? AND attempt_id!=? LIMIT 1""",
+            ("telegram:" + actor, message_id, att_uid),
+        ).fetchone()
+        if sibling is not None:
             return ("BATCH", 0, "")
-        if size > 1 or position != 1:
-            return ("BATCH", 0, "")
-        if (detail.get("bound_fact_id") != fid or detail.get("bound_revision") != rev
-                or detail.get("message_id") != message_id):
-            return ("BATCH", 0, "")
-    expected_digest = detail.get("message_sha256") if "message_sha256" in detail else None
-    if expected_digest is not None:
-        if (not isinstance(expected_digest, str) or re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None
-                or detail.get("bound_fact_id") != fid or detail.get("bound_revision") != rev
-                or detail.get("message_id") != message_id
-                or expected_digest != message_sha):
-            return None
-        summary_ok = isinstance(summary, str) and (
-            (len(line) <= 240 and summary == line)
-            or (len(line) > 240 and len(summary) <= 240
-                and summary.endswith("\u2026") and line.startswith(summary[:-1]))
-        )
-        content_ok = summary_ok
-    else:
-        content_ok = len(line) < 240 and line == summary
-    if (not content_ok or attempt_status != "sent" or not message_id
-            or message_id != latest_id or not isinstance(fid, str) or not fid
-            or type(rev) is not int or rev < 1 or status != "active"
-            or fid != sent_id or fid != attempt_id or rev != sent_rev or rev != attempt_rev
-            or sent_at != finished
-            or visibility not in {"global", "user_private"} or channel not in {None, "telegram"}):
-        return None
-    sent = datetime.fromisoformat(sent_at)
-    if sent.tzinfo is None or not cutoff <= sent <= now:
-        return None
-    if observed is not None and abs(sent - observed) > window:
-        return None
-    return (fid, rev, line)
+        if (attempt_status != "sent" or not isinstance(fid, str) or not fid
+                or type(rev) is not int or rev < 1 or status != "active"
+                or fid != sent_id or fid != attempt_id or rev != sent_rev or rev != attempt_rev
+                or visibility not in {"global", "user_private"} or channel not in {None, "telegram"}):
+            continue
+        sent = datetime.fromisoformat(sent_at)
+        if sent.tzinfo is None or not cutoff <= sent <= now:
+            continue
+        if observed is not None and abs(sent - observed) > window:
+            continue
+        matches.append((fid, rev, line))
+    if len(matches) > 1:
+        return ("AMBIGUOUS", 0, "")
+    return matches[0] if len(matches) == 1 else None
 
 
 def resolve_advisory_reminders(
@@ -701,6 +722,8 @@ def resolve_advisory_reminders(
                         )
                         if hit is not None and hit[0] == "BATCH":
                             return _unresolved("batch_order_unverified")
+                        if hit is not None and hit[0] == "AMBIGUOUS":
+                            return _unresolved("receipt_ambiguous")
                         if hit is not None and hit[0] not in seen_fids:
                             seen_fids.add(hit[0])
                             verified_bindings.append((hit[0], hit[1]))
@@ -734,9 +757,10 @@ def resolve_advisory_reminders(
                     conn, ctx, actor, line,
                     cutoff=cutoff, now=now, observed=observed, window=window,
                 )
-                if hit is not None and hit[0] == "BATCH":
+                if hit is not None and hit[0] in {"BATCH", "AMBIGUOUS"}:
                     if row is rows[-1]:
-                        return _unresolved("batch_order_unverified")
+                        reason = "batch_order_unverified" if hit[0] == "BATCH" else "receipt_ambiguous"
+                        return _unresolved(reason)
                     continue
                 if hit is not None and hit[0] not in seen_fids:
                     seen_fids.add(hit[0])

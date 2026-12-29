@@ -568,6 +568,252 @@ class FollowupRegressionSimplificationTests(unittest.TestCase):
         self.assertTrue({"clarification_required", "reminder_target_mismatch", "invalid_schema"}.issubset(outcomes), outcomes)
         self.assertNotIn("SECRET_SENTINEL_USER_TEXT", dump)
 
+    def test_nearby_single_deliveries_within_window_resolve_as_advisory(self) -> None:
+        home, bridge_db, prof, tg_ctx, desk_ctx = self._setup_env()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        t1 = now - timedelta(minutes=20)
+        t2 = t1 + timedelta(seconds=1)  # inside the 5-second receipt window
+
+        provider = AstakosMemoryProvider()
+        self.addCleanup(provider.shutdown)
+        prompts: list[str] = []
+        provider.initialize(
+            "sess-tg", hermes_home=str(home), platform="telegram",
+            gateway_session_key=TG_GSK, is_multiplexed=True,
+            embedder=HashEmbedder(),
+            llm_fn=lambda _s, up: (prompts.append(up), json.dumps({"ops": []}))[1],
+        )
+        store = provider._store
+        f1 = store.add_fact(
+            "Follow up on dentist visit.", ctx=desk_ctx, entity="Dentist", attribute="visit",
+            memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {"category": "task", "status": "pending", "responsibility": "owner", "episode_key": "dentist-synth"}},
+            now=now - timedelta(hours=2),
+        )["id"]
+        f2 = store.add_fact(
+            "Follow up on pharmacy pickup.", ctx=desk_ctx, entity="Pharmacy", attribute="pickup",
+            memory_type="fact", visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {"category": "task", "status": "pending", "responsibility": "owner", "episode_key": "pharmacy-synth"}},
+            now=now - timedelta(hours=2),
+        )["id"]
+        msg1 = "Astakos · Did you confirm the dentist visit?"
+        msg2 = "Astakos · Did you pick up the prescription from the pharmacy?"
+        _seed_single_delivery(bridge_db, fu_id="fu-near-1", profile_id=prof, owner=OWNER, actor=TG_ACTOR,
+                              fact_id=f1, revision=1, msg_id="910", notice=msg1, sent_at=t1)
+        _seed_single_delivery(bridge_db, fu_id="fu-near-2", profile_id=prof, owner=OWNER, actor=TG_ACTOR,
+                              fact_id=f2, revision=1, msg_id="911", notice=msg2, sent_at=t2)
+
+        reply = "Yes I confirmed the dentist appointment."
+        answer = "Noted."
+        messages = [
+            {"role": "assistant", "content": msg1, "timestamp": t1.timestamp()},
+            {"role": "assistant", "content": msg2, "timestamp": t2.timestamp()},
+            {"role": "user", "content": reply},
+            {"role": "assistant", "content": answer},
+        ]
+        ref = resolve_advisory_reminders(
+            home, tg_ctx, actor=TG_ACTOR, messages=messages, user=reply, assistant=answer, now=now,
+        )
+        self.assertIsNotNone(ref)
+        self.assertFalse(ref.unresolved)
+        self.assertFalse(ref.strict_binding)
+        self.assertEqual({fid for fid, _ in ref.bindings}, {f1, f2})
+
+        # Ensure sync_turn does not skip curation as an unresolved batch.
+        provider.sync_turn(
+            reply, answer, session_id="sess-tg", messages=messages, turn_author={"id": TG_ACTOR},
+        )
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(f1, prompts[0])
+        self.assertIn(f2, prompts[0])
+
+    def test_genuine_batch_stays_strict_and_duplicate_single_text_is_ambiguous(self) -> None:
+        home, bridge_db, prof, tg_ctx, _desk_ctx = self._setup_env()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        t1 = now - timedelta(minutes=15)
+        reply = "Okay thanks for checking."
+        answer = "Got it."
+
+        # 1a. Genuine 2-item batch via batch_size=2 fails closed as strict unresolved.
+        batch_msg = "Astakos · Two quick follow-ups to confirm?"
+        norm_batch = " ".join(batch_msg.split())
+        digest_batch = hashlib.sha256(norm_batch.encode("utf-8")).hexdigest()
+        with closing(sqlite3.connect(bridge_db)) as c, c:
+            c.execute(
+                "INSERT INTO followups VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("fu-b1", prof, OWNER, "telegram", "user_private", None,
+                 "fact-b1", 1, "fact-b1", 1, "active", t1.isoformat(), norm_batch, "920"),
+            )
+            c.execute(
+                "INSERT INTO delivery_attempts VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("fu-b1", "telegram", f"telegram:{TG_ACTOR}", "sent", "920", "fact-b1", 1,
+                 t1.isoformat(), (t1 - timedelta(seconds=2)).isoformat(), "att-b1"),
+            )
+            c.execute(
+                "INSERT INTO followup_events VALUES (?,?,?,?,?)",
+                ("fu-b1", "SENT", "telegram", t1.isoformat(), json.dumps({
+                    "attempt_id": "att-b1", "message_id": "920",
+                    "bound_fact_id": "fact-b1", "bound_revision": 1,
+                    "batch_index": 1, "batch_size": 2, "message_sha256": digest_batch,
+                })),
+            )
+        ref_batch = resolve_advisory_reminders(
+            home, tg_ctx, actor=TG_ACTOR,
+            messages=[
+                {"role": "assistant", "content": batch_msg, "timestamp": t1.timestamp()},
+                {"role": "user", "content": reply},
+                {"role": "assistant", "content": answer},
+            ],
+            user=reply, assistant=answer, now=now,
+        )
+        self.assertIsNotNone(ref_batch)
+        self.assertTrue(ref_batch.unresolved)
+        self.assertTrue(ref_batch.strict_binding)
+
+        # 1b. Sibling attempt sharing the same message_id also fails closed as strict unresolved.
+        sib_msg = "Astakos · Shared transport message check?"
+        _seed_single_delivery(bridge_db, fu_id="fu-sib1", profile_id=prof, owner=OWNER, actor=TG_ACTOR,
+                              fact_id="fact-s1", revision=1, msg_id="921", notice=sib_msg, sent_at=t1)
+        with closing(sqlite3.connect(bridge_db)) as c, c:
+            c.execute(
+                "INSERT INTO delivery_attempts VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("fu-sib2", "telegram", f"telegram:{TG_ACTOR}", "sent", "921", "fact-s2", 1,
+                 t1.isoformat(), (t1 - timedelta(seconds=2)).isoformat(), "att-sib2"),
+            )
+        ref_sib = resolve_advisory_reminders(
+            home, tg_ctx, actor=TG_ACTOR,
+            messages=[
+                {"role": "assistant", "content": sib_msg, "timestamp": t1.timestamp()},
+                {"role": "user", "content": reply},
+                {"role": "assistant", "content": answer},
+            ],
+            user=reply, assistant=answer, now=now,
+        )
+        self.assertIsNotNone(ref_sib)
+        self.assertTrue(ref_sib.unresolved)
+        self.assertTrue(ref_sib.strict_binding)
+
+        # 2. Two separate single deliveries with identical text fail closed as ambiguous.
+        dup_msg = "Astakos · Did you handle that quick errand?"
+        _seed_single_delivery(bridge_db, fu_id="fu-dup1", profile_id=prof, owner=OWNER, actor=TG_ACTOR,
+                              fact_id="fact-d1", revision=1, msg_id="930", notice=dup_msg, sent_at=t1)
+        _seed_single_delivery(bridge_db, fu_id="fu-dup2", profile_id=prof, owner=OWNER, actor=TG_ACTOR,
+                              fact_id="fact-d2", revision=1, msg_id="931", notice=dup_msg,
+                              sent_at=t1 + timedelta(seconds=1))
+        with self.assertLogs("astakos_memory.reminder_context", level="INFO") as cm_dup:
+            ref_dup = resolve_advisory_reminders(
+                home, tg_ctx, actor=TG_ACTOR,
+                messages=[
+                    {"role": "assistant", "content": dup_msg, "timestamp": t1.timestamp()},
+                    {"role": "user", "content": reply},
+                    {"role": "assistant", "content": answer},
+                ],
+                user=reply, assistant=answer, now=now,
+            )
+        self.assertIsNotNone(ref_dup)
+        self.assertTrue(ref_dup.unresolved)
+        self.assertTrue(ref_dup.strict_binding)
+        self.assertTrue(any("receipt_ambiguous" in line for line in cm_dup.output), cm_dup.output)
+
+    def test_merged_row_resolves_truncated_digest_backed_long_reminder_with_negative_controls(self) -> None:
+        home, bridge_db, prof, tg_ctx, _desk_ctx = self._setup_env()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        t_long = now - timedelta(minutes=30)
+        t_short = now - timedelta(minutes=25)
+
+        long_notice = (
+            "Astakos · Ήθελα να ελέγξω πώς πήγε το ραντεβού σου με τον τεχνικό "
+            "για την εγκατάσταση του δικτύου στο γραφείο και αν επιβεβαιώσατε τελικά "
+            "ότι λειτουργεί σταθερά η σύνδεση Ethernet μαζί με το εφεδρικό router "
+            "που συζητήσατε πριν από δύο μέρες και αν χρειάζεται κάποια επιπλέον ρύθμιση."
+        )
+        norm_long = " ".join(long_notice.split())
+        self.assertGreater(len(norm_long), 240)
+        truncated_summary = norm_long[:239].rsplit(" ", 1)[0].strip() + "\u2026"
+        self.assertLessEqual(len(truncated_summary), 240)
+        digest_long = hashlib.sha256(norm_long.encode("utf-8")).hexdigest()
+
+        short_notice = "Astakos · Πήρες τα παπούτσια από το κατάστημα;"
+        _seed_single_delivery(bridge_db, fu_id="fu-short", profile_id=prof, owner=OWNER, actor=TG_ACTOR,
+                              fact_id="fact-short", revision=1, msg_id="941", notice=short_notice, sent_at=t_short)
+
+        with closing(sqlite3.connect(bridge_db)) as c, c:
+            c.execute(
+                "INSERT INTO followups VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("fu-long", prof, OWNER, "telegram", "user_private", None,
+                 "fact-long", 1, "fact-long", 1, "active", t_long.isoformat(), truncated_summary, "940"),
+            )
+            c.execute(
+                "INSERT INTO delivery_attempts VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("fu-long", "telegram", f"telegram:{TG_ACTOR}", "sent", "940", "fact-long", 1,
+                 t_long.isoformat(), (t_long - timedelta(seconds=2)).isoformat(), "att-fu-long"),
+            )
+            c.execute(
+                "INSERT INTO followup_events VALUES (?,?,?,?,?)",
+                ("fu-long", "SENT", "telegram", t_long.isoformat(), json.dumps({
+                    "attempt_id": "att-fu-long", "message_id": "940",
+                    "bound_fact_id": "fact-long", "bound_revision": 1,
+                    "batch_index": 1, "batch_size": 1, "message_sha256": digest_long,
+                })),
+            )
+
+        reply = "Όλα λειτουργούν μια χαρά με το δίκτυο."
+        answer = "Τέλεια νέα!"
+        merged_content = long_notice + "\n" + short_notice
+
+        # 1. Valid digest-backed truncated long reminder + short reminder both resolve.
+        ref = resolve_advisory_reminders(
+            home, tg_ctx, actor=TG_ACTOR,
+            messages=[
+                {"role": "assistant", "content": merged_content, "timestamp": t_long.timestamp()},
+                {"role": "user", "content": reply},
+                {"role": "assistant", "content": answer},
+            ],
+            user=reply, assistant=answer, now=now,
+        )
+        self.assertIsNotNone(ref)
+        self.assertFalse(ref.unresolved)
+        self.assertFalse(ref.strict_binding)
+        self.assertEqual({fid for fid, _ in ref.bindings}, {"fact-long", "fact-short"})
+
+        # 2. Tampered tail past char 240 fails SHA-256 verification; short reminder stays pinned.
+        tampered_long = long_notice[:-1] + "!"
+        ref_tampered = resolve_advisory_reminders(
+            home, tg_ctx, actor=TG_ACTOR,
+            messages=[
+                {"role": "assistant", "content": tampered_long + "\n" + short_notice, "timestamp": t_long.timestamp()},
+                {"role": "user", "content": reply},
+                {"role": "assistant", "content": answer},
+            ],
+            user=reply, assistant=answer, now=now,
+        )
+        self.assertIsNotNone(ref_tampered)
+        self.assertFalse(ref_tampered.strict_binding)
+        self.assertEqual({fid for fid, _ in ref_tampered.bindings}, {"fact-short"})
+
+        # 3. Missing message_sha256 digest rejects the truncated long reminder; short reminder stays pinned.
+        with closing(sqlite3.connect(bridge_db)) as c, c:
+            c.execute(
+                "UPDATE followup_events SET detail_json=? WHERE followup_id='fu-long'",
+                (json.dumps({
+                    "attempt_id": "att-fu-long", "message_id": "940",
+                    "bound_fact_id": "fact-long", "bound_revision": 1,
+                    "batch_index": 1, "batch_size": 1,
+                }),),
+            )
+        ref_no_digest = resolve_advisory_reminders(
+            home, tg_ctx, actor=TG_ACTOR,
+            messages=[
+                {"role": "assistant", "content": merged_content, "timestamp": t_long.timestamp()},
+                {"role": "user", "content": reply},
+                {"role": "assistant", "content": answer},
+            ],
+            user=reply, assistant=answer, now=now,
+        )
+        self.assertIsNotNone(ref_no_digest)
+        self.assertFalse(ref_no_digest.strict_binding)
+        self.assertEqual({fid for fid, _ in ref_no_digest.bindings}, {"fact-short"})
+
 
 if __name__ == "__main__":
     unittest.main()
