@@ -4,6 +4,18 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-rc.13] - 2026-12-29
+
+Phase 3.4 [shared multi-agent memory](docs/SHARED-MULTI-AGENT-MEMORY.md), paired with Follow-up Bridge `v0.1.0-rc.7` and Memory Explorer `v1.0.0-rc.2` (PR #59). Schema v3 unchanged; zero new dependencies; zero extra LLM calls.
+
+- Add `astakos_memory/delegation.py` with a process-local, weakref-backed `DelegationRegistry`, fail-closed multiplexed caller resolution, live parent turn & `owner-links.json` revalidation, `MAX_DELEGATION_DEPTH = 4` (cycle rejected), and `MAX_CHILD_LINKS_PER_PROFILE = 128`.
+- Register official Hermes `pre_tool_call` (`delegate_task` enrichment for multi-task and legacy single-task shapes, non-mutating, idempotent, skips non-spawn actions and explicit `profile`-routed tasks), `subagent_start`, and `subagent_stop` hooks.
+- Borrow the live parent provider's store and embedder read-only for authorized `subagent` providers (`_owns_store = False`, `_owns_embedder = False`, `_curator = None`); keep orphan, cross-profile, group-chat, bot, synthetic, all-private, and `cron` contexts fail closed.
+- Expose only `READ_ONLY_WORKER_TOOLS` on non-primary contexts, reject non-primary writes (`read_only_non_primary_context`, preserving `missing_trusted_author` for unauthenticated linked-owner write attempts), skip `mark_recalled()`/recall traces, strip `followup_v1`/`followups`, skip `_bridge_status()` (`sources["bridge"] = "restricted"`), match primary document/learned-procedure labeling, and enforce `max_worker_context_chars` (`400–4000`) / `max_worker_facts` (`1–8`) / `delegated_memory_enabled` opt-out on both parent and child.
+- Cascade-revoke descendants on parent scope change, `on_session_end()`, `on_session_switch()`, `shutdown()`, `on_delegation()`, and `subagent_stop`; strip echoed `<astakos-shared-memory>` blocks in `hygiene.py`.
+- Document real Hermes `2026.8665.2170.0` delegation behavior (default `skip_memory=True` relies on `pre_tool_call` enrichment; `MemoryManager._fork_turn_hooks_suppressed()` suppresses automatic fork `prefetch_all`/`sync_all` when a child provider is loaded).
+- Verification (Hermes Python `3.14.9`): Memory `550/550` (including native Hermes delegation end-to-end test), paired Bridge `296/296`, Explorer `35/35`, Hermes `scan_plugin`: `safe` (5 pre-existing medium `unicode_escape_chain` findings, 0 new), GitHub CI `3/3` green, and all 4 Codex review findings addressed and resolved.
+
 ## [0.2.0-rc.12] - 2026-12-28
 
 Phase 3.3 [on-demand unified search](docs/UNIFIED-SEARCH.md), compatible with Follow-up Bridge `v0.1.0-rc.7` and Memory Explorer `v1.0.0-rc.2` (PR #57).
