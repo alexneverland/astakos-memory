@@ -4,6 +4,15 @@ All notable changes to Astakos Memory are documented in this file.
 
 ## [Unreleased]
 
+- **Phase 3.2 — Markdown / Obsidian Export (`astakos_memory/markdown_export.py`, `scripts/install_plugin.py`, `docs/MARKDOWN-EXPORT.md`)**:
+  - Add optional, explicitly owner-authorized, strictly read-only CLI exporter (`python -m astakos_memory.markdown_export --output <DIR> [--channel ...] [--include-historical] [--dry-run] [--owner ...] [--as-of ...]`).
+  - Fail-closed owner verification via `owner-links.json` (refusing missing, corrupt, symlinked, or conflicting mappings); strictly excludes `forgotten`, `revoked`, erased, `session`, foreign-owner, other-profile, unverified-channel, secret, and `<private>` rows, plus embeddings, `structured_value_json` (`followup_v1` / Bridge data), `provenance_ref`, `last_feedback_by`, recall traces, and recovery queues.
+  - Defaults to currently valid (`active`) records; historical (`expired`, `future`, `superseded`, `archived`) export requires explicit `--include-historical` opt-in.
+  - Generates deterministic UTF-8 Obsidian-compatible Markdown notes (`README.md`, `memories/`, `entities/`, `categories/`) with YAML-safe frontmatter, escaped wikilinks/inline Markdown, Greek/Greeklish/emoji preservation, and collision-safe `<slug>--<hash8>.md` filenames (including Windows reserved-name protection).
+  - Enforces `--output` safety (no overwrite of non-empty dirs, no path traversal, no symlink/reparse points, no overlap with `$HERMES_HOME`), atomic sibling staging swap with cleanup on failure, and zero database writes or LLM calls.
+  - Clearly documents that exported Markdown is a static external copy (later forgetting/erasure cannot revoke already exported files).
+  - Added `markdown_export.py` to `scripts/install_plugin.py` `PLUGIN_FILES` and comprehensive regression suite `tests/test_markdown_export.py`.
+
 ## [0.2.0-rc.13] - 2026-12-29
 
 Phase 3.4 [shared multi-agent memory](docs/SHARED-MULTI-AGENT-MEMORY.md), paired with Follow-up Bridge `v0.1.0-rc.7` and Memory Explorer `v1.0.0-rc.2` (PR #59). Schema v3 unchanged; zero new dependencies; zero extra LLM calls.

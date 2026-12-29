@@ -16,6 +16,8 @@ astakos-memory/
 │   ├── text_norm.py       # Greek folding/stemming, Greeklish normalization, secret scrubbing
 │   ├── embedder.py        # Shared thread-safe ONNX MPNet pool + bounded L1/L2 caches
 │   ├── vector_backend.py  # VectorSearchBackend (NumPy default, optional sqlite-vec)
+│   ├── hygiene.py         # Recall render sanitization, circular reinjection guards, synthetic turn filters
+│   ├── markdown_export.py # Optional owner-authorized read-only Markdown / Obsidian export CLI (Phase 3.2)
 │   ├── migration.py       # Portable selective migration CLI (dry-run default / --apply; Python rollback_migration_batch helper)
 │   └── plugin.yaml        # Hermes plugin manifest (name: astakos-memory)
 ├── tests/                 # Offline unit & security hardening suite (fictional data only)
