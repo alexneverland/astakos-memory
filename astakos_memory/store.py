@@ -34,7 +34,7 @@ from .authz import (
 )
 from .ambiguity_resolver import empty_ambiguity_telemetry, merge_ambiguity_telemetry
 from .embedder import Embedder
-from .followup import FOLLOWUP_COMPLETED, FOLLOWUP_RESOLVED, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
+from .followup import FOLLOWUP_CANCELLED, FOLLOWUP_COMPLETED, FOLLOWUP_PENDING, FOLLOWUP_RESOLVED, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_archived_unconfirmed_followup, is_notification_suppressed_followup, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
     FEEDBACK_KINDS,
     build_phonetic_vocab_from_texts,
@@ -1544,6 +1544,55 @@ class AstakosStore:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_fact_feedback_profile ON fact_feedback(profile_id, last_feedback_at)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS followup_lifecycle_reviews (
+                    fact_id                      TEXT PRIMARY KEY,
+                    profile_id                   TEXT NOT NULL,
+                    owner_user_id                TEXT NOT NULL DEFAULT '',
+                    fact_revision                INTEGER NOT NULL,
+                    review_fingerprint           TEXT NOT NULL,
+                    disposition                  TEXT NOT NULL,
+                    reason_code                  TEXT NOT NULL DEFAULT '',
+                    bridge_state                 TEXT NOT NULL DEFAULT 'unknown',
+                    bridge_followup_id           TEXT NOT NULL DEFAULT '',
+                    notification_suppressed      INTEGER NOT NULL DEFAULT 0,
+                    agent_execution_status       TEXT NOT NULL DEFAULT '',
+                    duplicate_peer_id            TEXT NOT NULL DEFAULT '',
+                    duplicate_peer_revision      INTEGER NOT NULL DEFAULT 0,
+                    duplicate_classification     TEXT NOT NULL DEFAULT '',
+                    duplicate_recommended_winner TEXT NOT NULL DEFAULT '',
+                    reviewed_at                  TEXT NOT NULL,
+                    updated_at                   TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_flr_profile_disp ON followup_lifecycle_reviews(profile_id, disposition)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_flr_peer ON followup_lifecycle_reviews(duplicate_peer_id)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS followup_dedup_decisions (
+                    pair_key              TEXT PRIMARY KEY,
+                    profile_id            TEXT NOT NULL,
+                    fact_a_id             TEXT NOT NULL,
+                    fact_a_rev            INTEGER NOT NULL,
+                    fact_b_id             TEXT NOT NULL,
+                    fact_b_rev            INTEGER NOT NULL,
+                    classification        TEXT NOT NULL,
+                    recommended_winner_id TEXT NOT NULL DEFAULT '',
+                    reason_code           TEXT NOT NULL DEFAULT '',
+                    source                TEXT NOT NULL DEFAULT 'deterministic',
+                    created_at            TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_fdd_facts ON followup_dedup_decisions(fact_a_id, fact_b_id)"
             )
             init_recovery_schema(conn)
 
@@ -4727,6 +4776,14 @@ class AstakosStore:
         conn.execute(f"DELETE FROM fact_revocations WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_feedback WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_replay_chronology WHERE fact_id IN ({ph})", tuple(ids))
+        conn.execute(
+            f"DELETE FROM followup_lifecycle_reviews WHERE fact_id IN ({ph}) OR duplicate_peer_id IN ({ph})",
+            tuple(ids) + tuple(ids),
+        )
+        conn.execute(
+            f"DELETE FROM followup_dedup_decisions WHERE fact_a_id IN ({ph}) OR fact_b_id IN ({ph})",
+            tuple(ids) + tuple(ids),
+        )
         conn.execute(f"DELETE FROM entity_relationships WHERE source_fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_entity_aliases WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM facts WHERE id IN ({ph})", tuple(ids))
@@ -6849,6 +6906,324 @@ class AstakosStore:
             if expl is not None:
                 out.append(expl)
         return out
+
+    def list_followup_facts_page(
+        self,
+        ctx: AccessContext,
+        *,
+        after_id: str = "",
+        limit: int = 25,
+        include_resolved: bool = False,
+        include_archived: bool = False,
+        now: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """Fair keyset-paginated authorized query over tracked ``followup_v1`` facts (``ORDER BY id ASC``)."""
+        if not ctx.user_id or limit <= 0:
+            return []
+        eff_limit = max(1, min(200, int(limit)))
+        statuses = ("active", "archived") if include_archived else ("active",)
+        st_ph = ",".join("?" for _ in statuses)
+        clause, params = sql_retrieval_filter(ctx, alias="")
+        cursor_clause = "AND id > ? " if after_id else ""
+        cursor_params: Tuple[Any, ...] = (after_id,) if after_id else ()
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                f"SELECT * FROM facts WHERE status IN ({st_ph}) AND owner_user_id = ? "
+                f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
+                f"AND (relation_type IS NULL OR relation_type = '') "
+                f"AND structured_value_json LIKE '%\"followup_v1\"%' "
+                f"AND json_valid(structured_value_json) = 1 "
+                f"{cursor_clause}AND {clause} "
+                f"ORDER BY id ASC LIMIT ?",
+                (*statuses, ctx.user_id, *cursor_params, *params, eff_limit * 4),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            fact = self._row_to_dict(row)
+            if not can_read_fact(ctx, fact)[0]:
+                continue
+            if not is_tracked_followup_fact(
+                fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")
+            ):
+                continue
+            fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
+            if not include_resolved and fv.get("status") not in FOLLOWUP_PENDING:
+                continue
+            out.append(fact)
+            if len(out) >= eff_limit:
+                break
+        return out
+
+    def get_followup_lifecycle_review(self, fact_id: str) -> Optional[Dict[str, Any]]:
+        """Read zero-PII review metadata for one fact_id."""
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                "SELECT * FROM followup_lifecycle_reviews WHERE fact_id = ?",
+                (fact_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def upsert_followup_lifecycle_review_on_conn(
+        conn: sqlite3.Connection,
+        *,
+        fact_id: str,
+        profile_id: str,
+        owner_user_id: str,
+        fact_revision: int,
+        review_fingerprint: str,
+        disposition: str,
+        reason_code: str = "",
+        bridge_state: str = "unknown",
+        bridge_followup_id: str = "",
+        notification_suppressed: bool = False,
+        agent_execution_status: str = "",
+        duplicate_peer_id: str = "",
+        duplicate_peer_revision: int = 0,
+        duplicate_classification: str = "",
+        duplicate_recommended_winner: str = "",
+        now_iso: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO followup_lifecycle_reviews (
+                fact_id, profile_id, owner_user_id, fact_revision, review_fingerprint,
+                disposition, reason_code, bridge_state, bridge_followup_id,
+                notification_suppressed, agent_execution_status,
+                duplicate_peer_id, duplicate_peer_revision,
+                duplicate_classification, duplicate_recommended_winner,
+                reviewed_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(fact_id) DO UPDATE SET
+                fact_revision = excluded.fact_revision,
+                review_fingerprint = excluded.review_fingerprint,
+                disposition = excluded.disposition,
+                reason_code = excluded.reason_code,
+                bridge_state = excluded.bridge_state,
+                bridge_followup_id = excluded.bridge_followup_id,
+                notification_suppressed = excluded.notification_suppressed,
+                agent_execution_status = excluded.agent_execution_status,
+                duplicate_peer_id = excluded.duplicate_peer_id,
+                duplicate_peer_revision = excluded.duplicate_peer_revision,
+                duplicate_classification = excluded.duplicate_classification,
+                duplicate_recommended_winner = excluded.duplicate_recommended_winner,
+                reviewed_at = excluded.reviewed_at,
+                updated_at = excluded.updated_at
+            """,
+            (
+                fact_id, profile_id, owner_user_id, int(fact_revision), review_fingerprint,
+                disposition, reason_code[:64], bridge_state[:64], bridge_followup_id[:64],
+                1 if notification_suppressed else 0, agent_execution_status[:32],
+                duplicate_peer_id[:64], int(duplicate_peer_revision or 0),
+                duplicate_classification[:32], duplicate_recommended_winner[:64],
+                now_iso, now_iso,
+            ),
+        )
+
+    def get_dedup_decision(self, pair_key: str) -> Optional[Dict[str, Any]]:
+        """Read cached revision-bound dedup decision for one canonical pair_key."""
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                "SELECT * FROM followup_dedup_decisions WHERE pair_key = ?",
+                (pair_key,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def upsert_dedup_decision_on_conn(
+        conn: sqlite3.Connection,
+        *,
+        pair_key: str,
+        profile_id: str,
+        fact_a_id: str,
+        fact_a_rev: int,
+        fact_b_id: str,
+        fact_b_rev: int,
+        classification: str,
+        recommended_winner_id: str = "",
+        reason_code: str = "",
+        source: str = "deterministic",
+        now_iso: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO followup_dedup_decisions (
+                pair_key, profile_id, fact_a_id, fact_a_rev, fact_b_id, fact_b_rev,
+                classification, recommended_winner_id, reason_code, source, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(pair_key) DO UPDATE SET
+                classification = excluded.classification,
+                recommended_winner_id = excluded.recommended_winner_id,
+                reason_code = excluded.reason_code,
+                source = excluded.source,
+                created_at = excluded.created_at
+            """,
+            (
+                pair_key, profile_id, fact_a_id, int(fact_a_rev), fact_b_id, int(fact_b_rev),
+                classification[:32], recommended_winner_id[:64], reason_code[:64],
+                source[:32], now_iso,
+            ),
+        )
+
+    def get_lifecycle_meta(self) -> Dict[str, str]:
+        """Read lifecycle watermark/cursor/telemetry metadata from schema_meta."""
+        keys = (
+            "lifecycle_review_cursor_id",
+            "lifecycle_review_next_due_at",
+            "lifecycle_review_last_run_at",
+            "lifecycle_review_telemetry_json",
+            "lifecycle_dedup_telemetry_json",
+            "lifecycle_dedup_daily_date",
+            "lifecycle_dedup_daily_calls",
+        )
+        ph = ",".join("?" for _ in keys)
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                f"SELECT key, value FROM schema_meta WHERE key IN ({ph})",
+                keys,
+            ).fetchall()
+        return {str(r["key"]): str(r["value"]) for r in rows}
+
+    def get_followup_lifecycle_counts(self, ctx: Optional[AccessContext] = None) -> Dict[str, Any]:
+        """Compute zero-PII aggregate counts across independent followup lifecycle dimensions."""
+        eff_ctx = ctx or self._ctx()
+        with self._lock:
+            self._ensure_open()
+            if eff_ctx.is_profile_admin:
+                where, args = "profile_id = ?", (eff_ctx.profile_id,)
+            else:
+                where, args = sql_retrieval_filter(eff_ctx, alias="")
+            rows = self._conn.execute(
+                f"SELECT id, status, structured_value_json, superseded_by "
+                f"FROM facts WHERE {where} AND structured_value_json LIKE '%\"followup_v1\"%' "
+                f"AND json_valid(structured_value_json) = 1",
+                args,
+            ).fetchall()
+            rev_rows = {
+                str(r["fact_id"]): dict(r)
+                for r in self._conn.execute(
+                    "SELECT fact_id, disposition, bridge_state, notification_suppressed, duplicate_peer_id "
+                    "FROM followup_lifecycle_reviews WHERE profile_id = ?",
+                    (eff_ctx.profile_id,),
+                ).fetchall()
+            }
+            dedup_superseded_ids = {
+                str(r["target_id"])
+                for r in self._conn.execute(
+                    "SELECT target_id FROM curator_log WHERE profile_id = ? AND action = 'DEDUP_SUPERSEDE'",
+                    (eff_ctx.profile_id,),
+                ).fetchall()
+                if r["target_id"]
+            }
+
+        outcome_counts: Dict[str, int] = {
+            "active_unresolved": 0,
+            "resolved_completed": 0,
+            "resolved_cancelled": 0,
+            "archived_unconfirmed": 0,
+            "superseded_duplicate": 0,
+            "revoked": 0,
+            "forgotten": 0,
+        }
+        review_counts: Dict[str, int] = {
+            "active_tracked": 0,
+            "awaiting_outcome_checkin": 0,
+            "awaiting_clarification": 0,
+            "notifications_suppressed": 0,
+            "agent_owned_pending": 0,
+            "stale_unresolved": 0,
+            "duplicate_candidate": 0,
+            "bridge_unavailable": 0,
+            "unreviewed": 0,
+        }
+
+        for r in rows:
+            fid = str(r["id"])
+            st = str(r["status"] or "")
+            try:
+                sv = json.loads(str(r["structured_value_json"] or "{}"))
+            except (ValueError, TypeError):
+                sv = {}
+            fv = sv.get("followup_v1") if isinstance(sv, dict) else None
+            if not isinstance(fv, dict):
+                continue
+            fu_st = str(fv.get("status") or fv.get("state") or "")
+            if st == "forgotten":
+                outcome_counts["forgotten"] += 1
+                continue
+            if st == "revoked":
+                outcome_counts["revoked"] += 1
+                continue
+            if st == "archived":
+                if is_archived_unconfirmed_followup(sv):
+                    outcome_counts["archived_unconfirmed"] += 1
+                continue
+            if st == "superseded":
+                if fid in dedup_superseded_ids:
+                    outcome_counts["superseded_duplicate"] += 1
+                continue
+            if st != "active":
+                continue
+            if fu_st in FOLLOWUP_COMPLETED:
+                outcome_counts["resolved_completed"] += 1
+                continue
+            if fu_st in FOLLOWUP_CANCELLED:
+                outcome_counts["resolved_cancelled"] += 1
+                continue
+            if fu_st in FOLLOWUP_PENDING:
+                outcome_counts["active_unresolved"] += 1
+                rev = rev_rows.get(fid)
+                if rev is None:
+                    review_counts["unreviewed"] += 1
+                    continue
+                bstate = str(rev.get("bridge_state") or "")
+                disp = str(rev.get("disposition") or "")
+                if bstate == "bridge_unavailable":
+                    review_counts["bridge_unavailable"] += 1
+                if int(rev.get("notification_suppressed") or 0) or is_notification_suppressed_followup(sv):
+                    review_counts["notifications_suppressed"] += 1
+                if rev.get("duplicate_peer_id"):
+                    review_counts["duplicate_candidate"] += 1
+                if disp == "stale_unresolved":
+                    review_counts["stale_unresolved"] += 1
+                elif disp == "awaiting_agent_execution" or fv.get("responsibility") == "agent":
+                    review_counts["agent_owned_pending"] += 1
+                elif bstate == "proposed":
+                    review_counts["awaiting_clarification"] += 1
+                elif bstate in {"active_enrolled", "active_accepted"}:
+                    if str(fv.get("category") or "") == "outcome_checkin":
+                        review_counts["awaiting_outcome_checkin"] += 1
+                    else:
+                        review_counts["active_tracked"] += 1
+                else:
+                    review_counts["active_tracked"] += 1
+
+        meta = self.get_lifecycle_meta()
+        def _safe_json_meta(key: str) -> Dict[str, Any]:
+            raw = meta.get(key, "")
+            if not raw:
+                return {}
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except (ValueError, TypeError):
+                return {}
+
+        return {
+            "outcomes": outcome_counts,
+            "active_dimensions": review_counts,
+            "watermark": {
+                "last_run_at": meta.get("lifecycle_review_last_run_at", ""),
+                "next_due_at": meta.get("lifecycle_review_next_due_at", ""),
+                "cursor_active": bool(meta.get("lifecycle_review_cursor_id", "")),
+            },
+            "review_telemetry": _safe_json_meta("lifecycle_review_telemetry_json"),
+            "dedup_telemetry": _safe_json_meta("lifecycle_dedup_telemetry_json"),
+        }
 
     def get_diagnostics(self, *, ctx: Optional[AccessContext] = None, now: Optional[datetime] = None) -> Dict[str, Any]:
         """P2 safe diagnostics scoped strictly to authorized records unless is_profile_admin=True (zero PII)."""

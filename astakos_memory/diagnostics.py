@@ -374,11 +374,13 @@ def collect_unified_diagnostics(
     if store is not None:
         base = store.get_diagnostics(ctx=ctx, now=now)
         native_stats = store.get_native_mirror_stats()
+        followup_lifecycle = store.get_followup_lifecycle_counts(ctx=ctx)
         db_path: Optional[Path] = store.db_path
         emb_model = str(getattr(store.embedder, "model_name", DEFAULT_MODEL))
         emb_dim = getattr(store.embedder, "dim", None)
     else:
         base, native_stats = _read_standalone_store_diagnostics(home, now=now)
+        followup_lifecycle = None
         db_path, _ = _safe_profile_file_status(home, "astakos_memory", "astakos_memory.db")
         emb_model = str(cfg.get("model_name") or DEFAULT_MODEL)
         emb_dim = None
@@ -488,6 +490,7 @@ def collect_unified_diagnostics(
         },
         "curator_recovery": rec_block,
         "ambiguity_resolver": base.get("ambiguity_resolver") or empty_ambiguity_telemetry(),
+        "followup_lifecycle": followup_lifecycle,
         "native_memory_integration": {
             "mirror_enabled": bool(cfg_health["native_memory_mirror_enabled"]),
             "sdk_hook_supported": True,

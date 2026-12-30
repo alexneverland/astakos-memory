@@ -94,6 +94,7 @@ from .hygiene import (
     strip_dangerous_unicode,
     strip_injected_memory_blocks,
 )
+from .lifecycle_review import LifecycleReviewPolicy, LifecycleReviewer
 from .store import (
     AstakosStore, NATIVE_MEMORY_PROVENANCE_SOURCE, StaleCuratorResponse, _expiry_instant, _expiry_is_current, _utc_now,
     is_reserved_lesson_write, lifecycle_schedule_allowed, native_memory_provenance_ref,
@@ -636,6 +637,38 @@ class AstakosMemoryProvider(MemoryProvider):
             and not self._ctx.user_id.startswith("bot:")
         ):
             _DELEGATION_REGISTRY.register_primary(self, self._ctx)
+        self._maybe_run_lifecycle_review(self._ctx)
+
+    def _maybe_run_lifecycle_review(self, ctx: Optional[AccessContext]) -> None:
+        """Lightweight, zero-network, zero-LLM watermarked piggyback lifecycle review.
+
+        Runs strictly outside ``_write_lock`` and never fails normal turns.
+        Requires Memory activity; does not run autonomously while Hermes is idle.
+        """
+        if ctx is None or not ctx.is_primary_context or not ctx.user_id:
+            return
+        with self._lock:
+            if self._closed or not self._owns_store or self._store is None:
+                return
+            store = self._store
+            home = self._hermes_home
+            cfg = self._provider_config_snapshot
+        if not bool(cfg.get("lifecycle_review_enabled", True)):
+            return
+        try:
+            policy = LifecycleReviewPolicy(
+                enabled=True,
+                enable_auto_archive=bool(cfg.get("lifecycle_auto_archive_enabled", False)),
+                enable_agent_reconciliation=bool(cfg.get("lifecycle_agent_reconciliation_enabled", False)),
+                enable_duplicate_detection=bool(cfg.get("lifecycle_duplicate_detection_enabled", False)),
+                semantic_dedup_enabled=bool(cfg.get("lifecycle_semantic_dedup_enabled", False)),
+            )
+            reviewer = LifecycleReviewer(store, hermes_home=home, policy=policy, clock=self._now)
+            if not reviewer.is_due():
+                return
+            reviewer.run_pass(ctx, force=False, dry_run=False)
+        except Exception as exc:
+            logger.debug("Astakos lifecycle review piggyback skipped: %s", type(exc).__name__)
 
     def _turn_ctx(
         self,
@@ -2042,6 +2075,8 @@ class AstakosMemoryProvider(MemoryProvider):
                     with self._lock:
                         if self._last_session_user.get(sess_key) == tctx.user_id:
                             self._previous_assistant_by_identity[ident_key] = clean_prev_asst[:800]
+        # Run watermarked lifecycle review strictly outside _write_lock / _sync_lock.
+        self._maybe_run_lifecycle_review(tctx)
 
     def on_memory_write(
         self,
