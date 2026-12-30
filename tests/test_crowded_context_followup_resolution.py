@@ -1411,6 +1411,24 @@ class CrowdedContextFollowupResolutionTests(unittest.TestCase):
         self.assertEqual(r_bad["ops_applied"], 0, r_bad)
         self.assertEqual(r_bad["results"][0]["reason"], "conflicting_completion_date")
 
+        # Truncated evidence_span omitting the date cannot bypass full-message date check
+        cur_trunc = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": appt_id,
+            "evidence_span": "I attended the dentist appointment",
+            "content": "Attended dentist appointment.", "entity": "Dentist", "attribute": "appointment",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "responsibility": "owner",
+                "episode_key": "dentist-16",
+            }},
+        }]}))
+        r_trunc = cur_trunc.curate_turn(
+            "I attended the dentist appointment on 2026-12-17.",
+            "OK", ctx=desk_ctx, now=self.NOW,
+        )
+        self.assertEqual(r_trunc["ops_applied"], 0, r_trunc)
+        self.assertEqual(r_trunc["results"][0]["reason"], "conflicting_completion_date")
+
         # Explicit astakos_remember also rejects mixed allowed + wrong date
         p = AstakosMemoryProvider()
         self.addCleanup(p.shutdown)

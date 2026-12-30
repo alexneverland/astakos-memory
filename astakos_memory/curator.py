@@ -2128,13 +2128,12 @@ class AstakosCurator:
                             for cid, pf in combined_by_id.items()
                         )
                         ev_text = _span_text or _owner_text
-                        if _span_text is not None:
-                            if _has_conflicting_date(
-                                live_target, _span_text, now=_now, date_order=_date_order,
-                                has_competing_sibling=has_sibling,
-                            ):
-                                return {"reason": "conflicting_completion_date"}
-                        elif _has_conflicting_date(
+                        if _span_text is not None and _has_conflicting_date(
+                            live_target, _span_text, now=_now, date_order=_date_order,
+                            has_competing_sibling=has_sibling,
+                        ):
+                            return {"reason": "conflicting_completion_date"}
+                        if _has_conflicting_date(
                             live_target, _owner_text, now=_now, date_order=_date_order,
                             has_competing_sibling=has_sibling,
                         ):
