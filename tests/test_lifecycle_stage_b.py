@@ -165,6 +165,34 @@ class TestLifecycleStageB(unittest.TestCase):
         self.assertEqual(resolved["superseded_ids"], [fid])
         self.assertEqual(self.store.list_archived_unconfirmed_followups(self.ctx), [])
 
+    def test_resolve_archived_followup_enforces_completion_validator(self):
+        fid = self._add_followup(
+            "clinic-visit-val",
+            "Appointment at the clinic on 2026-12-10.",
+            start_at="2026-12-10",
+            created_at=self.now - timedelta(days=25),
+        )
+        _create_bridge_db(self.home)
+        reviewer = LifecycleReviewer(
+            self.store,
+            hermes_home=self.home,
+            policy=LifecycleReviewPolicy(enable_auto_archive=True),
+            clock=lambda: self.now,
+        )
+        reviewer.run_pass(self.ctx, force=True)
+
+        def _reject_validator(old_fact, live_pending):
+            return {"reason": "conflicting_completion_date"}
+
+        rej = self.store.resolve_archived_followup(
+            fid, 2, ctx=self.ctx, new_status="completed",
+            content="Wrong date claim.", pending_completion_validator=_reject_validator, now=self.now,
+        )
+        self.assertEqual(rej["status"], "rejected")
+        self.assertEqual(rej["reason"], "conflicting_completion_date")
+        # Remains archived_unconfirmed untouched!
+        self.assertEqual([h["id"] for h in self.store.list_archived_unconfirmed_followups(self.ctx)], [fid])
+
     def test_curator_late_resolution_of_archived_unconfirmed_without_polluting_active_ambiguity(self):
         from astakos_memory.curator import AstakosCurator
 
@@ -218,6 +246,49 @@ class TestLifecycleStageB(unittest.TestCase):
         self.assertEqual(out["status"], "curated")
         self.assertTrue(any("archived_unconfirmed" in p for p in captured_prompts))
         self.assertEqual(self.store.list_archived_unconfirmed_followups(self.ctx), [])
+
+    def test_curator_rejects_archived_resolution_with_conflicting_owner_date(self):
+        from astakos_memory.curator import AstakosCurator
+
+        f_arch = self._add_followup(
+            "clinic-visit-date-conflict",
+            "Appointment at the clinic on 2026-12-10.",
+            start_at="2026-12-10",
+            created_at=self.now - timedelta(days=25),
+        )
+        _create_bridge_db(self.home)
+        reviewer = LifecycleReviewer(
+            self.store,
+            hermes_home=self.home,
+            policy=LifecycleReviewPolicy(enable_auto_archive=True),
+            clock=lambda: self.now,
+        )
+        reviewer.run_pass(self.ctx, force=True)
+
+        def _fake_llm(system_prompt: str, user_prompt: str) -> str:
+            return (
+                '{"ops": [{"action": "UPDATE", "replaces_id": "' + f_arch + '", '
+                '"content": "Owner completed the clinic visit on 2026-12-20.", '
+                '"memory_type": "fact", "verification_state": "user_confirmed", '
+                '"evidence_span": "went to the clinic appointment on 2026-12-20", '
+                '"structured_value": {"followup_v1": {"category": "appointment", "status": "completed", '
+                '"responsibility": "owner", "episode_key": "clinic-visit-date-conflict"}}}]}'
+            )
+
+        curator = AstakosCurator(self.store, llm_fn=_fake_llm)
+        out = curator.curate_turn(
+            user_text="Actually I went to the clinic appointment on 2026-12-20.",
+            assistant_text="Got it.",
+            ctx=self.ctx,
+            now=self.now,
+        )
+        op_results = out.get("results") or []
+        self.assertTrue(
+            any(r.get("status") == "rejected" and r.get("reason") == "conflicting_completion_date" for r in op_results),
+            out,
+        )
+        # Archived fact remains untouched.
+        self.assertEqual([h["id"] for h in self.store.list_archived_unconfirmed_followups(self.ctx)], [f_arch])
 
     def test_forgotten_fact_cannot_be_resurrected_via_resolve_archived(self):
         fid = self._add_followup("forgotten-ep", "Forgotten task.")

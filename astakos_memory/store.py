@@ -34,7 +34,7 @@ from .authz import (
 )
 from .ambiguity_resolver import empty_ambiguity_telemetry, merge_ambiguity_telemetry
 from .embedder import Embedder
-from .followup import AGENT_EXECUTION_STATUSES, FOLLOWUP_CANCELLED, FOLLOWUP_COMPLETED, FOLLOWUP_PENDING, FOLLOWUP_RESOLVED, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, get_followup_responsibility, is_archived_unconfirmed_followup, is_notification_suppressed_followup, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
+from .followup import AGENT_EXECUTION_STATUSES, FOLLOWUP_CANCELLED, FOLLOWUP_COMPLETED, FOLLOWUP_PENDING, FOLLOWUP_RESOLVED, FOLLOWUP_STATUS_ALIASES, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, get_followup_responsibility, is_archived_unconfirmed_followup, is_notification_suppressed_followup, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
     FEEDBACK_KINDS,
     build_phonetic_vocab_from_texts,
@@ -4843,6 +4843,7 @@ class AstakosStore:
         new_status: str,
         content: str,
         structured_value: Optional[Dict[str, Any]] = None,
+        pending_completion_validator: Optional[Callable[[Dict[str, Any], List[Dict[str, Any]]], Optional[Dict[str, Any]]]] = None,
         source: str = "curator",
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
@@ -4850,6 +4851,8 @@ class AstakosStore:
 
         Never resurrects forgotten, revoked, or unrelated archived facts. Preserves full
         lineage by superseding the archived record into a new active terminal revision.
+        Applies ``pending_completion_validator`` transactionally when provided so date
+        conflict and disambiguation guards are never bypassed on late resolutions.
         """
         canon_st = canonical_status(new_status)
         if canon_st not in FOLLOWUP_RESOLVED:
@@ -4864,6 +4867,10 @@ class AstakosStore:
         if not ctx.user_id or type(expected_revision) is not int or expected_revision < 1:
             return {"status": "rejected", "reason": "invalid_resolution_request"}
         now_iso = _utc_now(now)
+        try:
+            now_dt = _expiry_instant(now_iso)
+        except (ValueError, TypeError, OverflowError):
+            return {"status": "rejected", "reason": "invalid_timestamp"}
         folded = fold_greek(clean)
         vec_bytes, emb_model = self._embed_text(clean)
 
@@ -4879,6 +4886,13 @@ class AstakosStore:
                 return {"status": "rejected", "reason": "target_not_archived_unconfirmed"}
             if int(old.get("revision") or 1) != expected_revision:
                 return {"status": "rejected", "reason": "stale_revision"}
+            if pending_completion_validator is not None:
+                live_pending = self._list_active_pending_followups_tx(
+                    conn, ctx, now_iso=now_iso, now_dt=now_dt, include_acknowledged=True,
+                )
+                err = pending_completion_validator(old, live_pending)
+                if err is not None:
+                    return {"status": "rejected", **err}
 
             old_sv = dict(old.get("structured_value") or {})
             base_fv = dict(old_sv.get("followup_v1") or {})
@@ -5166,6 +5180,16 @@ class AstakosStore:
                 profile_id=ctx.profile_id, session_id=ctx.session_id,
                 target_id=loser_id, slot_key=loser.get("slot_key") or None,
                 reason=f"{clean_reason}|winner={winner_id}",
+                source=source, ts=now_iso,
+            )
+            # Emit a companion UPDATE changelog entry for the winning fact so downstream
+            # consumers (e.g., Bridge) re-evaluate winner_id with its new lineage and
+            # suppression metadata even when both episodes were already enrolled.
+            self._log(
+                conn, "UPDATE",
+                profile_id=ctx.profile_id, session_id=ctx.session_id,
+                target_id=winner_id, slot_key=winner.get("slot_key") or None,
+                reason=f"{clean_reason}|loser={loser_id}",
                 source=source, ts=now_iso,
             )
             return {
@@ -7438,42 +7462,70 @@ class AstakosStore:
         include_archived: bool = False,
         now: Optional[datetime] = None,
     ) -> List[Dict[str, Any]]:
-        """Fair keyset-paginated authorized query over tracked ``followup_v1`` facts (``ORDER BY id ASC``)."""
+        """Fair keyset-paginated authorized query over tracked ``followup_v1`` facts (``ORDER BY id ASC``).
+
+        Pushes the pending-status predicate into SQL via JSON1 and loops past any
+        Python-filtered rows so leading completed/cancelled facts never starve later
+        pending commitments.
+        """
         if not ctx.user_id or limit <= 0:
             return []
         eff_limit = max(1, min(200, int(limit)))
         statuses = ("active", "archived") if include_archived else ("active",)
         st_ph = ",".join("?" for _ in statuses)
+        resolved_tokens = sorted(FOLLOWUP_RESOLVED | set(FOLLOWUP_STATUS_ALIASES))
+        resolved_ph = ",".join("?" for _ in resolved_tokens)
+        pending_clause = (
+            ""
+            if include_resolved
+            else (
+                "AND LOWER(COALESCE("
+                "  json_extract(structured_value_json, '$.followup_v1.status'), "
+                "  json_extract(structured_value_json, '$.followup_v1.state'), "
+                "  ''"
+                f")) NOT IN ({resolved_ph}) "
+            )
+        )
+        pending_params: Tuple[Any, ...] = () if include_resolved else tuple(resolved_tokens)
         clause, params = sql_retrieval_filter(ctx, alias="")
-        cursor_clause = "AND id > ? " if after_id else ""
-        cursor_params: Tuple[Any, ...] = (after_id,) if after_id else ()
+        out: List[Dict[str, Any]] = []
+        scan_cursor = after_id
+        batch_size = max(eff_limit * 2, 50)
         with self._lock:
             self._ensure_open()
-            rows = self._conn.execute(
-                f"SELECT * FROM facts WHERE status IN ({st_ph}) AND owner_user_id = ? "
-                f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
-                f"AND (relation_type IS NULL OR relation_type = '') "
-                f"AND structured_value_json LIKE '%\"followup_v1\"%' "
-                f"AND json_valid(structured_value_json) = 1 "
-                f"{cursor_clause}AND {clause} "
-                f"ORDER BY id ASC LIMIT ?",
-                (*statuses, ctx.user_id, *cursor_params, *params, eff_limit * 4),
-            ).fetchall()
-        out: List[Dict[str, Any]] = []
-        for row in rows:
-            fact = self._row_to_dict(row)
-            if not can_read_fact(ctx, fact)[0]:
-                continue
-            if not is_tracked_followup_fact(
-                fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")
-            ):
-                continue
-            fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
-            if not include_resolved and fv.get("status") not in FOLLOWUP_PENDING:
-                continue
-            out.append(fact)
-            if len(out) >= eff_limit:
-                break
+            while len(out) < eff_limit:
+                cursor_clause = "AND id > ? " if scan_cursor else ""
+                cursor_params: Tuple[Any, ...] = (scan_cursor,) if scan_cursor else ()
+                rows = self._conn.execute(
+                    f"SELECT * FROM facts WHERE status IN ({st_ph}) AND owner_user_id = ? "
+                    f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
+                    f"AND (relation_type IS NULL OR relation_type = '') "
+                    f"AND structured_value_json LIKE '%\"followup_v1\"%' "
+                    f"AND json_valid(structured_value_json) = 1 "
+                    f"{pending_clause}"
+                    f"{cursor_clause}AND {clause} "
+                    f"ORDER BY id ASC LIMIT ?",
+                    (*statuses, ctx.user_id, *pending_params, *cursor_params, *params, batch_size),
+                ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    scan_cursor = str(row["id"])
+                    fact = self._row_to_dict(row)
+                    if not can_read_fact(ctx, fact)[0]:
+                        continue
+                    if not is_tracked_followup_fact(
+                        fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")
+                    ):
+                        continue
+                    fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
+                    if not include_resolved and fv.get("status") not in FOLLOWUP_PENDING:
+                        continue
+                    out.append(fact)
+                    if len(out) >= eff_limit:
+                        break
+                if len(rows) < batch_size:
+                    break
         return out
 
     def get_followup_lifecycle_review(self, fact_id: str) -> Optional[Dict[str, Any]]:

@@ -245,6 +245,14 @@ class TestLifecycleStageA(unittest.TestCase):
         for fid in created_ids:
             self.assertIsNotNone(self.store.get_followup_lifecycle_review(fid))
 
+    def test_leading_resolved_facts_do_not_starve_later_pending_followups(self):
+        # Insert 110 completed facts BEFORE one pending fact to verify SQL-level filtering!
+        for i in range(110):
+            self._add_followup(f"done-{i:03d}", status="completed", created_at=self.now - timedelta(days=5))
+        pending_id = self._add_followup("late-pending", status="pending", created_at=self.now - timedelta(days=2))
+        page = self.store.list_followup_facts_page(self.ctx, after_id="", limit=25, include_resolved=False, now=self.now)
+        self.assertIn(pending_id, {f["id"] for f in page})
+
     def test_unchanged_records_skipped_without_reprocessing_on_later_day(self):
         fid = self._add_followup("stable-task", created_at=self.now - timedelta(days=2))
         _create_bridge_db(self.home, schema_version=6)

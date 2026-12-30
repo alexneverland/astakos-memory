@@ -2947,6 +2947,7 @@ class AstakosCurator:
                             new_status=u_st,
                             content=op["content"],
                             structured_value=op.get("structured_value") if isinstance(op.get("structured_value"), dict) else None,
+                            pending_completion_validator=completion_validator,
                             source="curator",
                             now=now,
                         )

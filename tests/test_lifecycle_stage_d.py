@@ -181,6 +181,19 @@ class TestLifecycleStageD(unittest.TestCase):
         self.assertTrue(out3["daily_cap_skipped"])
         self.assertEqual(calls, 1)
 
+    def test_duplicate_metadata_persisted_even_when_horizon_fingerprint_unchanged(self):
+        # First pass reviews f1 cleanly (no duplicate peer yet).
+        f1 = self._add_fv("dup-late-a", "On 2026-12-14 Sofia will clean.", entity="", start_at="2026-12-14", title="Clean shift")
+        pol = LifecycleReviewPolicy(enable_duplicate_detection=True, enable_auto_archive=False)
+        rev = LifecycleReviewer(self.store, hermes_home=self.home, policy=pol, clock=lambda: self.now)
+        rev.run_pass(self.ctx, force=True)
+        self.assertEqual(self.store.get_followup_lifecycle_review(f1)["duplicate_peer_id"], "")
+
+        # Now a duplicate peer arrives; f1's own horizon fingerprint is unchanged!
+        f2 = self._add_fv("dup-late-b", "On 2026-12-14 Sofia completed cleaning.", entity="Sofia", status="completed", start_at="2026-12-14", title="Clean shift")
+        rev.run_pass(self.ctx, force=True)
+        self.assertEqual(self.store.get_followup_lifecycle_review(f1)["duplicate_peer_id"], f2)
+
     def test_recurring_different_dates_rejected_at_layer1_zero_llm_calls(self):
         f1 = self._add_fv("ac-dec-15", "Check AC on 2026-12-15.", entity="AC", start_at="2026-12-15", title="Check AC")
         f2 = self._add_fv("ac-dec-18", "Check AC on 2026-12-18.", entity="AC", start_at="2026-12-18", title="Check AC")

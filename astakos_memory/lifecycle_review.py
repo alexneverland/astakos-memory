@@ -1386,15 +1386,37 @@ class LifecycleReviewer:
             if dm is not None:
                 item["dup"] = dm
 
+        # Also persist updated duplicate metadata independently for facts whose horizon
+        # fingerprint was unchanged and were skipped earlier (e.g., when >3 pairs are
+        # verified across passes or a new duplicate peer appears).
+        dup_only_updates: List[Dict[str, Any]] = []
+        if dup_by_fact:
+            already_queued = {it["fact_id"] for it in updates_to_persist}
+            for fact_id, dm in dup_by_fact.items():
+                if fact_id in already_queued:
+                    continue
+                existing_rev = self.store.get_followup_lifecycle_review(fact_id)
+                if existing_rev is None:
+                    continue
+                if (
+                    str(existing_rev.get("duplicate_peer_id") or "") == str(dm.get("peer_id") or "")
+                    and int(existing_rev.get("duplicate_peer_revision") or 0) == int(dm.get("peer_rev") or 0)
+                    and str(existing_rev.get("duplicate_classification") or "") == str(dm.get("classification") or "")
+                    and str(existing_rev.get("duplicate_recommended_winner") or "") == str(dm.get("recommended_winner") or "")
+                ):
+                    continue
+                dup_only_updates.append({"fact_id": fact_id, "fact_revision": int(existing_rev.get("fact_revision") or 1), "dup": dm})
+
         report.cursor_after = cursor_after
         report.next_due_at = next_due_iso
-        report.dispositions_updated = len(updates_to_persist)
+        report.dispositions_updated = len(updates_to_persist) + len(dup_only_updates)
         report.duration_ms = (time.perf_counter() - t0) * 1000.0
 
         if not dry_run:
             self._persist_pass(
                 ctx=ctx,
                 updates=updates_to_persist,
+                dup_only_updates=dup_only_updates,
                 cursor_after=cursor_after,
                 next_due_iso=next_due_iso,
                 now_iso=now_iso,
@@ -1414,6 +1436,7 @@ class LifecycleReviewer:
         now_iso: str,
         report: LifecycleReviewReport,
         prev_telemetry_raw: str,
+        dup_only_updates: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         telemetry = _merge_review_telemetry(prev_telemetry_raw, report)
 
@@ -1446,6 +1469,31 @@ class LifecycleReviewer:
                     duplicate_classification=str(dm.get("classification") or ""),
                     duplicate_recommended_winner=str(dm.get("recommended_winner") or ""),
                     now_iso=now_iso,
+                )
+            for item in dup_only_updates:
+                cur_row = conn.execute(
+                    "SELECT status, revision FROM facts WHERE id = ?",
+                    (item["fact_id"],),
+                ).fetchone()
+                if cur_row is None or str(cur_row["status"]) != "active" or int(cur_row["revision"]) != int(item["fact_revision"]):
+                    continue
+                dm = item.get("dup") or {}
+                conn.execute(
+                    """
+                    UPDATE followup_lifecycle_reviews
+                    SET duplicate_peer_id = ?, duplicate_peer_revision = ?,
+                        duplicate_classification = ?, duplicate_recommended_winner = ?,
+                        updated_at = ?
+                    WHERE fact_id = ?
+                    """,
+                    (
+                        str(dm.get("peer_id") or "")[:64],
+                        int(dm.get("peer_rev") or 0),
+                        str(dm.get("classification") or "")[:32],
+                        str(dm.get("recommended_winner") or "")[:64],
+                        now_iso,
+                        item["fact_id"],
+                    ),
                 )
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('lifecycle_review_cursor_id', ?)",
