@@ -1253,6 +1253,106 @@ class CrowdedContextFollowupResolutionTests(unittest.TestCase):
         self.assertIn("evidence_span", allowed_line)
         self.assertLess(len(_CURATOR_SYSTEM_PROMPT), 5900)
 
+    def test_fractional_measurements_not_treated_as_calendar_dates(self) -> None:
+        from astakos_memory.followup import _text_calendar_dates
+
+        # 1. Non-date fractions and partial regex boundaries must yield no calendar dates
+        for sample in (
+            "I finished the bicycle repair using a 3/8-inch wrench.",
+            "3/8 inch wrench",
+            '3/8" wrench',
+            "1 3/8 wrench",
+            "Take 1/2 tablet after lunch.",
+            "Αγόρασα 1/2 κιλό μήλα.",
+            "1/2/3",
+            "12/16/20265",
+            "1.5/8",
+            "3/8.5",
+            "1-3/8",
+            "3/8-in",
+            "3/4-mm",
+        ):
+            with self.subTest(sample=sample):
+                self.assertEqual(_text_calendar_dates(sample, date_order="dmy"), set())
+                self.assertEqual(_text_calendar_dates(sample, date_order="mdy"), set())
+
+        # 2. Legitimate DMY/MDY dates (including preposition "in" & punctuation) remain intact
+        self.assertEqual(_text_calendar_dates("05/06/2026.", date_order="mdy"), {(2026, 5, 6)})
+        self.assertEqual(_text_calendar_dates("05/06/2026.", date_order="dmy"), {(2026, 6, 5)})
+        self.assertEqual(
+            _text_calendar_dates("I finished the appointment on 3/8 in Athens.", date_order="dmy"),
+            {(None, 8, 3)},
+        )
+        self.assertEqual(
+            _text_calendar_dates("I finished the appointment on 3/8 in Athens.", date_order="mdy"),
+            {(None, 3, 8)},
+        )
+        self.assertEqual(_text_calendar_dates("Call on (16/12).", date_order="dmy"), {(None, 12, 16)})
+
+        # 3. End-to-end bicycle repair (observed Dec 18, due Dec 20, completed Dec 30) with "3/8-inch wrench"
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        home = Path(td.name)
+        mem_dir = home / "astakos_memory"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "config.json").write_text(json.dumps({"owner_links": LINKS, "date_order": "dmy"}), encoding="utf-8")
+        (mem_dir / "owner-links.json").write_text(json.dumps(LINKS), encoding="utf-8")
+        prof = canonical_profile_id(home)
+        desk_ctx = AccessContext(
+            profile_id=prof, user_id=OWNER, session_id="s-frac",
+            origin_channel="desktop", verified_channel="desktop", gateway_session_key=DESK_GSK,
+        )
+        store = AstakosStore(mem_dir / "astakos_memory.db", HashEmbedder(), profile_id=prof, date_order="dmy")
+        self.addCleanup(store.close)
+        bike_id = store.add_fact(
+            "Finish bicycle repair due 2026-12-20.",
+            ctx=desk_ctx, entity="Bicycle", attribute="repair", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "committed", "responsibility": "owner",
+                "episode_key": "bicycle-repair-dec-20", "due_at": "2026-12-20",
+            }},
+            now=datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc),
+        )["id"]
+        msg = "I finished the bicycle repair using a 3/8-inch wrench."
+        cur = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": bike_id,
+            "evidence_span": "finished the bicycle repair using a 3/8-inch wrench",
+            "content": "Finished bicycle repair using a 3/8-inch wrench.",
+            "entity": "Bicycle", "attribute": "repair",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "task", "status": "completed", "responsibility": "owner",
+                "episode_key": "bicycle-repair-dec-20",
+            }},
+        }]}))
+        r_cur = cur.curate_turn(msg, "Nice!", ctx=desk_ctx, now=self.NOW)
+        self.assertEqual(r_cur["ops_applied"], 1, r_cur)
+
+        bike2 = store.add_fact(
+            "Finish second bicycle repair due 2026-12-20.",
+            ctx=desk_ctx, entity="RoadBike", attribute="repair", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "committed", "responsibility": "owner",
+                "episode_key": "road-bike-repair-dec-20", "due_at": "2026-12-20",
+            }},
+            now=datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc),
+        )["id"]
+        p = AstakosMemoryProvider()
+        self.addCleanup(p.shutdown)
+        p.initialize("s-frac-tool", hermes_home=str(home), platform="desktop", gateway_session_key=DESK_GSK, is_multiplexed=True, embedder=HashEmbedder())
+        p.on_turn_start(1, msg, author_id=DESK_ACTOR, platform="desktop", caller_gsk=DESK_GSK)
+        out = json.loads(p.handle_tool_call("astakos_remember", {
+            "content": "Finished second bicycle repair using a 3/8-inch wrench.",
+            "replaces_id": bike2, "expected_revision": 1,
+            "memory_type": "fact",
+            "structured_value": {"followup_v1": {
+                "category": "task", "status": "completed", "episode_key": "road-bike-repair-dec-20",
+            }},
+        }))
+        self.assertEqual(out["status"], "updated", out)
+
 
 if __name__ == "__main__":
     unittest.main()

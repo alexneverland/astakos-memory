@@ -430,7 +430,36 @@ _AMBIGUITY_STOPWORDS = frozenset(fold_greek(w) for w in _RAW_AMBIGUITY_STOPWORDS
 _HEX_ID_RE = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
 _CALENDAR_ISO_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 _CALENDAR_DOT_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b")
-_CALENDAR_SLASH_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b")
+_CALENDAR_SLASH_RE = re.compile(
+    r"(?<![\w/.-])(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?(?![\w/-]|\.\w)"
+)
+_MEASUREMENT_UNIT_AFTER_RE = re.compile(
+    r"^\s+(?:inch(?:es)?|in\.|ft|feet|foot|yd|yards?|miles?|mm|cm|km|meters?|metres?|"
+    r"oz|ounces?|lb|lbs|pounds?|mg|grams?|kg|ml|liters?|litres?|"
+    r"tsp|teaspoons?|tbsp|tablespoons?|cups?|pints?|quarts?|gal(?:lons?)?|"
+    r"psi|hp|volts?|amps?|watts?|tablets?|pills?|capsules?|doses?|drops?|scoops?|slices?|"
+    r"ιντσ(?:α|εσ)|χιλιοστ\w*|εκατοστ\w*|μετρ\w*|κιλ\w*|γραμμ\w*|λιτρ\w*|"
+    r"κουπ\w*|κουταλ\w*|χαπ\w*|δοσ\w*|σταγον\w*)(?![^\W_])",
+    re.IGNORECASE,
+)
+
+
+def _is_fractional_measurement(
+    raw: str,
+    start: int,
+    end: int,
+    first: int,
+    second: int,
+    year_str: Optional[str],
+) -> bool:
+    """Return True when a yearless slash match is a fractional quantity/measurement."""
+    if year_str is not None:
+        return False
+    if raw[end:end + 1] in {'"', "'", "″", "′", "”"}:
+        return True
+    if 1 <= first < second and re.search(r"(?:^|\s)\d+\s+$", raw[:start]):
+        return True
+    return bool(_MEASUREMENT_UNIT_AFTER_RE.match(fold_greek(raw[end:])))
 
 
 def _bilingual_identifying_stems(text: str) -> set[str]:
@@ -541,7 +570,10 @@ def _owner_identifying_tokens(text: str, *, date_order: Optional[str] = None) ->
         tokens.add(f"{di}")
         tokens.add(f"{di:02d}")
     for m in _CALENDAR_SLASH_RE.finditer(raw):
-        cands = _slash_day_month_candidates(int(m.group(1)), int(m.group(2)), m.group(3), date_order)
+        first, second, year_str = int(m.group(1)), int(m.group(2)), m.group(3)
+        if _is_fractional_measurement(raw, m.start(), m.end(), first, second, year_str):
+            continue
+        cands = _slash_day_month_candidates(first, second, year_str, date_order)
         if not cands:
             continue
         mask_spans.append(m.span())
@@ -645,8 +677,11 @@ def _text_calendar_dates(text: str, *, date_order: Optional[str] = None) -> set[
         except ValueError:
             continue
         dates.add((yi, mi, di))
-    for first, second, year_str in _CALENDAR_SLASH_RE.findall(raw):
-        for di, mi, fy in _slash_day_month_candidates(int(first), int(second), year_str, date_order):
+    for m in _CALENDAR_SLASH_RE.finditer(raw):
+        first, second, year_str = int(m.group(1)), int(m.group(2)), m.group(3)
+        if _is_fractional_measurement(raw, m.start(), m.end(), first, second, year_str):
+            continue
+        for di, mi, fy in _slash_day_month_candidates(first, second, year_str, date_order):
             dates.add((fy, mi, di))
     return dates
 
