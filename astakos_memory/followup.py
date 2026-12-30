@@ -141,6 +141,20 @@ FOLLOWUP_SCHEDULE_GROUPS = (
 )
 FOLLOWUP_SAFE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _UNSAFE_SCHEDULE_RE = re.compile(r"[<>\r\n\x00]")
+FOLLOWUP_LIFECYCLE_DISPOSITIONS = frozenset({"archived_unconfirmed", "stale_unresolved"})
+AGENT_EXECUTION_STATUSES = frozenset({
+    "scheduled",
+    "attempted",
+    "partially_completed",
+    "failed",
+    "completed",
+    "cancelled",
+    "unknown",
+})
+_LIFECYCLE_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_AGENT_REF_KINDS = frozenset({"hermes_cron", "tool_receipt"})
+_AGENT_SCHEDULE_KINDS = frozenset({"once", "cron"})
+_MAX_LINEAGE_EPISODE_KEYS = 8
 
 
 def _norm_token(value: Any) -> str:
@@ -336,6 +350,117 @@ def sanitize_followup_v1(
         if type(raw.get(flag)) is bool and raw[flag] is True:
             clean[flag] = True
 
+    # Optional additive lifecycle metadata (ignored safely by older rc.18 sanitizers).
+    raw_disp = raw.get("lifecycle_disposition")
+    if isinstance(raw_disp, str) and raw_disp in FOLLOWUP_LIFECYCLE_DISPOSITIONS:
+        clean["lifecycle_disposition"] = raw_disp
+    elif raw_disp is None and isinstance(base, dict) and not (allow_partial_update and "lifecycle_disposition" in raw):
+        base_disp = base.get("lifecycle_disposition")
+        if isinstance(base_disp, str) and base_disp in FOLLOWUP_LIFECYCLE_DISPOSITIONS:
+            clean["lifecycle_disposition"] = base_disp
+
+    raw_arch_reason = raw.get("archived_reason")
+    if isinstance(raw_arch_reason, str) and _LIFECYCLE_CODE_RE.fullmatch(raw_arch_reason):
+        clean["archived_reason"] = raw_arch_reason
+    elif raw_arch_reason is None and isinstance(base, dict) and not (allow_partial_update and "archived_reason" in raw):
+        base_reason = base.get("archived_reason")
+        if isinstance(base_reason, str) and _LIFECYCLE_CODE_RE.fullmatch(base_reason):
+            clean["archived_reason"] = base_reason
+
+    if "notification_suppressed" in raw and type(raw["notification_suppressed"]) is bool:
+        if raw["notification_suppressed"] or allow_partial_update or allow_null_schedule:
+            clean["notification_suppressed"] = raw["notification_suppressed"]
+    elif isinstance(base, dict) and base.get("notification_suppressed") is True:
+        clean["notification_suppressed"] = True
+
+    raw_agent_exec = raw.get("agent_execution")
+    if isinstance(raw_agent_exec, dict):
+        exec_st = raw_agent_exec.get("status")
+        if isinstance(exec_st, str) and exec_st in AGENT_EXECUTION_STATUSES:
+            ae_clean: Dict[str, Any] = {"status": exec_st}
+            if type(raw_agent_exec.get("verified")) is bool:
+                ae_clean["verified"] = raw_agent_exec["verified"]
+            upd = _clean_schedule_str(raw_agent_exec.get("updated_at"))
+            if upd is not None:
+                ae_clean["updated_at"] = upd
+            ae_reason = raw_agent_exec.get("reason")
+            if isinstance(ae_reason, str) and _LIFECYCLE_CODE_RE.fullmatch(ae_reason):
+                ae_clean["reason"] = ae_reason
+            clean["agent_execution"] = ae_clean
+    elif raw_agent_exec is None and isinstance(base, dict) and not (allow_partial_update and "agent_execution" in raw):
+        base_ae = base.get("agent_execution")
+        if isinstance(base_ae, dict) and isinstance(base_ae.get("status"), str) and base_ae["status"] in AGENT_EXECUTION_STATUSES:
+            ae_clean = {"status": base_ae["status"]}
+            if type(base_ae.get("verified")) is bool:
+                ae_clean["verified"] = base_ae["verified"]
+            upd = _clean_schedule_str(base_ae.get("updated_at"))
+            if upd is not None:
+                ae_clean["updated_at"] = upd
+            ae_reason = base_ae.get("reason")
+            if isinstance(ae_reason, str) and _LIFECYCLE_CODE_RE.fullmatch(ae_reason):
+                ae_clean["reason"] = ae_reason
+            clean["agent_execution"] = ae_clean
+
+    raw_agent_ref = raw.get("agent_execution_ref")
+    if isinstance(raw_agent_ref, dict):
+        r_kind = raw_agent_ref.get("kind")
+        r_job = raw_agent_ref.get("job_id")
+        if (isinstance(r_kind, str) and r_kind in _AGENT_REF_KINDS
+                and isinstance(r_job, str) and FOLLOWUP_SAFE_ID.fullmatch(r_job)
+                and not contains_secret(r_job)):
+            ref_clean: Dict[str, Any] = {"kind": r_kind, "job_id": r_job}
+            sk = raw_agent_ref.get("schedule_kind")
+            if isinstance(sk, str) and sk in _AGENT_SCHEDULE_KINDS:
+                ref_clean["schedule_kind"] = sk
+            exp_run = _clean_schedule_str(raw_agent_ref.get("expected_run_at"))
+            if exp_run is not None:
+                ref_clean["expected_run_at"] = exp_run
+            if type(raw_agent_ref.get("completion_verifiable_by_job_ok")) is bool:
+                ref_clean["completion_verifiable_by_job_ok"] = raw_agent_ref["completion_verifiable_by_job_ok"]
+            clean["agent_execution_ref"] = ref_clean
+    elif raw_agent_ref is None and isinstance(base, dict) and not (allow_partial_update and "agent_execution_ref" in raw):
+        base_ref = base.get("agent_execution_ref")
+        if isinstance(base_ref, dict):
+            r_kind = base_ref.get("kind")
+            r_job = base_ref.get("job_id")
+            if (isinstance(r_kind, str) and r_kind in _AGENT_REF_KINDS
+                    and isinstance(r_job, str) and FOLLOWUP_SAFE_ID.fullmatch(r_job)
+                    and not contains_secret(r_job)):
+                ref_clean = {"kind": r_kind, "job_id": r_job}
+                sk = base_ref.get("schedule_kind")
+                if isinstance(sk, str) and sk in _AGENT_SCHEDULE_KINDS:
+                    ref_clean["schedule_kind"] = sk
+                exp_run = _clean_schedule_str(base_ref.get("expected_run_at"))
+                if exp_run is not None:
+                    ref_clean["expected_run_at"] = exp_run
+                if type(base_ref.get("completion_verifiable_by_job_ok")) is bool:
+                    ref_clean["completion_verifiable_by_job_ok"] = base_ref["completion_verifiable_by_job_ok"]
+                clean["agent_execution_ref"] = ref_clean
+
+    raw_lineage = raw.get("dedup_lineage_episode_keys")
+    if isinstance(raw_lineage, (list, tuple)):
+        seen_ep: List[str] = []
+        for item in raw_lineage:
+            if isinstance(item, str):
+                ep_val = item.strip()
+                if FOLLOWUP_SAFE_ID.fullmatch(ep_val) and not contains_secret(ep_val) and ep_val not in seen_ep:
+                    seen_ep.append(ep_val)
+                    if len(seen_ep) >= _MAX_LINEAGE_EPISODE_KEYS:
+                        break
+        if seen_ep:
+            clean["dedup_lineage_episode_keys"] = seen_ep
+    elif raw_lineage is None and isinstance(base, dict) and isinstance(base.get("dedup_lineage_episode_keys"), (list, tuple)):
+        seen_ep = []
+        for item in base["dedup_lineage_episode_keys"]:
+            if isinstance(item, str):
+                ep_val = item.strip()
+                if FOLLOWUP_SAFE_ID.fullmatch(ep_val) and not contains_secret(ep_val) and ep_val not in seen_ep:
+                    seen_ep.append(ep_val)
+                    if len(seen_ep) >= _MAX_LINEAGE_EPISODE_KEYS:
+                        break
+        if seen_ep:
+            clean["dedup_lineage_episode_keys"] = seen_ep
+
     return clean
 
 
@@ -398,6 +523,47 @@ def is_pending_tracked_followup(
         and envelope["status"] in FOLLOWUP_PENDING
         and (include_acknowledged or envelope.get("acknowledged") is not True)
     )
+
+
+def is_archived_unconfirmed_followup(structured_value: Any) -> bool:
+    """True when ``followup_v1`` carries ``lifecycle_disposition == 'archived_unconfirmed'``."""
+    if not isinstance(structured_value, dict):
+        return False
+    fv = structured_value.get("followup_v1")
+    return isinstance(fv, dict) and fv.get("lifecycle_disposition") == "archived_unconfirmed"
+
+
+def is_notification_suppressed_followup(structured_value: Any) -> bool:
+    """True when Bridge owner suppression was recorded independently of real-world outcome."""
+    if not isinstance(structured_value, dict):
+        return False
+    fv = structured_value.get("followup_v1")
+    return isinstance(fv, dict) and fv.get("notification_suppressed") is True
+
+
+def get_followup_responsibility(structured_value: Any) -> str:
+    """Return 'owner', 'agent', 'unknown', or 'implicit_owner' (legacy omitted field)."""
+    if not isinstance(structured_value, dict):
+        return "unknown"
+    fv = structured_value.get("followup_v1")
+    if not isinstance(fv, dict):
+        return "unknown"
+    if "responsibility" not in fv:
+        return "implicit_owner"
+    return normalize_followup_responsibility(fv.get("responsibility"))
+
+
+def get_agent_execution_status(structured_value: Any) -> str:
+    """Return normalized 7-state agent execution status, or '' if absent."""
+    if not isinstance(structured_value, dict):
+        return ""
+    fv = structured_value.get("followup_v1")
+    if not isinstance(fv, dict):
+        return ""
+    ae = fv.get("agent_execution")
+    if isinstance(ae, dict) and isinstance(ae.get("status"), str) and ae["status"] in AGENT_EXECUTION_STATUSES:
+        return ae["status"]
+    return ""
 
 
 def followup_sort_key(fact: Mapping[str, Any]) -> Tuple[str, str, str]:

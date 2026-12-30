@@ -302,6 +302,50 @@ def _read_standalone_store_diagnostics(home: Path, *, now: Optional[datetime] = 
                         amb_tel = {**amb_tel, **parsed_amb}
                 except (ValueError, TypeError):
                     pass
+            has_flr = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='followup_lifecycle_reviews'"
+            ).fetchone() is not None
+            fl_disp_counts: Dict[str, int] = {}
+            fl_suppressed = 0
+            fl_bridge_unavail = 0
+            fl_dup_cands = 0
+            if has_flr:
+                for row in conn.execute(
+                    "SELECT disposition, bridge_state, notification_suppressed, duplicate_peer_id "
+                    "FROM followup_lifecycle_reviews"
+                ).fetchall():
+                    d = str(row["disposition"] or "")
+                    fl_disp_counts[d] = fl_disp_counts.get(d, 0) + 1
+                    if int(row["notification_suppressed"] or 0):
+                        fl_suppressed += 1
+                    if str(row["bridge_state"] or "") == "bridge_unavailable":
+                        fl_bridge_unavail += 1
+                    if row["duplicate_peer_id"]:
+                        fl_dup_cands += 1
+
+            def _parse_meta_dict(key: str) -> Dict[str, Any]:
+                raw_val = str(meta.get(key) or "").strip()
+                if not raw_val:
+                    return {}
+                try:
+                    parsed = json.loads(raw_val)
+                    return parsed if isinstance(parsed, dict) else {}
+                except (ValueError, TypeError):
+                    return {}
+
+            followup_lifecycle_standalone: Dict[str, Any] = {
+                "review_dispositions": fl_disp_counts,
+                "notifications_suppressed": fl_suppressed,
+                "bridge_unavailable": fl_bridge_unavail,
+                "duplicate_candidate": fl_dup_cands,
+                "watermark": {
+                    "last_run_at": str(meta.get("lifecycle_review_last_run_at") or ""),
+                    "next_due_at": str(meta.get("lifecycle_review_next_due_at") or ""),
+                    "cursor_active": bool(str(meta.get("lifecycle_review_cursor_id") or "")),
+                },
+                "review_telemetry": _parse_meta_dict("lifecycle_review_telemetry_json"),
+                "dedup_telemetry": _parse_meta_dict("lifecycle_dedup_telemetry_json"),
+            }
             base = {
                 "schema_version": sv,
                 "sqlite_quick_check": str(qc),
@@ -309,6 +353,7 @@ def _read_standalone_store_diagnostics(home: Path, *, now: Optional[datetime] = 
                 "pending_cleanup": pending_cleanup,
                 "vector_backend": None,
                 "ambiguity_resolver": amb_tel,
+                "followup_lifecycle": followup_lifecycle_standalone,
                 "curator_recovery": {
                     "pending": pending_q,
                     "in_flight": in_flight_q,
@@ -374,11 +419,13 @@ def collect_unified_diagnostics(
     if store is not None:
         base = store.get_diagnostics(ctx=ctx, now=now)
         native_stats = store.get_native_mirror_stats()
+        followup_lifecycle = store.get_followup_lifecycle_counts(ctx=ctx)
         db_path: Optional[Path] = store.db_path
         emb_model = str(getattr(store.embedder, "model_name", DEFAULT_MODEL))
         emb_dim = getattr(store.embedder, "dim", None)
     else:
         base, native_stats = _read_standalone_store_diagnostics(home, now=now)
+        followup_lifecycle = base.get("followup_lifecycle")
         db_path, _ = _safe_profile_file_status(home, "astakos_memory", "astakos_memory.db")
         emb_model = str(cfg.get("model_name") or DEFAULT_MODEL)
         emb_dim = None
@@ -488,6 +535,7 @@ def collect_unified_diagnostics(
         },
         "curator_recovery": rec_block,
         "ambiguity_resolver": base.get("ambiguity_resolver") or empty_ambiguity_telemetry(),
+        "followup_lifecycle": followup_lifecycle,
         "native_memory_integration": {
             "mirror_enabled": bool(cfg_health["native_memory_mirror_enabled"]),
             "sdk_hook_supported": True,

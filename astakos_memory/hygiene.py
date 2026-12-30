@@ -8,6 +8,7 @@ calls on runtime notices. They do NOT eliminate all prompt-injection risks.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import re
 from typing import Any, Mapping, Optional, Sequence, Tuple, Union
@@ -17,6 +18,7 @@ from .store import _expiry_is_current, _is_episode, _structured_equal
 from .text_norm import (
     _is_dangerous_codepoint,
     contains_private_marker,
+    contains_secret,
     fold_greek,
     payload_contains_private_marker,
     strip_dangerous_unicode,
@@ -159,8 +161,23 @@ class RecalledMemoryItem:
 
 
 @dataclass(frozen=True)
+class ToolExecutionReceipt:
+    """Sanitized, secret-free execution receipt extracted from a non-memory ``role='tool'`` message."""
+
+    tool_name: str
+    call_id: str = ""
+    status: str = "unknown"  # "ok" | "error" | "unknown"
+    cron_job_id: str = ""
+    schedule_kind: str = ""  # "once" | "cron" | ""
+    expected_run_at: str = ""
+    output_digest: str = ""
+    has_explicit_completion_signal: bool = False
+    partial: bool = False
+
+
+@dataclass(frozen=True)
 class TurnHygieneInfo:
-    """Trusted metadata and memory-read tool evidence extracted from the current turn."""
+    """Trusted metadata and memory-read/execution tool evidence extracted from the current turn."""
 
     display_kind: str = ""
     display_metadata: Optional[Mapping[str, Any]] = None
@@ -168,6 +185,79 @@ class TurnHygieneInfo:
     memory_read_tools: Tuple[str, ...] = ()
     recalled_tool_contents: Tuple[str, ...] = ()
     recalled_tool_items: Tuple[RecalledMemoryItem, ...] = ()
+    tool_receipts: Tuple[ToolExecutionReceipt, ...] = ()
+
+
+def _extract_tool_execution_receipt(tool_name: str, item: Mapping[str, Any]) -> ToolExecutionReceipt:
+    """Extract sanitized receipt metadata from a tool message without storing raw secrets/prose."""
+    call_id = str(item.get("tool_call_id") or "")[:128]
+    raw_content = item.get("content")
+    text = raw_content if isinstance(raw_content, str) else json.dumps(raw_content or "", ensure_ascii=False)
+    # Strip <private> blocks before hashing/inspecting.
+    clean_text, _ = strip_private_blocks(text)
+    digest = hashlib.sha256(clean_text.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+    status = "unknown"
+    cron_job_id = ""
+    schedule_kind = ""
+    expected_run_at = ""
+    has_explicit_completion = False
+    partial = False
+
+    parsed: Optional[Mapping[str, Any]] = None
+    if isinstance(raw_content, Mapping):
+        parsed = raw_content
+    elif clean_text.strip().startswith("{"):
+        try:
+            obj = json.loads(clean_text)
+            if isinstance(obj, Mapping):
+                parsed = obj
+        except (ValueError, TypeError):
+            parsed = None
+
+    if parsed is not None:
+        raw_st = str(parsed.get("status") or "").strip().lower()
+        if parsed.get("error") or raw_st in {"error", "failed", "failure"}:
+            status = "error"
+        elif parsed.get("partial") is True or raw_st in {"partial", "partially_completed"}:
+            status = "ok"
+            partial = True
+        elif raw_st in {"ok", "success", "created", "scheduled", "completed", "done"}:
+            status = "ok"
+        elif parsed.get("exit_code") is not None:
+            try:
+                status = "ok" if int(parsed["exit_code"]) == 0 else "error"
+            except (ValueError, TypeError):
+                status = "unknown"
+
+        # Generic exit_code == 0 NEVER counts as explicit task completion.
+        # Only cronjob_manage metadata is parsed for scheduling correlation.
+        if tool_name == "cronjob_manage":
+            jid = parsed.get("job_id") or parsed.get("id")
+            if isinstance(jid, str) and jid.strip() and len(jid.strip()) <= 128 and not contains_secret(jid.strip()):
+                cron_job_id = jid.strip()
+            sched = parsed.get("schedule")
+            if isinstance(sched, Mapping):
+                sk = str(sched.get("kind") or "").strip().lower()
+                if sk in {"once", "cron"}:
+                    schedule_kind = sk
+                ra = sched.get("run_at")
+                if isinstance(ra, str) and ra.strip() and len(ra.strip()) <= 64 and not contains_secret(ra.strip()):
+                    expected_run_at = ra.strip()
+        if parsed.get("task_outcome_verified") is True and status == "ok" and not partial:
+            has_explicit_completion = True
+
+    return ToolExecutionReceipt(
+        tool_name=tool_name,
+        call_id=call_id,
+        status=status,
+        cron_job_id=cron_job_id,
+        schedule_kind=schedule_kind,
+        expected_run_at=expected_run_at,
+        output_digest=digest,
+        has_explicit_completion_signal=has_explicit_completion,
+        partial=partial,
+    )
 
 
 def _neutralize_angle_match(match: re.Match[str]) -> str:
@@ -371,6 +461,7 @@ def inspect_turn_messages(
     has_flag = False
     tools_used: list[str] = []
     recalled_items: list[RecalledMemoryItem] = []
+    tool_receipts: list[ToolExecutionReceipt] = []
 
     if anchor is not None:
         row = tail[anchor]
@@ -395,6 +486,8 @@ def inspect_turn_messages(
                 if len(recalled_items) >= 50:
                     break
                 recalled_items.append(recalled_item)
+        elif tname and len(tool_receipts) < 32:
+            tool_receipts.append(_extract_tool_execution_receipt(tname, item))
 
     return TurnHygieneInfo(
         display_kind=display_kind,
@@ -403,6 +496,7 @@ def inspect_turn_messages(
         memory_read_tools=tuple(tools_used),
         recalled_tool_contents=tuple(item.content for item in recalled_items),
         recalled_tool_items=tuple(recalled_items),
+        tool_receipts=tuple(tool_receipts),
     )
 
 

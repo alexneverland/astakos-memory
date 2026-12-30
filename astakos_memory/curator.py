@@ -1644,6 +1644,30 @@ class AstakosCurator:
                 and project_followup_for_shortlist(f.get("structured_value")) is not None
             ))
         candidate_by_id = {f["id"]: f for f in candidates}
+        # Surface up to 3 relevant archived_unconfirmed commitments solely for late
+        # explicit owner resolution. NEVER add them to all_pending/all_unresolved so
+        # they cannot pollute rc.18 ambiguity checks against active commitments.
+        if referenced is None and not episode_command and eff_ctx.user_id:
+            try:
+                archived_pool = self.store.list_archived_unconfirmed_followups(eff_ctx, limit=20)
+            except Exception:
+                archived_pool = []
+            if archived_pool:
+                query_tokens = set(folded_tokens(user_text or "")) | set(folded_tokens(search_q or ""))
+                query_tokens = {tok for tok in query_tokens if len(tok) >= 3}
+                if query_tokens:
+                    scored_arch = []
+                    for af in archived_pool:
+                        if af["id"] in candidate_by_id:
+                            continue
+                        af_tokens = set(folded_tokens(str(af.get("content") or ""))) | set(folded_tokens(str(af.get("entity") or "")))
+                        overlap = len(query_tokens & af_tokens)
+                        if overlap >= 1:
+                            scored_arch.append((overlap, af))
+                    scored_arch.sort(key=lambda pair: (-pair[0], str(pair[1].get("updated_at") or "")))
+                    for _ov, af in scored_arch[:3]:
+                        candidates.append(af)
+                        candidate_by_id[af["id"]] = af
         allowed_ids = set(candidate_by_id)
         episode_sources = [
             fact for fact in candidates
@@ -1676,6 +1700,9 @@ class AstakosCurator:
                 item_block[DOCUMENT_KEY] = doc
             if projected_fv is not None:
                 item_block["followup_v1"] = projected_fv
+            if f.get("status") == "archived":
+                item_block["status"] = "archived"
+                item_block["lifecycle_disposition"] = "archived_unconfirmed"
             existing_block.append(item_block)
         if omitted_pending:
             existing_block.append({
@@ -2903,6 +2930,35 @@ class AstakosCurator:
                     op = {"content": op["content"], "memory_type": old_type,
                           "verification_state": "user_confirmed"}
                     slot_key = ""
+                if (
+                    target
+                    and target.get("status") == "archived"
+                    and isinstance(target.get("structured_value"), dict)
+                    and isinstance(target["structured_value"].get("followup_v1"), dict)
+                    and target["structured_value"]["followup_v1"].get("lifecycle_disposition") == "archived_unconfirmed"
+                ):
+                    u_patch = project_followup_for_shortlist(op.get("structured_value"))
+                    u_st = canonical_status(u_patch.get("status")) if u_patch else ""
+                    if op.get("verification_state") == "user_confirmed" and u_st in FOLLOWUP_RESOLVED:
+                        res = self.store.resolve_archived_followup(
+                            replaces_id,
+                            int(target.get("revision") or 1),
+                            ctx=eff_ctx,
+                            new_status=u_st,
+                            content=op["content"],
+                            structured_value=op.get("structured_value") if isinstance(op.get("structured_value"), dict) else None,
+                            pending_completion_validator=completion_validator,
+                            source="curator",
+                            now=now,
+                        )
+                        if res.get("status") == "updated":
+                            wrote_count += 1
+                        elif res.get("reason") == "stale_revision":
+                            had_stale = True
+                        elif res.get("status") == "rejected":
+                            _record_rejection(str(res.get("reason") or "archived_resolution_rejected"))
+                        results[orig_idx] = {"action": "UPDATE", **res}
+                        continue
                 res = self.store.update_fact(
                     op["content"],
                     ctx=eff_ctx,

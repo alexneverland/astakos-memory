@@ -34,7 +34,7 @@ from .authz import (
 )
 from .ambiguity_resolver import empty_ambiguity_telemetry, merge_ambiguity_telemetry
 from .embedder import Embedder
-from .followup import FOLLOWUP_COMPLETED, FOLLOWUP_RESOLVED, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
+from .followup import AGENT_EXECUTION_STATUSES, FOLLOWUP_CANCELLED, FOLLOWUP_COMPLETED, FOLLOWUP_PENDING, FOLLOWUP_RESOLVED, FOLLOWUP_STATUS_ALIASES, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, get_followup_responsibility, is_archived_unconfirmed_followup, is_notification_suppressed_followup, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
     FEEDBACK_KINDS,
     build_phonetic_vocab_from_texts,
@@ -1544,6 +1544,55 @@ class AstakosStore:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_fact_feedback_profile ON fact_feedback(profile_id, last_feedback_at)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS followup_lifecycle_reviews (
+                    fact_id                      TEXT PRIMARY KEY,
+                    profile_id                   TEXT NOT NULL,
+                    owner_user_id                TEXT NOT NULL DEFAULT '',
+                    fact_revision                INTEGER NOT NULL,
+                    review_fingerprint           TEXT NOT NULL,
+                    disposition                  TEXT NOT NULL,
+                    reason_code                  TEXT NOT NULL DEFAULT '',
+                    bridge_state                 TEXT NOT NULL DEFAULT 'unknown',
+                    bridge_followup_id           TEXT NOT NULL DEFAULT '',
+                    notification_suppressed      INTEGER NOT NULL DEFAULT 0,
+                    agent_execution_status       TEXT NOT NULL DEFAULT '',
+                    duplicate_peer_id            TEXT NOT NULL DEFAULT '',
+                    duplicate_peer_revision      INTEGER NOT NULL DEFAULT 0,
+                    duplicate_classification     TEXT NOT NULL DEFAULT '',
+                    duplicate_recommended_winner TEXT NOT NULL DEFAULT '',
+                    reviewed_at                  TEXT NOT NULL,
+                    updated_at                   TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_flr_profile_disp ON followup_lifecycle_reviews(profile_id, disposition)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_flr_peer ON followup_lifecycle_reviews(duplicate_peer_id)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS followup_dedup_decisions (
+                    pair_key              TEXT PRIMARY KEY,
+                    profile_id            TEXT NOT NULL,
+                    fact_a_id             TEXT NOT NULL,
+                    fact_a_rev            INTEGER NOT NULL,
+                    fact_b_id             TEXT NOT NULL,
+                    fact_b_rev            INTEGER NOT NULL,
+                    classification        TEXT NOT NULL,
+                    recommended_winner_id TEXT NOT NULL DEFAULT '',
+                    reason_code           TEXT NOT NULL DEFAULT '',
+                    source                TEXT NOT NULL DEFAULT 'deterministic',
+                    created_at            TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_fdd_facts ON followup_dedup_decisions(fact_a_id, fact_b_id)"
             )
             init_recovery_schema(conn)
 
@@ -4609,6 +4658,564 @@ class AstakosStore:
             ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    def record_agent_execution_outcome(
+        self,
+        fact_id: str,
+        expected_revision: int,
+        *,
+        ctx: AccessContext,
+        execution_status: str,
+        reason_code: str,
+        verified_complete: bool = False,
+        source: str = "cron_receipt",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Record a verified 7-state agent execution receipt on a ``responsibility='agent'`` followup.
+
+        Only transitions ``followup_v1.status`` to ``'completed'`` when BOTH
+        ``execution_status == 'completed'`` AND ``verified_complete is True``.
+        Never equates failure, deletion, disablement, or timeout with owner cancellation.
+        """
+        if execution_status not in AGENT_EXECUTION_STATUSES:
+            return {"status": "rejected", "reason": "invalid_agent_execution_status"}
+        if not ctx.user_id or type(expected_revision) is not int or expected_revision < 1:
+            return {"status": "rejected", "reason": "invalid_agent_outcome_request"}
+        clean_reason = str(reason_code or "receipt_recorded").strip().lower()[:64]
+        if not re.fullmatch(r"[a-z0-9_]{1,64}", clean_reason):
+            clean_reason = "receipt_recorded"
+        now_iso = _utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
+            if row is None:
+                return {"status": "rejected", "reason": "target_not_found"}
+            fact = self._row_to_dict(row)
+            ok, auth_reason = can_mutate_target(ctx, fact)
+            if not ok:
+                return {"status": "rejected", "reason": auth_reason}
+            if str(fact.get("status")) != "active":
+                return {"status": "rejected", "reason": f"target_not_active:{fact.get('status')}"}
+            if int(fact.get("revision") or 1) != expected_revision:
+                return {"status": "rejected", "reason": "stale_revision"}
+            sv = dict(fact.get("structured_value") or {})
+            if get_followup_responsibility(sv) != "agent":
+                return {"status": "rejected", "reason": "not_agent_responsibility"}
+            fv = dict(sv.get("followup_v1") or {})
+            old_ae = fv.get("agent_execution") if isinstance(fv.get("agent_execution"), dict) else {}
+            mark_completed = (execution_status == "completed" and verified_complete is True)
+            if (
+                old_ae.get("status") == execution_status
+                and bool(old_ae.get("verified")) == bool(mark_completed)
+                and old_ae.get("reason") == clean_reason
+                and (not mark_completed or fv.get("status") == "completed")
+            ):
+                return {"status": "unchanged", "id": fact_id, "revision": expected_revision}
+            fv["agent_execution"] = {
+                "status": execution_status,
+                "verified": bool(mark_completed),
+                "updated_at": now_iso,
+                "reason": clean_reason,
+            }
+            if mark_completed:
+                fv["status"] = "completed"
+            sv["followup_v1"] = fv
+            new_rev = expected_revision + 1
+            eff_prov = source if mark_completed else str(fact.get("provenance_source") or "curator")
+            conn.execute(
+                "UPDATE facts SET structured_value_json = ?, revision = ?, provenance_source = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(sv, ensure_ascii=False), new_rev, eff_prov, now_iso, fact_id),
+            )
+            self._log(
+                conn, "AGENT_EXECUTION_UPDATE",
+                profile_id=ctx.profile_id, session_id=ctx.session_id,
+                target_id=fact_id, slot_key=fact.get("slot_key") or None,
+                reason=f"{execution_status}:{clean_reason}",
+                source=source, ts=now_iso,
+            )
+            return {
+                "status": "updated",
+                "id": fact_id,
+                "revision": new_rev,
+                "execution_status": execution_status,
+                "completed": mark_completed,
+            }
+
+        return self._write_tx("record_agent_execution_outcome", _tx)
+
+    def archive_unconfirmed_followup(
+        self,
+        fact_id: str,
+        expected_revision: int,
+        *,
+        ctx: AccessContext,
+        reason_code: str,
+        bridge_state: str = "",
+        source: str = "lifecycle_review",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Archive a past-horizon unconfirmed pending followup without fabricating an outcome.
+
+        Sets ``facts.status = 'archived'`` and records ``lifecycle_disposition = 'archived_unconfirmed'``
+        inside ``followup_v1`` while preserving the original pending ``followup_v1.status``.
+        """
+        if not ctx.user_id or type(expected_revision) is not int or expected_revision < 1:
+            return {"status": "rejected", "reason": "invalid_archive_request"}
+        clean_reason = str(reason_code or "past_event_horizon_unconfirmed").strip().lower()[:64]
+        if not re.fullmatch(r"[a-z0-9_]{1,64}", clean_reason):
+            clean_reason = "past_event_horizon_unconfirmed"
+        now_iso = _utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
+            if row is None:
+                return {"status": "rejected", "reason": "target_not_found"}
+            fact = self._row_to_dict(row)
+            ok, auth_reason = can_mutate_target(ctx, fact)
+            if not ok:
+                return {"status": "rejected", "reason": auth_reason}
+            if str(fact.get("status")) != "active":
+                return {"status": "rejected", "reason": f"target_not_active:{fact.get('status')}"}
+            if int(fact.get("revision") or 1) != expected_revision:
+                return {"status": "rejected", "reason": "stale_revision"}
+            if not is_pending_tracked_followup(
+                fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value"),
+                include_acknowledged=True,
+            ):
+                return {"status": "rejected", "reason": "not_pending_followup"}
+            sv = dict(fact.get("structured_value") or {})
+            fv = dict(sv.get("followup_v1") or {})
+            fv["lifecycle_disposition"] = "archived_unconfirmed"
+            fv["archived_reason"] = clean_reason
+            sv["followup_v1"] = fv
+            new_rev = expected_revision + 1
+            conn.execute(
+                "UPDATE facts SET status = 'archived', structured_value_json = ?, revision = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(sv, ensure_ascii=False), new_rev, now_iso, fact_id),
+            )
+            self._retire_relationships_for_sources(conn, [fact_id], new_status="archived", now_iso=now_iso)
+            self._set_fact_chronology(conn, [fact_id], None)
+            if isinstance(self.vector_backend, SqliteVecBackend):
+                self.vector_backend.sync_delete(conn, [fact_id])
+            self._log(
+                conn, "ARCHIVE_UNCONFIRMED",
+                profile_id=ctx.profile_id, session_id=ctx.session_id,
+                target_id=fact_id, slot_key=fact.get("slot_key") or None,
+                reason=f"{clean_reason}|bridge={bridge_state[:24]}",
+                source=source, ts=now_iso,
+            )
+            return {"status": "archived", "id": fact_id, "revision": new_rev, "reason_code": clean_reason}
+
+        return self._write_tx("archive_unconfirmed_followup", _tx)
+
+    def list_archived_unconfirmed_followups(
+        self,
+        ctx: AccessContext,
+        *,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Return authorized ``archived_unconfirmed`` followup facts for historical access / late resolution."""
+        if not ctx.user_id or limit <= 0:
+            return []
+        clause, params = sql_retrieval_filter(ctx, alias="")
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                f"SELECT * FROM facts WHERE status = 'archived' AND owner_user_id = ? "
+                f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
+                f"AND structured_value_json LIKE '%\"archived_unconfirmed\"%' "
+                f"AND json_valid(structured_value_json) = 1 AND {clause} "
+                f"ORDER BY updated_at DESC LIMIT ?",
+                (ctx.user_id, *params, max(1, min(100, int(limit)))),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            fact = self._row_to_dict(row)
+            if can_read_fact(ctx, fact)[0] and is_archived_unconfirmed_followup(fact.get("structured_value")):
+                out.append(fact)
+        return out
+
+    def resolve_archived_followup(
+        self,
+        fact_id: str,
+        expected_revision: int,
+        *,
+        ctx: AccessContext,
+        new_status: str,
+        content: str,
+        structured_value: Optional[Dict[str, Any]] = None,
+        pending_completion_validator: Optional[Callable[[Dict[str, Any], List[Dict[str, Any]]], Optional[Dict[str, Any]]]] = None,
+        source: str = "curator",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Allow explicit authorized owner resolution of an ``archived_unconfirmed`` commitment.
+
+        Never resurrects forgotten, revoked, or unrelated archived facts. Preserves full
+        lineage by superseding the archived record into a new active terminal revision.
+        Applies ``pending_completion_validator`` transactionally when provided so date
+        conflict and disambiguation guards are never bypassed on late resolutions.
+        """
+        canon_st = canonical_status(new_status)
+        if canon_st not in FOLLOWUP_RESOLVED:
+            return {"status": "rejected", "reason": "late_resolution_requires_terminal_status"}
+        clean = " ".join((content or "").split())
+        if not clean:
+            return {"status": "rejected", "reason": "empty_content"}
+        if contains_private_marker(clean) or payload_contains_private_marker(structured_value):
+            return {"status": "rejected", "reason": "private_content_excluded"}
+        if contains_secret(clean) or payload_contains_secret(structured_value):
+            return {"status": "rejected", "reason": "secret_detected"}
+        if not ctx.user_id or type(expected_revision) is not int or expected_revision < 1:
+            return {"status": "rejected", "reason": "invalid_resolution_request"}
+        now_iso = _utc_now(now)
+        try:
+            now_dt = _expiry_instant(now_iso)
+        except (ValueError, TypeError, OverflowError):
+            return {"status": "rejected", "reason": "invalid_timestamp"}
+        folded = fold_greek(clean)
+        vec_bytes, emb_model = self._embed_text(clean)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
+            if row is None:
+                return {"status": "rejected", "reason": "target_not_found"}
+            old = self._row_to_dict(row)
+            ok, auth_reason = can_mutate_target(ctx, old)
+            if not ok:
+                return {"status": "rejected", "reason": auth_reason}
+            if str(old.get("status")) != "archived" or not is_archived_unconfirmed_followup(old.get("structured_value")):
+                return {"status": "rejected", "reason": "target_not_archived_unconfirmed"}
+            if int(old.get("revision") or 1) != expected_revision:
+                return {"status": "rejected", "reason": "stale_revision"}
+            if pending_completion_validator is not None:
+                live_pending = self._list_active_pending_followups_tx(
+                    conn, ctx, now_iso=now_iso, now_dt=now_dt, include_acknowledged=True,
+                )
+                err = pending_completion_validator(old, live_pending)
+                if err is not None:
+                    return {"status": "rejected", **err}
+
+            old_sv = dict(old.get("structured_value") or {})
+            base_fv = dict(old_sv.get("followup_v1") or {})
+            base_fv.pop("lifecycle_disposition", None)
+            base_fv.pop("archived_reason", None)
+            if isinstance(structured_value, dict) and isinstance(structured_value.get("followup_v1"), dict):
+                merged_fv = sanitize_followup_v1(structured_value["followup_v1"], base=base_fv, allow_partial_update=True)
+                if merged_fv is not None:
+                    merged_fv.pop("lifecycle_disposition", None)
+                    merged_fv.pop("archived_reason", None)
+                    base_fv = merged_fv
+            base_fv["status"] = canon_st
+            new_sv = dict(old_sv)
+            new_sv["followup_v1"] = base_fv
+            new_id = uuid4().hex
+            next_rev = expected_revision + 1
+
+            conn.execute(
+                "UPDATE facts SET status = 'superseded', superseded_by = ?, superseded_by_ids_json = ?, updated_at = ? WHERE id = ?",
+                (new_id, json.dumps([new_id]), now_iso, fact_id),
+            )
+            eff_vis = normalize_visibility(old.get("visibility"), old.get("scope"))
+            leg_scope = "global" if eff_vis == "global" else "session"
+            conn.execute(
+                """
+                INSERT INTO facts (
+                    id, profile_id, owner_user_id, visibility, scope, session_id,
+                    applicable_channel, origin_channel, memory_type, slot_key, entity, entity_id,
+                    attribute, domain, structured_value_json, content, content_folded,
+                    provenance_source, provenance_ref, verification_state, confidence, importance,
+                    status, superseded_by, superseded_by_ids_json, merged_from_json, revision,
+                    observed_at, valid_from, valid_until, relation_type, state_markers_json,
+                    embedding, embed_model, recall_count, last_recalled_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, '[]', ?, ?, ?, ?, NULL, ?, ?, ?, ?, 0, NULL, ?, ?)
+                """,
+                (
+                    new_id, old["profile_id"], old["owner_user_id"], eff_vis, leg_scope, old.get("session_id") or "",
+                    old.get("applicable_channel"), ctx.origin_channel or old.get("origin_channel") or "",
+                    old.get("memory_type") or "fact", old.get("slot_key") or "",
+                    old.get("entity") or "", old.get("entity_id") or "",
+                    old.get("attribute") or "", old.get("domain") or "",
+                    json.dumps(new_sv, ensure_ascii=False), clean, folded,
+                    source, old.get("provenance_ref") or "", "user_confirmed",
+                    float(old.get("confidence") or 0.9), float(old.get("importance") or 0.75),
+                    json.dumps([fact_id]), next_rev,
+                    now_iso, now_iso, old.get("relation_type") or "",
+                    json.dumps(old.get("state_markers") or [], ensure_ascii=False),
+                    vec_bytes, emb_model, now_iso, now_iso,
+                ),
+            )
+            conn.execute("DELETE FROM followup_lifecycle_reviews WHERE fact_id = ?", (fact_id,))
+            if isinstance(self.vector_backend, SqliteVecBackend):
+                self.vector_backend.sync_upsert(conn, new_id, vec_bytes, self.embedder.dim, emb_model)
+            self._log(
+                conn, "UPDATE",
+                profile_id=ctx.profile_id, session_id=ctx.session_id,
+                target_id=new_id, slot_key=old.get("slot_key") or None,
+                reason=f"late_resolution_of_archived:{fact_id}",
+                source=source, ts=now_iso,
+            )
+            return {"status": "updated", "id": new_id, "revision": next_rev, "superseded_ids": [fact_id], "resolved_status": canon_st}
+
+        return self._write_tx("resolve_archived_followup", _tx)
+
+    def supersede_duplicate_followup(
+        self,
+        winner_id: str,
+        winner_expected_revision: int,
+        loser_id: str,
+        loser_expected_revision: int,
+        *,
+        ctx: AccessContext,
+        explicit_owner_confirmed: bool = False,
+        independent_identity_proof: Optional[Mapping[str, Any]] = None,
+        bridge_state: Optional[Mapping[str, Any]] = None,
+        reason: str = "duplicate_episode_supersede",
+        source: str = "lifecycle_review",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Purpose-built safe supersession primitive for duplicate ``followup_v1`` episodes.
+
+        Does NOT weaken generic ``merge_facts()``. Rejects bare unconfirmed LLM-only calls,
+        conflicting terminal outcomes or agent execution results, cross-scope pairs, and
+        stale revisions. Preserves provenance, relationships, non-conflicting metadata,
+        owner suppression, and BOTH episode keys inside ``dedup_lineage_episode_keys``.
+        """
+        if not ctx.user_id:
+            return {"status": "rejected", "reason": "owner_required"}
+        if not winner_id or not loser_id or winner_id == loser_id:
+            return {"status": "rejected", "reason": "invalid_duplicate_pair"}
+        if (
+            type(winner_expected_revision) is not int or winner_expected_revision < 1
+            or type(loser_expected_revision) is not int or loser_expected_revision < 1
+        ):
+            return {"status": "rejected", "reason": "invalid_expected_revision"}
+        has_valid_proof = False
+        if isinstance(independent_identity_proof, Mapping):
+            proof_kind = str(independent_identity_proof.get("kind") or "")
+            if proof_kind == "same_category_episode_key" and independent_identity_proof.get("verified") is True:
+                has_valid_proof = True
+            elif proof_kind == "same_session_title_date" and independent_identity_proof.get("verified") is True:
+                has_valid_proof = True
+        if not (explicit_owner_confirmed is True or has_valid_proof):
+            return {"status": "rejected", "reason": "requires_owner_confirmation_or_identity_proof"}
+
+        clean_reason = str(reason or "duplicate_episode_supersede").strip().lower()[:64]
+        if not re.fullmatch(r"[a-z0-9_]{1,64}", clean_reason):
+            clean_reason = "duplicate_episode_supersede"
+        now_iso = _utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            w_row = conn.execute("SELECT * FROM facts WHERE id = ?", (winner_id,)).fetchone()
+            l_row = conn.execute("SELECT * FROM facts WHERE id = ?", (loser_id,)).fetchone()
+            if w_row is None or l_row is None:
+                return {"status": "rejected", "reason": "missing_source_fact"}
+            winner = self._row_to_dict(w_row)
+            loser = self._row_to_dict(l_row)
+
+            for label, fact, exp_rev in (
+                ("winner", winner, winner_expected_revision),
+                ("loser", loser, loser_expected_revision),
+            ):
+                ok, auth_reason = can_mutate_target(ctx, fact)
+                if not ok:
+                    return {"status": "rejected", "reason": f"{label}_{auth_reason}"}
+                if str(fact.get("status")) != "active":
+                    return {"status": "rejected", "reason": f"{label}_not_active:{fact.get('status')}"}
+                if int(fact.get("revision") or 1) != exp_rev:
+                    return {"status": "rejected", "reason": "stale_revision"}
+                if not is_tracked_followup_fact(
+                    fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")
+                ):
+                    return {"status": "rejected", "reason": f"{label}_not_tracked_followup"}
+
+            # Exact scope match required.
+            w_vis = normalize_visibility(winner.get("visibility"), winner.get("scope"))
+            l_vis = normalize_visibility(loser.get("visibility"), loser.get("scope"))
+            if (
+                winner["profile_id"] != loser["profile_id"]
+                or str(winner.get("owner_user_id") or "") != str(loser.get("owner_user_id") or "")
+                or w_vis != l_vis
+                or (winner.get("applicable_channel") or None) != (loser.get("applicable_channel") or None)
+            ):
+                return {"status": "rejected", "reason": "scope_mismatch"}
+
+            w_sv = dict(winner.get("structured_value") or {})
+            l_sv = dict(loser.get("structured_value") or {})
+            w_fv = dict(w_sv.get("followup_v1") or {})
+            l_fv = dict(l_sv.get("followup_v1") or {})
+
+            # Validate independent identity proof against actual DB records (never trust caller flag blindly).
+            if not explicit_owner_confirmed:
+                pk = str((independent_identity_proof or {}).get("kind") or "")
+                if pk == "same_category_episode_key":
+                    if not (
+                        w_fv.get("category") and w_fv.get("category") == l_fv.get("category")
+                        and w_fv.get("episode_key") and w_fv.get("episode_key") == l_fv.get("episode_key")
+                    ):
+                        return {"status": "rejected", "reason": "identity_proof_mismatch"}
+                elif pk == "same_session_title_date":
+                    same_sess = bool(winner.get("session_id") and winner.get("session_id") == loser.get("session_id"))
+                    w_title = fold_greek(str(w_fv.get("notification_title") or ""))
+                    l_title = fold_greek(str(l_fv.get("notification_title") or ""))
+                    w_date = str(w_fv.get("start_at") or w_fv.get("due_at") or w_fv.get("check_at") or "")[:10]
+                    l_date = str(l_fv.get("start_at") or l_fv.get("due_at") or l_fv.get("check_at") or "")[:10]
+                    if not (same_sess and w_title and w_title == l_title and w_date and w_date == l_date):
+                        return {"status": "rejected", "reason": "identity_proof_mismatch"}
+
+            # Responsibility compatibility.
+            w_resp = get_followup_responsibility(w_sv)
+            l_resp = get_followup_responsibility(l_sv)
+            if (w_resp == "agent") != (l_resp == "agent"):
+                return {"status": "rejected", "reason": "responsibility_mismatch"}
+
+            # Reject conflicting terminal outcomes!
+            w_st = canonical_status(w_fv.get("status", w_fv.get("state")))
+            l_st = canonical_status(l_fv.get("status", l_fv.get("state")))
+            w_term = "completed" if w_st in FOLLOWUP_COMPLETED else ("cancelled" if w_st in FOLLOWUP_CANCELLED else "")
+            l_term = "completed" if l_st in FOLLOWUP_COMPLETED else ("cancelled" if l_st in FOLLOWUP_CANCELLED else "")
+            if w_term and l_term and w_term != l_term:
+                return {"status": "rejected", "reason": "conflicting_terminal_outcomes"}
+            if l_term and not w_term:
+                return {"status": "rejected", "reason": "cannot_supersede_resolved_with_unresolved"}
+
+            # Reject conflicting agent execution results!
+            w_ae = w_fv.get("agent_execution") if isinstance(w_fv.get("agent_execution"), dict) else {}
+            l_ae = l_fv.get("agent_execution") if isinstance(l_fv.get("agent_execution"), dict) else {}
+            if (
+                w_ae.get("status")
+                and l_ae.get("status")
+                and w_ae["status"] != l_ae["status"]
+                and {w_ae["status"], l_ae["status"]} & {"completed", "failed", "cancelled"}
+            ):
+                return {"status": "rejected", "reason": "conflicting_agent_execution_outcomes"}
+
+            # Preserve BOTH episode keys and any prior lineage keys.
+            lineage_eps: List[str] = []
+            for src_fv in (w_fv, l_fv):
+                for raw_ep in list(src_fv.get("dedup_lineage_episode_keys") or []) + [src_fv.get("episode_key")]:
+                    ep_val = str(raw_ep or "").strip()
+                    if ep_val and ep_val not in lineage_eps and len(lineage_eps) < 8:
+                        lineage_eps.append(ep_val)
+
+            # Preserve notification suppression if EITHER fact or Bridge state was suppressed.
+            b_sup = bool(
+                isinstance(bridge_state, Mapping)
+                and (bridge_state.get("winner_suppressed") or bridge_state.get("loser_suppressed"))
+            )
+            eff_suppressed = (
+                is_notification_suppressed_followup(w_sv)
+                or is_notification_suppressed_followup(l_sv)
+                or b_sup
+            )
+
+            # Preserve non-conflicting richer metadata from loser onto winner!
+            enriched_fv = dict(w_fv)
+            changed_winner = False
+            if lineage_eps and enriched_fv.get("dedup_lineage_episode_keys") != lineage_eps:
+                enriched_fv["dedup_lineage_episode_keys"] = lineage_eps
+                changed_winner = True
+            if eff_suppressed:
+                if enriched_fv.get("notification_suppressed") is not True:
+                    enriched_fv["notification_suppressed"] = True
+                    changed_winner = True
+                # Preserve rollback safety against pre-rc.19 sanitizers and rc.8 Bridge:
+                # clearing recheck anchors and setting acknowledged=True prevents silent
+                # notification reactivation if rolled back, while rc.18/rc.19 Memory keep
+                # the commitment active and eligible for conversational resolution.
+                if canonical_status(enriched_fv.get("status", enriched_fv.get("state"))) in FOLLOWUP_PENDING:
+                    for anchor_k in ("check_at", "recheck_at"):
+                        if anchor_k in enriched_fv:
+                            enriched_fv.pop(anchor_k, None)
+                            changed_winner = True
+                    if enriched_fv.get("acknowledged") is not True:
+                        enriched_fv["acknowledged"] = True
+                        changed_winner = True
+            for opt_key in ("responsibility", "notification_title", "notification_question", "start_at", "end_at", "due_at", "deadline", "check_at", "recheck_at", "eta"):
+                if opt_key not in enriched_fv and l_fv.get(opt_key) is not None:
+                    enriched_fv[opt_key] = l_fv[opt_key]
+                    changed_winner = True
+            eff_entity = str(winner.get("entity") or "").strip() or str(loser.get("entity") or "").strip()
+            if eff_entity != str(winner.get("entity") or "").strip():
+                changed_winner = True
+            eff_merged_from = list(dict.fromkeys([
+                *(str(x) for x in (winner.get("merged_from") or []) if x),
+                *(str(x) for x in (loser.get("merged_from") or []) if x),
+                loser_id,
+            ]))
+
+            # Inherit active relationships from loser without dropping winner's relationships.
+            loser_rels = conn.execute(
+                "SELECT * FROM entity_relationships WHERE source_fact_id = ? AND status = 'active'",
+                (loser_id,),
+            ).fetchall()
+            if loser_rels:
+                changed_winner = True
+
+            # Record canonical winner update cleanly (keeping winner_id when possible to preserve Bridge bindings!).
+            new_sv = dict(w_sv)
+            new_sv["followup_v1"] = enriched_fv
+            new_winner_rev = int(winner.get("revision") or 1)
+            if changed_winner or eff_merged_from != list(winner.get("merged_from") or []):
+                new_winner_rev += 1
+                conn.execute(
+                    "UPDATE facts SET entity = ?, entity_id = ?, structured_value_json = ?, "
+                    "merged_from_json = ?, revision = ?, updated_at = ? WHERE id = ?",
+                    (
+                        eff_entity, canonical_entity_id(eff_entity),
+                        json.dumps(new_sv, ensure_ascii=False),
+                        json.dumps(eff_merged_from), new_winner_rev, now_iso, winner_id,
+                    ),
+                )
+            for rr in loser_rels:
+                # Re-point non-conflicting active relationship edges to canonical winner_id.
+                dup_edge = conn.execute(
+                    "SELECT 1 FROM entity_relationships WHERE source_fact_id = ? AND subject_entity_id = ? "
+                    "AND predicate = ? AND object_entity_id = ? AND status = 'active' LIMIT 1",
+                    (winner_id, rr["subject_entity_id"], rr["predicate"], rr["object_entity_id"]),
+                ).fetchone()
+                if dup_edge is None:
+                    conn.execute(
+                        "UPDATE entity_relationships SET source_fact_id = ?, updated_at = ? WHERE id = ?",
+                        (winner_id, now_iso, rr["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE entity_relationships SET status = 'superseded', valid_until = COALESCE(valid_until, ?), updated_at = ? WHERE id = ?",
+                        (now_iso, now_iso, rr["id"]),
+                    )
+
+            conn.execute(
+                "UPDATE facts SET status = 'superseded', superseded_by = ?, superseded_by_ids_json = ?, updated_at = ? WHERE id = ?",
+                (winner_id, json.dumps([winner_id]), now_iso, loser_id),
+            )
+            conn.execute("DELETE FROM followup_lifecycle_reviews WHERE fact_id = ?", (loser_id,))
+            self._log(
+                conn, "DEDUP_SUPERSEDE",
+                profile_id=ctx.profile_id, session_id=ctx.session_id,
+                target_id=loser_id, slot_key=loser.get("slot_key") or None,
+                reason=f"{clean_reason}|winner={winner_id}",
+                source=source, ts=now_iso,
+            )
+            # Emit a companion UPDATE changelog entry for the winning fact so downstream
+            # consumers (e.g., Bridge) re-evaluate winner_id with its new lineage and
+            # suppression metadata even when both episodes were already enrolled.
+            self._log(
+                conn, "UPDATE",
+                profile_id=ctx.profile_id, session_id=ctx.session_id,
+                target_id=winner_id, slot_key=winner.get("slot_key") or None,
+                reason=f"{clean_reason}|loser={loser_id}",
+                source=source, ts=now_iso,
+            )
+            return {
+                "status": "superseded",
+                "winner_id": winner_id,
+                "winner_revision": new_winner_rev,
+                "loser_id": loser_id,
+                "notification_suppressed": eff_suppressed,
+                "lineage_episode_keys": lineage_eps,
+            }
+
+        return self._write_tx("supersede_duplicate_followup", _tx)
+
     def archive_stale_facts(
         self,
         *,
@@ -4727,6 +5334,14 @@ class AstakosStore:
         conn.execute(f"DELETE FROM fact_revocations WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_feedback WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_replay_chronology WHERE fact_id IN ({ph})", tuple(ids))
+        conn.execute(
+            f"DELETE FROM followup_lifecycle_reviews WHERE fact_id IN ({ph}) OR duplicate_peer_id IN ({ph})",
+            tuple(ids) + tuple(ids),
+        )
+        conn.execute(
+            f"DELETE FROM followup_dedup_decisions WHERE fact_a_id IN ({ph}) OR fact_b_id IN ({ph})",
+            tuple(ids) + tuple(ids),
+        )
         conn.execute(f"DELETE FROM entity_relationships WHERE source_fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_entity_aliases WHERE fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM facts WHERE id IN ({ph})", tuple(ids))
@@ -6849,6 +7464,352 @@ class AstakosStore:
             if expl is not None:
                 out.append(expl)
         return out
+
+    def list_followup_facts_page(
+        self,
+        ctx: AccessContext,
+        *,
+        after_id: str = "",
+        limit: int = 25,
+        include_resolved: bool = False,
+        include_archived: bool = False,
+        now: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """Fair keyset-paginated authorized query over tracked ``followup_v1`` facts (``ORDER BY id ASC``).
+
+        Pushes the pending-status predicate into SQL via JSON1 and loops past any
+        Python-filtered rows so leading completed/cancelled facts never starve later
+        pending commitments.
+        """
+        if not ctx.user_id or limit <= 0:
+            return []
+        eff_limit = max(1, min(200, int(limit)))
+        statuses = ("active", "archived") if include_archived else ("active",)
+        st_ph = ",".join("?" for _ in statuses)
+        resolved_tokens = sorted(FOLLOWUP_RESOLVED | set(FOLLOWUP_STATUS_ALIASES))
+        resolved_ph = ",".join("?" for _ in resolved_tokens)
+        pending_clause = (
+            ""
+            if include_resolved
+            else (
+                "AND LOWER(COALESCE("
+                "  json_extract(structured_value_json, '$.followup_v1.status'), "
+                "  json_extract(structured_value_json, '$.followup_v1.state'), "
+                "  ''"
+                f")) NOT IN ({resolved_ph}) "
+            )
+        )
+        pending_params: Tuple[Any, ...] = () if include_resolved else tuple(resolved_tokens)
+        clause, params = sql_retrieval_filter(ctx, alias="")
+        out: List[Dict[str, Any]] = []
+        scan_cursor = after_id
+        batch_size = max(eff_limit * 2, 50)
+        with self._lock:
+            self._ensure_open()
+            while len(out) < eff_limit:
+                cursor_clause = "AND id > ? " if scan_cursor else ""
+                cursor_params: Tuple[Any, ...] = (scan_cursor,) if scan_cursor else ()
+                rows = self._conn.execute(
+                    f"SELECT * FROM facts WHERE status IN ({st_ph}) AND owner_user_id = ? "
+                    f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
+                    f"AND (relation_type IS NULL OR relation_type = '') "
+                    f"AND structured_value_json LIKE '%\"followup_v1\"%' "
+                    f"AND json_valid(structured_value_json) = 1 "
+                    f"{pending_clause}"
+                    f"{cursor_clause}AND {clause} "
+                    f"ORDER BY id ASC LIMIT ?",
+                    (*statuses, ctx.user_id, *pending_params, *cursor_params, *params, batch_size),
+                ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    scan_cursor = str(row["id"])
+                    fact = self._row_to_dict(row)
+                    if not can_read_fact(ctx, fact)[0]:
+                        continue
+                    if not is_tracked_followup_fact(
+                        fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")
+                    ):
+                        continue
+                    fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
+                    if not include_resolved and fv.get("status") not in FOLLOWUP_PENDING:
+                        continue
+                    out.append(fact)
+                    if len(out) >= eff_limit:
+                        break
+                if len(rows) < batch_size:
+                    break
+        return out
+
+    def get_followup_lifecycle_review(self, fact_id: str) -> Optional[Dict[str, Any]]:
+        """Read zero-PII review metadata for one fact_id."""
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                "SELECT * FROM followup_lifecycle_reviews WHERE fact_id = ?",
+                (fact_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def upsert_followup_lifecycle_review_on_conn(
+        conn: sqlite3.Connection,
+        *,
+        fact_id: str,
+        profile_id: str,
+        owner_user_id: str,
+        fact_revision: int,
+        review_fingerprint: str,
+        disposition: str,
+        reason_code: str = "",
+        bridge_state: str = "unknown",
+        bridge_followup_id: str = "",
+        notification_suppressed: bool = False,
+        agent_execution_status: str = "",
+        duplicate_peer_id: str = "",
+        duplicate_peer_revision: int = 0,
+        duplicate_classification: str = "",
+        duplicate_recommended_winner: str = "",
+        now_iso: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO followup_lifecycle_reviews (
+                fact_id, profile_id, owner_user_id, fact_revision, review_fingerprint,
+                disposition, reason_code, bridge_state, bridge_followup_id,
+                notification_suppressed, agent_execution_status,
+                duplicate_peer_id, duplicate_peer_revision,
+                duplicate_classification, duplicate_recommended_winner,
+                reviewed_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(fact_id) DO UPDATE SET
+                fact_revision = excluded.fact_revision,
+                review_fingerprint = excluded.review_fingerprint,
+                disposition = excluded.disposition,
+                reason_code = excluded.reason_code,
+                bridge_state = excluded.bridge_state,
+                bridge_followup_id = excluded.bridge_followup_id,
+                notification_suppressed = excluded.notification_suppressed,
+                agent_execution_status = excluded.agent_execution_status,
+                duplicate_peer_id = excluded.duplicate_peer_id,
+                duplicate_peer_revision = excluded.duplicate_peer_revision,
+                duplicate_classification = excluded.duplicate_classification,
+                duplicate_recommended_winner = excluded.duplicate_recommended_winner,
+                reviewed_at = excluded.reviewed_at,
+                updated_at = excluded.updated_at
+            """,
+            (
+                fact_id, profile_id, owner_user_id, int(fact_revision), review_fingerprint,
+                disposition, reason_code[:64], bridge_state[:64], bridge_followup_id[:64],
+                1 if notification_suppressed else 0, agent_execution_status[:32],
+                duplicate_peer_id[:64], int(duplicate_peer_revision or 0),
+                duplicate_classification[:32], duplicate_recommended_winner[:64],
+                now_iso, now_iso,
+            ),
+        )
+
+    def get_dedup_decision(self, pair_key: str) -> Optional[Dict[str, Any]]:
+        """Read cached revision-bound dedup decision for one canonical pair_key."""
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                "SELECT * FROM followup_dedup_decisions WHERE pair_key = ?",
+                (pair_key,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def upsert_dedup_decision_on_conn(
+        conn: sqlite3.Connection,
+        *,
+        pair_key: str,
+        profile_id: str,
+        fact_a_id: str,
+        fact_a_rev: int,
+        fact_b_id: str,
+        fact_b_rev: int,
+        classification: str,
+        recommended_winner_id: str = "",
+        reason_code: str = "",
+        source: str = "deterministic",
+        now_iso: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO followup_dedup_decisions (
+                pair_key, profile_id, fact_a_id, fact_a_rev, fact_b_id, fact_b_rev,
+                classification, recommended_winner_id, reason_code, source, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(pair_key) DO UPDATE SET
+                classification = excluded.classification,
+                recommended_winner_id = excluded.recommended_winner_id,
+                reason_code = excluded.reason_code,
+                source = excluded.source,
+                created_at = excluded.created_at
+            """,
+            (
+                pair_key, profile_id, fact_a_id, int(fact_a_rev), fact_b_id, int(fact_b_rev),
+                classification[:32], recommended_winner_id[:64], reason_code[:64],
+                source[:32], now_iso,
+            ),
+        )
+
+    def get_lifecycle_meta(self) -> Dict[str, str]:
+        """Read lifecycle watermark/cursor/telemetry metadata from schema_meta."""
+        keys = (
+            "lifecycle_review_cursor_id",
+            "lifecycle_review_next_due_at",
+            "lifecycle_review_last_run_at",
+            "lifecycle_review_telemetry_json",
+            "lifecycle_dedup_telemetry_json",
+            "lifecycle_dedup_daily_date",
+            "lifecycle_dedup_daily_calls",
+        )
+        ph = ",".join("?" for _ in keys)
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                f"SELECT key, value FROM schema_meta WHERE key IN ({ph})",
+                keys,
+            ).fetchall()
+        return {str(r["key"]): str(r["value"]) for r in rows}
+
+    def get_followup_lifecycle_counts(self, ctx: Optional[AccessContext] = None) -> Dict[str, Any]:
+        """Compute zero-PII aggregate counts across independent followup lifecycle dimensions."""
+        eff_ctx = ctx or self._ctx()
+        with self._lock:
+            self._ensure_open()
+            if eff_ctx.is_profile_admin:
+                where, args = "profile_id = ?", (eff_ctx.profile_id,)
+            else:
+                where, args = sql_retrieval_filter(eff_ctx, alias="")
+            rows = self._conn.execute(
+                f"SELECT id, status, structured_value_json, superseded_by "
+                f"FROM facts WHERE {where} AND structured_value_json LIKE '%\"followup_v1\"%' "
+                f"AND json_valid(structured_value_json) = 1",
+                args,
+            ).fetchall()
+            rev_rows = {
+                str(r["fact_id"]): dict(r)
+                for r in self._conn.execute(
+                    "SELECT fact_id, disposition, bridge_state, notification_suppressed, duplicate_peer_id "
+                    "FROM followup_lifecycle_reviews WHERE profile_id = ?",
+                    (eff_ctx.profile_id,),
+                ).fetchall()
+            }
+            dedup_superseded_ids = {
+                str(r["target_id"])
+                for r in self._conn.execute(
+                    "SELECT target_id FROM curator_log WHERE profile_id = ? AND action = 'DEDUP_SUPERSEDE'",
+                    (eff_ctx.profile_id,),
+                ).fetchall()
+                if r["target_id"]
+            }
+
+        outcome_counts: Dict[str, int] = {
+            "active_unresolved": 0,
+            "resolved_completed": 0,
+            "resolved_cancelled": 0,
+            "archived_unconfirmed": 0,
+            "superseded_duplicate": 0,
+            "revoked": 0,
+            "forgotten": 0,
+        }
+        review_counts: Dict[str, int] = {
+            "active_tracked": 0,
+            "awaiting_outcome_checkin": 0,
+            "awaiting_clarification": 0,
+            "notifications_suppressed": 0,
+            "agent_owned_pending": 0,
+            "stale_unresolved": 0,
+            "duplicate_candidate": 0,
+            "bridge_unavailable": 0,
+            "unreviewed": 0,
+        }
+
+        for r in rows:
+            fid = str(r["id"])
+            st = str(r["status"] or "")
+            try:
+                sv = json.loads(str(r["structured_value_json"] or "{}"))
+            except (ValueError, TypeError):
+                sv = {}
+            fv = sv.get("followup_v1") if isinstance(sv, dict) else None
+            if not isinstance(fv, dict):
+                continue
+            fu_st = str(fv.get("status") or fv.get("state") or "")
+            if st == "forgotten":
+                outcome_counts["forgotten"] += 1
+                continue
+            if st == "revoked":
+                outcome_counts["revoked"] += 1
+                continue
+            if st == "archived":
+                if is_archived_unconfirmed_followup(sv):
+                    outcome_counts["archived_unconfirmed"] += 1
+                continue
+            if st == "superseded":
+                if fid in dedup_superseded_ids:
+                    outcome_counts["superseded_duplicate"] += 1
+                continue
+            if st != "active":
+                continue
+            if fu_st in FOLLOWUP_COMPLETED:
+                outcome_counts["resolved_completed"] += 1
+                continue
+            if fu_st in FOLLOWUP_CANCELLED:
+                outcome_counts["resolved_cancelled"] += 1
+                continue
+            if fu_st in FOLLOWUP_PENDING:
+                outcome_counts["active_unresolved"] += 1
+                rev = rev_rows.get(fid)
+                if rev is None:
+                    review_counts["unreviewed"] += 1
+                    continue
+                bstate = str(rev.get("bridge_state") or "")
+                disp = str(rev.get("disposition") or "")
+                if bstate == "bridge_unavailable":
+                    review_counts["bridge_unavailable"] += 1
+                if int(rev.get("notification_suppressed") or 0) or is_notification_suppressed_followup(sv):
+                    review_counts["notifications_suppressed"] += 1
+                if rev.get("duplicate_peer_id"):
+                    review_counts["duplicate_candidate"] += 1
+                if disp == "stale_unresolved":
+                    review_counts["stale_unresolved"] += 1
+                elif disp == "awaiting_agent_execution" or fv.get("responsibility") == "agent":
+                    review_counts["agent_owned_pending"] += 1
+                elif bstate == "proposed":
+                    review_counts["awaiting_clarification"] += 1
+                elif bstate in {"active_enrolled", "active_accepted"}:
+                    if str(fv.get("category") or "") == "outcome_checkin":
+                        review_counts["awaiting_outcome_checkin"] += 1
+                    else:
+                        review_counts["active_tracked"] += 1
+                else:
+                    review_counts["active_tracked"] += 1
+
+        meta = self.get_lifecycle_meta()
+        def _safe_json_meta(key: str) -> Dict[str, Any]:
+            raw = meta.get(key, "")
+            if not raw:
+                return {}
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except (ValueError, TypeError):
+                return {}
+
+        return {
+            "outcomes": outcome_counts,
+            "active_dimensions": review_counts,
+            "watermark": {
+                "last_run_at": meta.get("lifecycle_review_last_run_at", ""),
+                "next_due_at": meta.get("lifecycle_review_next_due_at", ""),
+                "cursor_active": bool(meta.get("lifecycle_review_cursor_id", "")),
+            },
+            "review_telemetry": _safe_json_meta("lifecycle_review_telemetry_json"),
+            "dedup_telemetry": _safe_json_meta("lifecycle_dedup_telemetry_json"),
+        }
 
     def get_diagnostics(self, *, ctx: Optional[AccessContext] = None, now: Optional[datetime] = None) -> Dict[str, Any]:
         """P2 safe diagnostics scoped strictly to authorized records unless is_profile_admin=True (zero PII)."""
