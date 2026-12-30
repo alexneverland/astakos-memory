@@ -259,33 +259,40 @@ class TestLifecycleStageD(unittest.TestCase):
         self.assertEqual(rej_conf["reason"], "conflicting_terminal_outcomes")
 
     def test_compatibility_rollback_and_permanent_erasure_cleanup(self):
-        # 1. Verify rc.18 (git show main:astakos_memory/followup.py) ignores new optional keys cleanly.
+        # 1. Verify rc.18 (git show 2826b87:astakos_memory/followup.py) ignores new optional keys cleanly
+        # when full git history is available (CI uses shallow checkout).
         repo_root = Path(__file__).resolve().parent.parent
-        rc18_src = subprocess.check_output(
-            ["git", "-C", str(repo_root), "show", "2826b87:astakos_memory/followup.py"],
-            text=True,
-            encoding="utf-8",
-        )
-        # Write into temp package to simulate older rc.18 sanitizer against new optional envelope.
-        mod_dir = self.home / "rc18_compat" / "astakos_memory"
-        mod_dir.mkdir(parents=True, exist_ok=True)
-        (mod_dir / "__init__.py").write_text("", encoding="utf-8")
-        (mod_dir / "followup.py").write_text(rc18_src, encoding="utf-8")
-        (mod_dir / "text_norm.py").write_text(
-            (repo_root / "astakos_memory" / "text_norm.py").read_text(encoding="utf-8"),
-            encoding="utf-8",
-        )
-        check_code = (
-            "import sys; sys.path.insert(0, r'" + str(self.home / "rc18_compat") + "'); "
-            "from astakos_memory.followup import sanitize_followup_v1; "
-            "res = sanitize_followup_v1({"
-            "'category': 'appointment', 'status': 'scheduled', 'responsibility': 'owner', 'episode_key': 'ep-1', "
-            "'lifecycle_disposition': 'archived_unconfirmed', 'archived_reason': 'past_event_horizon_unconfirmed', "
-            "'notification_suppressed': True, 'agent_execution': {'status': 'attempted'}, "
-            "'dedup_lineage_episode_keys': ['ep-1', 'ep-2']}); "
-            "assert res is not None and res['episode_key'] == 'ep-1' and res['status'] == 'scheduled', res"
-        )
-        subprocess.check_call([sys.executable, "-c", check_code])
+        has_rc18 = subprocess.run(
+            ["git", "-C", str(repo_root), "cat-file", "-e", "2826b87:astakos_memory/followup.py"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode == 0
+        if has_rc18:
+            rc18_src = subprocess.check_output(
+                ["git", "-C", str(repo_root), "show", "2826b87:astakos_memory/followup.py"],
+                text=True,
+                encoding="utf-8",
+            )
+            mod_dir = self.home / "rc18_compat" / "astakos_memory"
+            mod_dir.mkdir(parents=True, exist_ok=True)
+            (mod_dir / "__init__.py").write_text("", encoding="utf-8")
+            (mod_dir / "followup.py").write_text(rc18_src, encoding="utf-8")
+            (mod_dir / "text_norm.py").write_text(
+                (repo_root / "astakos_memory" / "text_norm.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            check_code = (
+                "import sys; sys.path.insert(0, r'" + str(self.home / "rc18_compat") + "'); "
+                "from astakos_memory.followup import sanitize_followup_v1; "
+                "res = sanitize_followup_v1({"
+                "'category': 'appointment', 'status': 'scheduled', 'responsibility': 'owner', 'episode_key': 'ep-1', "
+                "'lifecycle_disposition': 'archived_unconfirmed', 'archived_reason': 'past_event_horizon_unconfirmed', "
+                "'notification_suppressed': True, 'agent_execution': {'status': 'attempted'}, "
+                "'dedup_lineage_episode_keys': ['ep-1', 'ep-2']}); "
+                "assert res is not None and res['episode_key'] == 'ep-1' and res['status'] == 'scheduled', res"
+            )
+            subprocess.check_call([sys.executable, "-c", check_code])
 
         # 2. Verify permanent erasure purges followup_lifecycle_reviews AND followup_dedup_decisions.
         f1 = self._add_fv("erase-ep-1", "Erase me duplicate one.", start_at="2026-12-14", title="Erase test")
