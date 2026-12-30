@@ -931,20 +931,31 @@ def _pair_passes_layer1_gates(
     return False, "below_similarity_threshold", cos
 
 
-def _load_facts_with_embeddings(store: AstakosStore, ctx: AccessContext, *, limit: int = 200) -> List[Dict[str, Any]]:
-    """Fetch authorized active tracked followup_v1 facts INCLUDING embedding blobs for Layer-1 cosine."""
+def _load_facts_with_embeddings(
+    store: AstakosStore, ctx: AccessContext, *, target_ids: Sequence[str], limit: int = 250,
+) -> List[Dict[str, Any]]:
+    """Include the bounded review page even when its facts are older than the peer pool."""
     clause, params = sql_retrieval_filter(ctx, alias="")
+    select = (
+        f"SELECT * FROM facts WHERE status = 'active' AND owner_user_id = ? "
+        f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
+        f"AND (relation_type IS NULL OR relation_type = '') "
+        f"AND CASE WHEN json_valid(structured_value_json) = 1 "
+        f"THEN json_type(structured_value_json, '$.followup_v1') = 'object' ELSE 0 END AND {clause}"
+    )
     with store._lock:
         store._ensure_open()
         rows = store._conn.execute(
-            f"SELECT * FROM facts WHERE status = 'active' AND owner_user_id = ? "
-            f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
-            f"AND (relation_type IS NULL OR relation_type = '') "
-            f"AND structured_value_json LIKE '%\"followup_v1\"%' "
-            f"AND json_valid(structured_value_json) = 1 AND {clause} "
-            f"ORDER BY updated_at DESC LIMIT ?",
+            select + " ORDER BY updated_at DESC LIMIT ?",
             (ctx.user_id, *params, max(1, min(500, int(limit)))),
         ).fetchall()
+        in_pool = {row["id"] for row in rows}
+        missing = [fid for fid in dict.fromkeys(target_ids) if fid and fid not in in_pool][:200]
+        if missing:
+            placeholders = ",".join("?" for _ in missing)
+            rows.extend(store._conn.execute(
+                select + f" AND id IN ({placeholders})", (ctx.user_id, *params, *missing),
+            ).fetchall())
     out: List[Dict[str, Any]] = []
     for row in rows:
         fact = store._row_to_dict(row)
@@ -964,7 +975,8 @@ def detect_duplicate_candidates(
     """Layer-1 deterministic duplicate candidate detection (0 LLM calls, zero mutations)."""
     if not ctx.user_id or not targets:
         return []
-    pool = _load_facts_with_embeddings(store, ctx, limit=250)
+    target_ids = [str(f.get("id") or "") for f in targets]
+    pool = _load_facts_with_embeddings(store, ctx, target_ids=target_ids)
     pool_by_id = {str(f["id"]): f for f in pool}
     envelopes = {f["id"]: project_followup_for_shortlist(f.get("structured_value")) or {} for f in pool}
     origins = {}

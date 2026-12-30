@@ -289,6 +289,19 @@ class TestLifecycleIntegration(unittest.TestCase):
             conn.commit()
         self.assertNotIn(terminal["id"], peers())
 
+    def test_duplicate_detection_keeps_older_paginated_targets(self):
+        older = self.add("older", "Schedule service for the generator.",
+                         created=self.now - timedelta(days=1), notification_title="Generator service")
+        peer = self.add("recent", "Arrange the generator service.", notification_title="Generator service")
+        for index in range(250):
+            self.add(f"other-{index}", f"Record routine task {index}.",
+                     created=self.now - timedelta(hours=1), date="2027-01-30")
+        target = self.store._active_fact_by_id(older, self.ctx, now=self.now)
+        pairs = detect_duplicate_candidates(
+            self.store, self.ctx, [target], policy=LifecycleReviewPolicy(enable_duplicate_detection=True),
+        )
+        self.assertIn(peer, {pair.fact_b["id"] for pair in pairs})
+
     def test_semantic_egress_does_not_lock_writes_and_stale_result_is_discarded(self):
         first = self.add("a", "Book the annual service visit.", notification_title="Annual service")
         second = self.add("b", "Arrange the annual service visit.", notification_title="Annual service")
