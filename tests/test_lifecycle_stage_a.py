@@ -267,18 +267,30 @@ class TestLifecycleStageA(unittest.TestCase):
         self.assertIsNotNone(self.store.get_followup_lifecycle_review(fid))
 
     def test_recent_recall_uses_last_recalled_at_not_cumulative_count(self):
-        fid = self._add_followup(
+        fid_stale = self._add_followup(
             "old-recalled-appt",
             category="appointment",
             status="scheduled",
             start_at="2026-12-10",
             created_at=self.now - timedelta(days=25),
         )
-        # High cumulative count but stale timestamp (20 days ago) must NOT grant recent grace.
+        fid_recent = self._add_followup(
+            "recent-recalled-appt",
+            category="appointment",
+            status="scheduled",
+            start_at="2026-12-10",
+            created_at=self.now - timedelta(days=25),
+        )
+        # High cumulative count with stale timestamp (20d ago) must NOT grant recent grace.
+        # Recent last_recalled_at (2d ago) DOES grant grace -> stale_unresolved.
         with closing(sqlite3.connect(str(self.db_path))) as conn:
             conn.execute(
                 "UPDATE facts SET recall_count = 50, last_recalled_at = ? WHERE id = ?",
-                ((self.now - timedelta(days=20)).isoformat(), fid),
+                ((self.now - timedelta(days=20)).isoformat(), fid_stale),
+            )
+            conn.execute(
+                "UPDATE facts SET recall_count = 1, last_recalled_at = ? WHERE id = ?",
+                ((self.now - timedelta(days=2)).isoformat(), fid_recent),
             )
             conn.commit()
         _create_bridge_db(self.home, schema_version=6)
@@ -289,18 +301,9 @@ class TestLifecycleStageA(unittest.TestCase):
             clock=lambda: self.now,
         )
         reviewer.run_pass(self.ctx, force=True)
-        self.assertEqual(self.store.get_followup_lifecycle_review(fid)["disposition"], "archived_unconfirmed")
-
-        # Recent last_recalled_at (2 days ago) DOES grant grace -> stale_unresolved.
-        with closing(sqlite3.connect(str(self.db_path))) as conn:
-            conn.execute(
-                "UPDATE facts SET last_recalled_at = ? WHERE id = ?",
-                ((self.now - timedelta(days=2)).isoformat(), fid),
-            )
-            conn.commit()
-        reviewer.run_pass(self.ctx, force=True)
-        self.assertEqual(self.store.get_followup_lifecycle_review(fid)["disposition"], "stale_unresolved")
-        self.assertEqual(self.store.get_followup_lifecycle_review(fid)["reason_code"], "recently_recalled_past_event")
+        self.assertEqual(self.store.get_followup_lifecycle_review(fid_stale)["disposition"], "archived_unconfirmed")
+        self.assertEqual(self.store.get_followup_lifecycle_review(fid_recent)["disposition"], "stale_unresolved")
+        self.assertEqual(self.store.get_followup_lifecycle_review(fid_recent)["reason_code"], "recently_recalled_past_event")
 
     def test_diagnostics_exposes_zero_pii_independent_lifecycle_counts(self):
         f_sup = self._add_followup("secret-title-shopping-list", content="Private groceries milk bread")
