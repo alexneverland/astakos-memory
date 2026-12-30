@@ -1353,6 +1353,224 @@ class CrowdedContextFollowupResolutionTests(unittest.TestCase):
         }))
         self.assertEqual(out["status"], "updated", out)
 
+    def test_mixed_allowed_and_conflicting_dates_rejected(self) -> None:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        home = Path(td.name)
+        mem_dir = home / "astakos_memory"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "config.json").write_text(json.dumps({"owner_links": LINKS, "date_order": "dmy"}), encoding="utf-8")
+        (mem_dir / "owner-links.json").write_text(json.dumps(LINKS), encoding="utf-8")
+        prof = canonical_profile_id(home)
+        desk_ctx = AccessContext(
+            profile_id=prof, user_id=OWNER, session_id="s-mixed-dates",
+            origin_channel="desktop", verified_channel="desktop", gateway_session_key=DESK_GSK,
+        )
+        store = AstakosStore(mem_dir / "astakos_memory.db", HashEmbedder(), profile_id=prof, date_order="dmy")
+        self.addCleanup(store.close)
+        appt_id = store.add_fact(
+            "Dentist appointment scheduled for 2026-12-16.",
+            ctx=desk_ctx, entity="Dentist", attribute="appointment", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "dentist-16", "start_at": "2026-12-16",
+            }},
+            now=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc),
+        )["id"]
+        appt_fact = store._active_fact_by_id(appt_id, desk_ctx)
+        # Negative: today's date + wrong appointment date; correct + conflicting date
+        self.assertTrue(_has_conflicting_date(
+            appt_fact, "Today is 2026-12-30. I attended the dentist appointment on 2026-12-17.",
+            now=self.NOW, date_order="dmy",
+        ))
+        self.assertTrue(_has_conflicting_date(
+            appt_fact, "I attended the dentist appointment on 2026-12-16 and 2026-12-17.",
+            now=self.NOW, date_order="dmy",
+        ))
+        # Positive: today's date + exact appointment date
+        self.assertFalse(_has_conflicting_date(
+            appt_fact, "Today is 2026-12-30. I attended the dentist appointment on 2026-12-16.",
+            now=self.NOW, date_order="dmy",
+        ))
+        # Curator rejects mixed allowed + wrong date
+        cur_bad = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": appt_id,
+            "evidence_span": "Today is 2026-12-30. I attended the dentist appointment on 2026-12-17.",
+            "content": "Attended dentist appointment.", "entity": "Dentist", "attribute": "appointment",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "responsibility": "owner",
+                "episode_key": "dentist-16",
+            }},
+        }]}))
+        r_bad = cur_bad.curate_turn(
+            "Today is 2026-12-30. I attended the dentist appointment on 2026-12-17.",
+            "OK", ctx=desk_ctx, now=self.NOW,
+        )
+        self.assertEqual(r_bad["ops_applied"], 0, r_bad)
+        self.assertEqual(r_bad["results"][0]["reason"], "conflicting_completion_date")
+
+        # Explicit astakos_remember also rejects mixed allowed + wrong date
+        p = AstakosMemoryProvider()
+        self.addCleanup(p.shutdown)
+        p.initialize("s-mixed-tool", hermes_home=str(home), platform="desktop", gateway_session_key=DESK_GSK, is_multiplexed=True, embedder=HashEmbedder())
+        p.on_turn_start(1, "Today is 2026-12-30. I attended the dentist appointment on 2026-12-17.", author_id=DESK_ACTOR, platform="desktop", caller_gsk=DESK_GSK)
+        out_bad = json.loads(p.handle_tool_call("astakos_remember", {
+            "content": "Attended dentist appointment.",
+            "replaces_id": appt_id, "expected_revision": 1,
+            "memory_type": "fact",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "episode_key": "dentist-16",
+            }},
+        }))
+        self.assertEqual(out_bad["status"], "rejected", out_bad)
+        self.assertEqual(out_bad["reason"], "conflicting_completion_date", out_bad)
+
+        # Positive curator: today's date + exact appointment date succeeds
+        cur_ok = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": appt_id,
+            "evidence_span": "Today is 2026-12-30. I attended the dentist appointment on 2026-12-16.",
+            "content": "Attended dentist appointment on 2026-12-16.", "entity": "Dentist", "attribute": "appointment",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "responsibility": "owner",
+                "episode_key": "dentist-16",
+            }},
+        }]}))
+        r_ok = cur_ok.curate_turn(
+            "Today is 2026-12-30. I attended the dentist appointment on 2026-12-16.",
+            "Great!", ctx=desk_ctx, now=self.NOW,
+        )
+        self.assertEqual(r_ok["ops_applied"], 1, r_ok)
+
+        # Positive retrospective task: today + deadline + actual paid date all pass
+        inv_id = store.add_fact(
+            "Pay invoice due 2026-12-20.",
+            ctx=desk_ctx, entity="Invoice", attribute="payment", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "committed", "responsibility": "owner",
+                "episode_key": "inv-20", "due_at": "2026-12-20",
+            }},
+            now=datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc),
+        )["id"]
+        cur_inv = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": inv_id,
+            "evidence_span": "Today is 2026-12-30. I paid the 2026-12-20 invoice on 2026-12-28.",
+            "content": "Paid invoice on 2026-12-28.", "entity": "Invoice", "attribute": "payment",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "task", "status": "completed", "responsibility": "owner",
+                "episode_key": "inv-20",
+            }},
+        }]}))
+        r_inv = cur_inv.curate_turn(
+            "Today is 2026-12-30. I paid the 2026-12-20 invoice on 2026-12-28.",
+            "Noted!", ctx=desk_ctx, now=self.NOW,
+        )
+        self.assertEqual(r_inv["ops_applied"], 1, r_inv)
+
+    def test_distinct_categories_sharing_episode_key_not_conflicting(self) -> None:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        home = Path(td.name)
+        mem_dir = home / "astakos_memory"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "config.json").write_text(json.dumps({"owner_links": LINKS, "date_order": "dmy"}), encoding="utf-8")
+        (mem_dir / "owner-links.json").write_text(json.dumps(LINKS), encoding="utf-8")
+        prof = canonical_profile_id(home)
+        desk_ctx = AccessContext(
+            profile_id=prof, user_id=OWNER, session_id="s-shared-ep",
+            origin_channel="desktop", verified_channel="desktop", gateway_session_key=DESK_GSK,
+        )
+        store = AstakosStore(mem_dir / "astakos_memory.db", HashEmbedder(), profile_id=prof, date_order="dmy")
+        self.addCleanup(store.close)
+        task_id = store.add_fact(
+            "Buy train tickets for Rome trip.",
+            ctx=desk_ctx, entity="Rome", attribute="tickets", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "committed", "responsibility": "owner",
+                "episode_key": "rome-trip",
+            }},
+            now=self.NOW - timedelta(days=5),
+        )["id"]
+        appt_id = store.add_fact(
+            "Rome trip departure meeting on 2027-01-05.",
+            ctx=desk_ctx, entity="Rome", attribute="meeting", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "rome-trip", "start_at": "2027-01-05",
+            }},
+            now=self.NOW - timedelta(days=5),
+        )["id"]
+
+        # Positive: completing task while rescheduling appointment with same episode_key succeeds
+        cur_ok = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [
+            {
+                "action": "UPDATE", "replaces_id": task_id,
+                "evidence_span": "bought the train tickets for Rome",
+                "content": "Bought train tickets for Rome trip.", "entity": "Rome", "attribute": "tickets",
+                "memory_type": "fact", "verification_state": "user_confirmed",
+                "structured_value": {"followup_v1": {
+                    "category": "task", "status": "completed", "responsibility": "owner",
+                    "episode_key": "rome-trip",
+                }},
+            },
+            {
+                "action": "UPDATE", "replaces_id": appt_id,
+                "evidence_span": "moved the Rome departure meeting to 2027-01-06",
+                "content": "Rome trip departure meeting moved to 2027-01-06.", "entity": "Rome", "attribute": "meeting",
+                "memory_type": "fact", "verification_state": "user_confirmed",
+                "structured_value": {"followup_v1": {
+                    "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                    "episode_key": "rome-trip", "start_at": "2027-01-06",
+                }},
+            },
+        ]}))
+        r_ok = cur_ok.curate_turn(
+            "I bought the train tickets for Rome and moved the Rome departure meeting to 2027-01-06.",
+            "Updated both!", ctx=desk_ctx, now=self.NOW,
+        )
+        self.assertEqual(r_ok["ops_applied"], 2, r_ok)
+
+        # Negative: two conflicting statuses on the SAME (category, episode_key) still reject
+        task2_id = store.add_fact(
+            "Pack bag for Milan trip.",
+            ctx=desk_ctx, entity="Milan", attribute="packing", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "committed", "responsibility": "owner",
+                "episode_key": "milan-trip",
+            }},
+            now=self.NOW - timedelta(days=2),
+        )["id"]
+        cur_bad = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [
+            {
+                "action": "UPDATE", "replaces_id": task2_id,
+                "content": "Done packing.", "entity": "Milan", "attribute": "packing",
+                "memory_type": "fact", "verification_state": "user_confirmed",
+                "structured_value": {"followup_v1": {
+                    "category": "task", "status": "completed", "responsibility": "owner",
+                    "episode_key": "milan-trip",
+                }},
+            },
+            {
+                "action": "UPDATE", "replaces_id": task2_id,
+                "content": "Cancelled packing.", "entity": "Milan", "attribute": "packing",
+                "memory_type": "fact", "verification_state": "user_confirmed",
+                "structured_value": {"followup_v1": {
+                    "category": "task", "status": "cancelled", "responsibility": "owner",
+                    "episode_key": "milan-trip",
+                }},
+            },
+        ]}))
+        r_bad = cur_bad.curate_turn("About packing for Milan.", "OK", ctx=desk_ctx, now=self.NOW)
+        self.assertEqual(r_bad["ops_applied"], 0, r_bad)
+        self.assertEqual(r_bad["rejection_reasons"], ["conflicting_followup_ops"])
+
 
 if __name__ == "__main__":
     unittest.main()

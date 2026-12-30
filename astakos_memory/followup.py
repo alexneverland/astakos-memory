@@ -655,10 +655,14 @@ _FIXED_DATE_CATEGORIES = frozenset({"appointment"})
 CalendarDate = Tuple[Optional[int], int, int]
 
 
-def _text_calendar_dates(text: str, *, date_order: Optional[str] = None) -> set[CalendarDate]:
-    """Extract normalized ``(year|None, month, day)`` dates from ISO, dotted, or slash dates."""
+def _text_calendar_date_mentions(
+    text: str,
+    *,
+    date_order: Optional[str] = None,
+) -> List[set[CalendarDate]]:
+    """Return one ``set[CalendarDate]`` per explicit ISO, dotted, or slash date mention."""
     raw = text or ""
-    dates: set[CalendarDate] = set()
+    mentions: List[set[CalendarDate]] = []
     for y, m, d in _CALENDAR_ISO_RE.findall(raw):
         yi, mi, di = int(y), int(m), int(d)
         if not (1900 <= yi <= 2100):
@@ -667,7 +671,7 @@ def _text_calendar_dates(text: str, *, date_order: Optional[str] = None) -> set[
             date(yi, mi, di)
         except ValueError:
             continue
-        dates.add((yi, mi, di))
+        mentions.append({(yi, mi, di)})
     for d, m, y in _CALENDAR_DOT_RE.findall(raw):
         di, mi, yi = int(d), int(m), int(y)
         if not (1900 <= yi <= 2100):
@@ -676,13 +680,25 @@ def _text_calendar_dates(text: str, *, date_order: Optional[str] = None) -> set[
             date(yi, mi, di)
         except ValueError:
             continue
-        dates.add((yi, mi, di))
+        mentions.append({(yi, mi, di)})
     for m in _CALENDAR_SLASH_RE.finditer(raw):
         first, second, year_str = int(m.group(1)), int(m.group(2)), m.group(3)
         if _is_fractional_measurement(raw, m.start(), m.end(), first, second, year_str):
             continue
-        for di, mi, fy in _slash_day_month_candidates(first, second, year_str, date_order):
-            dates.add((fy, mi, di))
+        cands = {
+            (fy, mi, di)
+            for di, mi, fy in _slash_day_month_candidates(first, second, year_str, date_order)
+        }
+        if cands:
+            mentions.append(cands)
+    return mentions
+
+
+def _text_calendar_dates(text: str, *, date_order: Optional[str] = None) -> set[CalendarDate]:
+    """Extract normalized ``(year|None, month, day)`` dates from ISO, dotted, or slash dates."""
+    dates: set[CalendarDate] = set()
+    for mention in _text_calendar_date_mentions(text, date_order=date_order):
+        dates |= mention
     return dates
 
 
@@ -765,39 +781,43 @@ def _has_conflicting_date(
       ``[min(target_anchor, observed_at, created_at), max(ref_dates)]``.
     - Ignores bare day numbers so non-date quantities never collide.
     """
-    owner_dates = _text_calendar_dates(owner_text, date_order=date_order)
-    if not owner_dates:
+    mentions = _text_calendar_date_mentions(owner_text, date_order=date_order)
+    if not mentions:
         return False
     target_dates = _episode_date_anchors(target, date_order=date_order)
     if not target_dates:
         return False
     ref_dates = _reference_dates(now)
     allowed_exact = target_dates | ref_dates
-    for oy, om, od in owner_dates:
-        if oy is None:
-            continue
-        if any(ty is not None and tm == om and td == od and oy != ty for ty, tm, td in target_dates):
-            if not any(_dates_match((oy, om, od), ad) for ad in allowed_exact):
-                return True
-    if _date_sets_intersect(owner_dates, target_dates):
-        return False
-    if ref_dates and _date_sets_intersect(owner_dates, ref_dates):
-        return False
     fv = project_followup_for_shortlist(target.get("structured_value")) or {}
     cat = canonical_category(fv.get("category"))
+    earliest_valid_day: Optional[date] = None
+    latest_valid_day: Optional[date] = None
     if cat not in _FIXED_DATE_CATEGORIES and not has_competing_sibling and ref_dates:
-        latest_valid_day = max(date(y, m, d) for y, m, d in ref_dates if y is not None)
         boundary_dates = {date(y, m, d) for y, m, d in target_dates if y is not None} | _fact_observed_dates(target)
         if boundary_dates:
             earliest_valid_day = min(boundary_dates)
-            for oy, om, od in owner_dates:
+            latest_valid_day = max(date(y, m, d) for y, m, d in ref_dates if y is not None)
+    for cands in mentions:
+        for oy, om, od in cands:
+            if oy is None:
+                continue
+            if any(ty is not None and tm == om and td == od and oy != ty for ty, tm, td in target_dates):
+                if not any(_dates_match((oy, om, od), ad) for ad in allowed_exact):
+                    return True
+        if _date_sets_intersect(cands, allowed_exact):
+            continue
+        retro_ok = False
+        if earliest_valid_day is not None and latest_valid_day is not None:
+            for oy, om, od in cands:
                 if oy is not None:
                     try:
                         cand_day = date(oy, om, od)
                     except ValueError:
                         continue
                     if earliest_valid_day <= cand_day <= latest_valid_day:
-                        return False
+                        retro_ok = True
+                        break
                 else:
                     for yr in range(earliest_valid_day.year, min(latest_valid_day.year, earliest_valid_day.year + 2) + 1):
                         try:
@@ -805,8 +825,13 @@ def _has_conflicting_date(
                         except ValueError:
                             continue
                         if earliest_valid_day <= cand_day <= latest_valid_day:
-                            return False
-    return True
+                            retro_ok = True
+                            break
+                    if retro_ok:
+                        break
+        if not retro_ok:
+            return True
+    return False
 
 
 def _is_close_sibling(

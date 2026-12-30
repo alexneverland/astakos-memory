@@ -29,14 +29,15 @@ from . import followup as _followup_mod
 from .followup import (
     FOLLOWUP_RESOLVED,
     CalendarDate,
+    canonical_category,
     canonical_status,
     competing_pending_followups,
-    _date_set_covered,
+    _date_sets_intersect,
     _episode_date_anchors,
     _has_conflicting_date,
     _is_close_sibling,
     _reference_dates,
-    _text_calendar_dates,
+    _text_calendar_date_mentions,
     format_clarification_alternatives,
     is_pending_tracked_followup,
     is_tracked_followup_fact,
@@ -1884,7 +1885,7 @@ class AstakosCurator:
         op_spans: Dict[int, Tuple[Optional[str], Optional[Tuple[int, int, int]]]] = {}
         pre_rejected: Dict[int, str] = {}
         status_by_target: Dict[str, Dict[int, str]] = {}
-        status_by_episode: Dict[str, Dict[int, str]] = {}
+        status_by_episode: Dict[Tuple[str, str, str, Optional[str]], Dict[int, str]] = {}
         for idx, raw_op in enumerate(capped_ops):
             if not isinstance(raw_op, dict):
                 continue
@@ -1915,7 +1916,13 @@ class AstakosCurator:
                         t_fv = project_followup_for_shortlist(tgt.get("structured_value")) or {}
                         ep_key = str(fv.get("episode_key") or t_fv.get("episode_key") or "").strip()
                         if ep_key:
-                            status_by_episode.setdefault(ep_key, {})[idx] = canon_st
+                            ep_scope = (
+                                str(tgt.get("owner_user_id") or ""),
+                                canonical_category(fv.get("category") or t_fv.get("category")),
+                                ep_key,
+                                tgt.get("applicable_channel"),
+                            )
+                            status_by_episode.setdefault(ep_scope, {})[idx] = canon_st
         for mapping in (status_by_target, status_by_episode):
             for _key, by_idx in mapping.items():
                 if len(set(by_idx.values())) >= 2:
@@ -2131,13 +2138,16 @@ class AstakosCurator:
                             live_target, _owner_text, now=_now, date_order=_date_order,
                             has_competing_sibling=has_sibling,
                         ):
-                            owner_dates = _text_calendar_dates(_owner_text, date_order=_date_order)
+                            owner_mentions = _text_calendar_date_mentions(_owner_text, date_order=_date_order)
                             allowed_dates = (
                                 _peer_dates
                                 | _episode_date_anchors(live_target, date_order=_date_order)
                                 | _reference_dates(_now)
                             )
-                            if not _date_set_covered(owner_dates, allowed_dates):
+                            if not (
+                                owner_mentions
+                                and all(_date_sets_intersect(m, allowed_dates) for m in owner_mentions)
+                            ):
                                 return {"reason": "conflicting_completion_date"}
                         competing = competing_pending_followups(
                             live_target,
