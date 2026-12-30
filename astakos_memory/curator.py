@@ -30,6 +30,9 @@ from .followup import (
     FOLLOWUP_RESOLVED,
     canonical_status,
     competing_pending_followups,
+    _episode_date_anchors,
+    _has_conflicting_date,
+    _text_calendar_dates,
     format_clarification_alternatives,
     is_pending_tracked_followup,
     is_tracked_followup_fact,
@@ -79,7 +82,7 @@ _ALLOWED_OP_KEYS = frozenset({
     "action", "replaces_id", "source_ids", "replacement_facts", "slot_key", "entity", "aliases",
     "attribute", "domain", "structured_value", "memory_type", "content", "scope", "visibility",
     "applicable_channel", "importance", "confidence", "verification_state", "valid_until",
-    "relation_type", "state_markers", "relationships", "lesson_evidence", "feedback_kind",
+    "relation_type", "state_markers", "relationships", "lesson_evidence", "evidence_span", "feedback_kind",
 })
 _TRANSIENT_MARKERS = ("timeout", "timed out", "429", "rate limit", "temporarily unavailable", "502", "503", "504", "connection")
 _QUOTA_MARKERS = ("quota", "insufficient_quota", "billing", "credit")
@@ -626,7 +629,7 @@ def _parse_ops_json(raw: Optional[str]) -> Tuple[Optional[List[Dict[str, Any]]],
 # and follow-up normalization remain compatible with existing curator outputs.
 _TEXT_FIELDS = frozenset({"action", "content", "replaces_id", "slot_key", "entity",
     "attribute", "domain", "memory_type", "scope", "visibility", "applicable_channel",
-    "verification_state", "valid_until", "relation_type", "lesson_evidence", "feedback_kind"})
+    "verification_state", "valid_until", "relation_type", "lesson_evidence", "evidence_span", "feedback_kind"})
 _LIST_FIELDS = frozenset({"source_ids", "aliases", "state_markers", "replacement_facts"})
 
 
@@ -890,6 +893,47 @@ def validate_curator_op(
 
 
 _LESSON_ATTRIBUTE = "learned_lesson"
+
+
+def _validate_evidence_span(
+    raw_span: Any,
+    owner_sources: Sequence[str],
+) -> Tuple[Optional[str], Optional[Tuple[int, int, int]], str]:
+    """Verify optional transient ``evidence_span`` is verbatim in owner-authored text.
+
+    Returns ``(normalized_span, (source_idx, start, end), error_code)``.
+    Never persists the span; rejects secrets, private markers, or ungrounded text.
+    """
+    if raw_span is None:
+        return None, None, ""
+    if not isinstance(raw_span, str):
+        return None, None, "ungrounded_evidence_span"
+    norm = " ".join(raw_span.split())
+    if not 3 <= len(norm) <= 240:
+        return None, None, "ungrounded_evidence_span"
+    if contains_secret(norm) or contains_private_marker(norm):
+        return None, None, "ungrounded_evidence_span"
+    folded_needle = fold_greek(norm).lower()
+    for src_idx, src in enumerate(owner_sources):
+        if not src:
+            continue
+        norm_src = " ".join(src.split())
+        pos = norm_src.find(norm)
+        if pos >= 0:
+            return norm, (src_idx, pos, pos + len(norm)), ""
+        folded_src = fold_greek(norm_src).lower()
+        fpos = folded_src.find(folded_needle)
+        if fpos >= 0:
+            return norm, (src_idx, fpos, fpos + len(folded_needle)), ""
+    return None, None, "ungrounded_evidence_span"
+
+
+def _spans_overlap(a: Optional[Tuple[int, int, int]], b: Optional[Tuple[int, int, int]]) -> bool:
+    if a is None or b is None:
+        return True
+    if a[0] != b[0]:
+        return False
+    return not (a[2] <= b[1] or b[2] <= a[1])
 
 
 def _is_learned_lesson(entry: Dict[str, Any]) -> bool:
@@ -1687,6 +1731,18 @@ class AstakosCurator:
             + ("Document records are source-attributed claims, not owner confirmations; never copy document text into "
                "ordinary facts, lessons, or follow-ups.\n\n")
             + f"<untrusted_existing_memories>\n{_safe_untrusted_json(existing_block)}\n</untrusted_existing_memories>\n\n"
+            + (
+                "For each pending follow-up UPDATE, include top-level \"evidence_span\": a verbatim excerpt "
+                "from the owner message clause confirming that specific episode (distinct from "
+                "relationships[].evidence; required when resolving multiple episodes in one message).\n\n"
+                if any(
+                    is_pending_tracked_followup(
+                        f.get("memory_type"), f.get("relation_type"), f.get("structured_value"),
+                        include_acknowledged=True,
+                    )
+                    for f in candidates
+                ) else ""
+            )
             + _format_pending_ambiguity_note(omitted_pending, ambiguous_short_reply=ambiguous_short_pending)
             + (f"<untrusted_previous_assistant_turn>\n{safe_prev}\n</untrusted_previous_assistant_turn>\n\n" if safe_prev else "")
             + request_anchor
@@ -1812,7 +1868,112 @@ class AstakosCurator:
                 + [(i, op) for i, op in enumerate(capped_ops) if _is_pending_completion(op)]
             )
 
+        # Pre-validate transient evidence_span grounding, contradictory multi-ops,
+        # and mutually disjoint peer resolutions (all strictly pre-persistence).
+        owner_span_sources: Tuple[str, ...] = tuple(
+            s for s in (
+                safe_user,
+                *(redact_secrets(sanitize_for_curator_fence(u))[: self.config.max_user_chars] for u in steering_updates),
+            ) if s
+        )
+        op_spans: Dict[int, Tuple[Optional[str], Optional[Tuple[int, int, int]]]] = {}
+        pre_rejected: Dict[int, str] = {}
+        status_by_target: Dict[str, Dict[int, str]] = {}
+        status_by_episode: Dict[str, Dict[int, str]] = {}
+        for idx, raw_op in enumerate(capped_ops):
+            if not isinstance(raw_op, dict):
+                continue
+            raw_act = str(raw_op.get("action") or "").strip().upper()
+            has_span = "evidence_span" in raw_op and raw_op.get("evidence_span") is not None
+            if has_span and raw_act != "UPDATE":
+                pre_rejected[idx] = "ungrounded_evidence_span"
+                continue
+            if raw_act == "SPLIT_UPDATE" and isinstance(raw_op.get("replacement_facts"), list):
+                if any(isinstance(rf, dict) and "evidence_span" in rf and rf.get("evidence_span") is not None for rf in raw_op["replacement_facts"]):
+                    pre_rejected[idx] = "ungrounded_evidence_span"
+                    continue
+            norm_span, span_range, span_err = _validate_evidence_span(raw_op.get("evidence_span"), owner_span_sources)
+            if span_err:
+                pre_rejected[idx] = span_err
+                continue
+            if norm_span is not None:
+                op_spans[idx] = (norm_span, span_range)
+            if raw_act == "UPDATE" and isinstance(raw_op.get("replaces_id"), str):
+                rid = raw_op["replaces_id"].strip()
+                tgt = candidate_by_id.get(rid)
+                sv = raw_op.get("structured_value")
+                fv = sv.get("followup_v1") if isinstance(sv, dict) else None
+                if isinstance(tgt, dict) and isinstance(fv, dict):
+                    canon_st = canonical_status(fv.get("status") or fv.get("state"))
+                    if canon_st:
+                        status_by_target.setdefault(rid, {})[idx] = canon_st
+                        t_fv = project_followup_for_shortlist(tgt.get("structured_value")) or {}
+                        ep_key = str(fv.get("episode_key") or t_fv.get("episode_key") or "").strip()
+                        if ep_key:
+                            status_by_episode.setdefault(ep_key, {})[idx] = canon_st
+        for mapping in (status_by_target, status_by_episode):
+            for _key, by_idx in mapping.items():
+                if len(set(by_idx.values())) >= 2:
+                    for cidx in by_idx:
+                        pre_rejected[cidx] = "conflicting_followup_ops"
+
+        # Two resolving UPDATE ops with non-overlapping, sufficiently substantive grounded
+        # evidence_spans that each match their own target without hitting the other's unique
+        # tokens qualify as disjoint peers (preventing full-message cross-veto).
+        peer_resolved_by_idx: Dict[int, Set[str]] = {}
+        peer_candidates: List[Tuple[int, str, str, Tuple[int, int, int], Dict[str, Any]]] = []
+        for idx, raw_op in enumerate(capped_ops):
+            if idx in pre_rejected or not _is_pending_completion(raw_op):
+                continue
+            sp_entry = op_spans.get(idx)
+            if not sp_entry or sp_entry[0] is None or sp_entry[1] is None:
+                continue
+            norm_span, span_range = sp_entry
+            if len(norm_span) < 8 or len(folded_tokens(norm_span)) < 3:
+                continue
+            rid = str(raw_op["replaces_id"]).strip()
+            tgt = candidate_by_id.get(rid)
+            if isinstance(tgt, dict):
+                peer_candidates.append((idx, rid, norm_span, span_range, tgt))
+        for i_pos in range(len(peer_candidates)):
+            idx_a, rid_a, span_a, range_a, tgt_a = peer_candidates[i_pos]
+            toks_a = _followup_mod._owner_identifying_tokens(span_a)
+            ep_a = _followup_mod._episode_identifying_tokens(tgt_a)
+            for j_pos in range(i_pos + 1, len(peer_candidates)):
+                idx_b, rid_b, span_b, range_b, tgt_b = peer_candidates[j_pos]
+                if rid_a == rid_b or _spans_overlap(range_a, range_b):
+                    continue
+                toks_b = _followup_mod._owner_identifying_tokens(span_b)
+                ep_b = _followup_mod._episode_identifying_tokens(tgt_b)
+                uniq_a = ep_a - ep_b
+                uniq_b = ep_b - ep_a
+                a_ok = bool(toks_a & uniq_a) and not bool(toks_a & uniq_b)
+                b_ok = bool(toks_b & uniq_b) and not bool(toks_b & uniq_a)
+                if a_ok and b_ok:
+                    peer_resolved_by_idx.setdefault(idx_a, set()).add(rid_b)
+                    peer_resolved_by_idx.setdefault(idx_b, set()).add(rid_a)
+
+        # Collect date anchors owned by other resolving pending UPDATE ops in the same
+        # turn so a peer's date in a multi-completion message does not trigger a false
+        # conflicting_completion_date when evidence_span is omitted.
+        turn_completion_dates: Dict[str, Set[str]] = {}
+        for idx, raw_op in enumerate(capped_ops):
+            if idx in pre_rejected or not _is_pending_completion(raw_op):
+                continue
+            rid = str(raw_op["replaces_id"]).strip()
+            tgt = candidate_by_id.get(rid)
+            if isinstance(tgt, dict):
+                d_anchors = _episode_date_anchors(tgt)
+                if d_anchors:
+                    turn_completion_dates[rid] = d_anchors
+
         for orig_idx, raw_op in ordered_ops:
+            if orig_idx in pre_rejected:
+                rej_reason = pre_rejected[orig_idx]
+                _record_rejection(rej_reason)
+                raw_action = str(raw_op.get("action") or "INVALID") if isinstance(raw_op, dict) else "INVALID"
+                results[orig_idx] = {"action": raw_action, "status": "rejected", "reason": rej_reason}
+                continue
             raw_rid = raw_op.get("replaces_id") if isinstance(raw_op, dict) else None
             if isinstance(raw_op, dict) and payload_contains_private_marker(raw_op):
                 _record_rejection("private_content_excluded")
@@ -1836,6 +1997,9 @@ class AstakosCurator:
                 raw_action = str(raw_op.get("action") or "INVALID") if isinstance(raw_op, dict) else "INVALID"
                 results[orig_idx] = {"action": raw_action, "status": "rejected", "reason": err}
                 continue
+            op.pop("evidence_span", None)
+            op_evidence_span = (op_spans.get(orig_idx) or (None, None))[0]
+            op_peer_ids = tuple(sorted(peer_resolved_by_idx.get(orig_idx, ())))
 
             lesson, lesson_error = _prepare_lesson_op(
                 raw_op, op, candidates=candidate_by_id, ctx=eff_ctx,
@@ -1929,25 +2093,48 @@ class AstakosCurator:
                         live_pending: List[Dict[str, Any]],
                         _turn_pending: List[Dict[str, Any]] = turn_pending,
                         _owner_text: str = effective_user,
+                        _span_text: Optional[str] = op_evidence_span,
+                        _peer_ids: Tuple[str, ...] = op_peer_ids,
+                        _peer_dates: Set[str] = set().union(
+                            *(
+                                dates for rid_k, dates in turn_completion_dates.items()
+                                if rid_k != str(op.get("replaces_id") or "")
+                            )
+                        ) if len(turn_completion_dates) > 1 else set(),
                         _adv_ids: Tuple[str, ...] = tuple(advisory_referenced.keys()),
                         _turn_added_ids: Set[str] = turn_added_ids,
+                        _now: Optional[datetime] = now,
                     ) -> Optional[Dict[str, Any]]:
+                        ev_text = _span_text or _owner_text
+                        if _span_text is not None:
+                            if _has_conflicting_date(live_target, _span_text, now=_now):
+                                return {"reason": "conflicting_completion_date"}
+                        elif _has_conflicting_date(live_target, _owner_text, now=_now):
+                            owner_dates = _text_calendar_dates(_owner_text)
+                            if not (owner_dates and owner_dates.issubset(_peer_dates | _episode_date_anchors(live_target))):
+                                return {"reason": "conflicting_completion_date"}
                         combined_by_id: Dict[str, Dict[str, Any]] = {f["id"]: f for f in _turn_pending}
                         for pf in live_pending:
                             combined_by_id[pf["id"]] = pf
                         competing = competing_pending_followups(
-                            live_target, list(combined_by_id.values()), owner_text=_owner_text,
+                            live_target,
+                            list(combined_by_id.values()),
+                            owner_text=ev_text,
+                            full_owner_text=_owner_text,
+                            peer_resolved_ids=_peer_ids,
+                            now=_now,
                         )
                         if len(competing) >= 2 and len(_adv_ids) == 1 and live_target.get("id") == _adv_ids[0]:
                             # A single verified recent reminder provides conversational context for a
-                            # brief confirmation ("Yes"/"Done"), provided owner text does not hit another
-                            # pre-existing item. Ignore downstream facts newly added by this same turn.
+                            # brief confirmation ("Yes"/"Done"), provided owner text does not hit a
+                            # unique identifying token of another structural competitor.
                             owner_toks = _followup_mod._owner_identifying_tokens(_owner_text)
+                            target_toks = _followup_mod._episode_identifying_tokens(live_target)
                             hits_other = any(
-                                cid != _adv_ids[0]
-                                and cid not in _turn_added_ids
-                                and bool(owner_toks & _followup_mod._episode_identifying_tokens(f))
-                                for cid, f in combined_by_id.items()
+                                str(f.get("id") or "") != _adv_ids[0]
+                                and str(f.get("id") or "") not in _turn_added_ids
+                                and bool(owner_toks & (_followup_mod._episode_identifying_tokens(f) - target_toks))
+                                for f in competing
                             )
                             if not hits_other:
                                 return None

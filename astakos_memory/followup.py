@@ -6,6 +6,7 @@ introducing any runtime dependency on the Bridge package or altering the SQLite 
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import re
 import unicodedata
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -414,7 +415,7 @@ def followup_sort_key(fact: Mapping[str, Any]) -> Tuple[str, str, str]:
     return (anchor or "9999-99-99", created, str(fact.get("id") or ""))
 
 
-_AMBIGUITY_STOPWORDS = frozenset({
+_RAW_AMBIGUITY_STOPWORDS = (
     "στο", "στη", "στην", "στον", "στου", "στησ", "στα", "στις", "στους",
     "του", "τησ", "των", "τον", "την", "τοις", "το", "τα", "τις", "τους",
     "ενα", "ενας", "μια", "για", "απο", "και", "που", "πωσ", "οτι", "εδω",
@@ -424,8 +425,11 @@ _AMBIGUITY_STOPWORDS = frozenset({
     "when", "where", "how", "does", "are", "was", "her", "his", "its", "our",
     "your", "their", "them", "been", "have", "has", "had", "not", "yes", "all",
     "one", "already", "done", "just", "now", "about",
-})
+)
+_AMBIGUITY_STOPWORDS = frozenset(fold_greek(w) for w in _RAW_AMBIGUITY_STOPWORDS)
 _HEX_ID_RE = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
+_CALENDAR_ISO_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_CALENDAR_DM_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/\d{2,4})?\b")
 
 
 def _bilingual_identifying_stems(text: str) -> set[str]:
@@ -520,6 +524,100 @@ def _episode_topic_stems(fact: Mapping[str, Any]) -> set[str]:
     return _bilingual_identifying_stems(" ".join(p for p in parts if p))
 
 
+def _text_calendar_dates(text: str) -> set[str]:
+    """Extract normalized ``d/m`` calendar dates from explicit ISO or slash dates only."""
+    raw = text or ""
+    dates: set[str] = set()
+    for _y, m, d in _CALENDAR_ISO_RE.findall(raw):
+        mi, di = int(m), int(d)
+        if 1 <= mi <= 12 and 1 <= di <= 31:
+            dates.add(f"{di}/{mi}")
+    for d, m in _CALENDAR_DM_RE.findall(raw):
+        di, mi = int(d), int(m)
+        if 1 <= mi <= 12 and 1 <= di <= 31:
+            dates.add(f"{di}/{mi}")
+    return dates
+
+
+def _episode_date_anchors(fact: Mapping[str, Any]) -> set[str]:
+    """Return normalized ``d/m`` calendar date anchors from schedule fields and content."""
+    fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
+    dates = _text_calendar_dates(str(fact.get("content") or ""))
+    for key in ("start_at", "due_at", "check_at", "eta", "end_at"):
+        raw_date = fv.get(key)
+        if isinstance(raw_date, str) and raw_date.strip():
+            dates |= _text_calendar_dates(raw_date.strip()[:10])
+    return dates
+
+
+def _has_conflicting_date(
+    target: Mapping[str, Any],
+    owner_text: str,
+    *,
+    now: Optional[datetime] = None,
+) -> bool:
+    """Return True iff owner text states explicit calendar date(s) conflicting with target.
+
+    Allows mentioning the reference date ``now`` (e.g. "on 30/12 I finished the 16/12 task"
+    or "finished on 30/12"). Ignores bare day numbers so non-date quantities never collide.
+    """
+    owner_dates = _text_calendar_dates(owner_text)
+    if not owner_dates:
+        return False
+    target_dates = _episode_date_anchors(target)
+    if not target_dates:
+        return False
+    if owner_dates & target_dates:
+        return False
+    ref_dates: set[str] = set()
+    if now is not None:
+        if now.tzinfo is not None:
+            utc_now = now.astimezone(timezone.utc)
+            local_now = now.astimezone()
+            ref_dates.add(f"{utc_now.day}/{utc_now.month}")
+            ref_dates.add(f"{local_now.day}/{local_now.month}")
+        else:
+            ref_dates.add(f"{now.day}/{now.month}")
+    if owner_dates & ref_dates:
+        return False
+    return True
+
+
+def _is_close_sibling(target: Mapping[str, Any], cand: Mapping[str, Any]) -> bool:
+    """True when ``cand`` is a plausible same-category competing sibling for ``target``.
+
+    Only close siblings may veto a uniquely identified target via ``other_unique_hit``;
+    unrelated entities/categories/topics are never allowed to veto via incidental overlap.
+    """
+    if str(cand.get("owner_user_id") or "") != str(target.get("owner_user_id") or ""):
+        return False
+    t_fv = project_followup_for_shortlist(target.get("structured_value")) or {}
+    c_fv = project_followup_for_shortlist(cand.get("structured_value")) or {}
+    if _followup_is_agent_owned(t_fv) != _followup_is_agent_owned(c_fv):
+        return False
+    t_cat = canonical_category(t_fv.get("category"))
+    c_cat = canonical_category(c_fv.get("category"))
+    if not t_cat or c_cat != t_cat:
+        return False
+    t_ent = fold_greek(str(target.get("entity") or "")).strip()
+    c_ent = fold_greek(str(cand.get("entity") or "")).strip()
+    t_ent_stems = _bilingual_identifying_stems(str(target.get("entity") or ""))
+    c_ent_stems = _bilingual_identifying_stems(str(cand.get("entity") or ""))
+    if t_ent and c_ent:
+        ent_compat = (c_ent == t_ent) or bool(t_ent_stems and c_ent_stems and (t_ent_stems & c_ent_stems))
+    elif not t_ent and not c_ent:
+        ent_compat = True
+    elif not t_ent:
+        ent_compat = bool(c_ent_stems and (c_ent_stems & _episode_identifying_tokens(target)))
+    else:
+        ent_compat = bool(t_ent_stems and (t_ent_stems & _episode_identifying_tokens(cand)))
+    if not ent_compat:
+        return False
+    t_topic = _episode_topic_stems(target)
+    c_topic = _episode_topic_stems(cand)
+    return (not t_topic) or (not c_topic) or bool(t_topic & c_topic)
+
+
 def _followup_is_agent_owned(fv: Mapping[str, Any]) -> bool:
     return "responsibility" in fv and normalize_followup_responsibility(fv.get("responsibility")) == "agent"
 
@@ -529,6 +627,9 @@ def competing_pending_followups(
     all_pending: Sequence[Mapping[str, Any]],
     *,
     owner_text: Optional[str] = None,
+    full_owner_text: Optional[str] = None,
+    peer_resolved_ids: Sequence[str] = (),
+    now: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     """Return genuinely competing active pending follow-ups for ``target``.
 
@@ -536,16 +637,19 @@ def competing_pending_followups(
     - Always scope to same ``owner_user_id`` and matching responsibility class
       (``responsibility="agent"`` tasks never compete with owner-facing follow-ups).
     - Do NOT treat unrelated non-empty entities as competing solely because they
-      share a canonical category (e.g. two unrelated ``task`` items).
+      share a canonical category or incidental body tokens.
     - Structural competition holds when:
       1. Both share the same normalized entity (or intersecting entity stems), OR
-      2. They share a canonical category AND at least one has an empty entity, OR
-      3. They share a canonical category AND overlapping topic stems (attribute/title).
-    - When ``owner_text`` is provided (live completion disambiguation), allow
-      resolution when owner-authored evidence uniquely identifies ``target`` (via
-      explicit 32-hex ID or unique identifying tokens/date anchors not present in any
-      other matched candidate), while refusing to guess on bare/generic replies or
-      model-selected IDs alone.
+      2. Both have an empty entity and share a canonical category, OR
+      3. One has an empty entity, they share a canonical category, AND the unscoped
+         item mentions the other's entity stems or shares topic stems, OR
+      4. They share a canonical category AND overlapping topic stems (attribute/title).
+    - When ``owner_text`` is provided (either the full owner turn or a verified
+      op-specific ``evidence_span``), allow resolution when owner-authored evidence
+      uniquely identifies ``target`` (via explicit 32-hex ID or unique identifying
+      tokens/date anchors) without hitting any unique token of a close sibling.
+      When multiple independent ops carry disjoint verified ``evidence_span``s,
+      ``peer_resolved_ids`` prevents one resolved peer from vetoing the other.
     """
     owner = str(target.get("owner_user_id") or "")
     target_id = str(target.get("id") or "")
@@ -555,6 +659,7 @@ def competing_pending_followups(
     target_cat = canonical_category(target_fv.get("category"))
     target_is_agent = _followup_is_agent_owned(target_fv)
     target_topic = _episode_topic_stems(target)
+    target_toks_cache: Optional[set[str]] = None
 
     same_owner_by_id: Dict[str, Dict[str, Any]] = {}
     if target_id and is_pending_tracked_followup(
@@ -587,13 +692,21 @@ def competing_pending_followups(
             (target_ent and cand_ent and cand_ent == target_ent)
             or (target_ent_stems and cand_ent_stems and (target_ent_stems & cand_ent_stems))
         )
-        same_cat_unscoped_ent = bool(
-            target_cat and cand_cat == target_cat and (not target_ent or not cand_ent)
-        )
+        both_unscoped_same_cat = bool(target_cat and cand_cat == target_cat and not target_ent and not cand_ent)
+        one_unscoped_related = False
+        if target_cat and cand_cat == target_cat and (not target_ent) != (not cand_ent):
+            if target_topic and (target_topic & _episode_topic_stems(candidate)):
+                one_unscoped_related = True
+            elif not target_ent:
+                if target_toks_cache is None:
+                    target_toks_cache = _episode_identifying_tokens(target)
+                one_unscoped_related = bool(cand_ent_stems and (cand_ent_stems & target_toks_cache))
+            else:
+                one_unscoped_related = bool(target_ent_stems and (target_ent_stems & _episode_identifying_tokens(candidate)))
         same_cat_shared_topic = bool(
             target_cat and cand_cat == target_cat and target_topic and (target_topic & _episode_topic_stems(candidate))
         )
-        if same_entity or same_cat_unscoped_ent or same_cat_shared_topic:
+        if same_entity or both_unscoped_same_cat or one_unscoped_related or same_cat_shared_topic:
             structural_by_id[cid] = dict(candidate)
 
     if owner_text is None:
@@ -610,7 +723,8 @@ def competing_pending_followups(
         return [same_owner_by_id[target_id]]
 
     owner_tokens = _owner_identifying_tokens(owner_text)
-    tokens_by_id = {cid: _episode_identifying_tokens(fact) for cid, fact in same_owner_by_id.items()}
+    competing: Dict[str, Dict[str, Any]] = dict(structural_by_id)
+    tokens_by_id = {cid: _episode_identifying_tokens(fact) for cid, fact in competing.items()}
     target_tokens = tokens_by_id[target_id]
     target_overlap = owner_tokens & target_tokens
 
@@ -631,22 +745,14 @@ def competing_pending_followups(
             return sorted(same_cat.values(), key=followup_sort_key)
         return [same_owner_by_id[target_id]]
 
-    # Include any structurally competing item plus any same-owner item whose tokens
-    # also overlap the owner message (even if entity/category differ).
-    competing: Dict[str, Dict[str, Any]] = dict(structural_by_id)
-    for cid, fact in same_owner_by_id.items():
-        if cid not in competing and (owner_tokens & tokens_by_id[cid]):
-            competing[cid] = fact
-
     if len(competing) <= 1:
         return [same_owner_by_id[target_id]]
 
-    # Allow resolution only if owner evidence matches a token unique to target and
-    # matches NO unique token of any other competing candidate.
-    matched_ids = [cid for cid in competing if owner_tokens & tokens_by_id[cid]]
-    if len(matched_ids) <= 1:
-        return [same_owner_by_id[target_id]]
-
+    # Allow resolution only if owner evidence matches a token unique to target among
+    # structural competitors AND matches NO unique token of any close sibling.
+    # Disjoint peer resolutions are excluded from full-message cross-veto only.
+    full_tokens = _owner_identifying_tokens(full_owner_text) if full_owner_text is not None else owner_tokens
+    peer_ids = set(peer_resolved_ids or ())
     target_other_union: set[str] = set()
     for cid in competing:
         if cid != target_id:
@@ -654,14 +760,19 @@ def competing_pending_followups(
     target_unique = owner_tokens & (target_tokens - target_other_union)
     if target_unique:
         other_unique_hit = False
-        for cid in competing:
-            if cid == target_id:
+        target_fact = competing[target_id]
+        for cid, cand in competing.items():
+            if cid == target_id or not _is_close_sibling(target_fact, cand):
                 continue
-            other_union = target_tokens.copy()
+            other_union: set[str] = set()
             for ocid in competing:
-                if ocid != cid and ocid != target_id:
+                if ocid != cid:
                     other_union |= tokens_by_id[ocid]
-            if owner_tokens & (tokens_by_id[cid] - other_union):
+            cand_unique = tokens_by_id[cid] - other_union
+            if owner_tokens & cand_unique:
+                other_unique_hit = True
+                break
+            if cid not in peer_ids and (full_tokens & cand_unique):
                 other_unique_hit = True
                 break
         if not other_unique_hit:

@@ -76,6 +76,7 @@ from .document import KEY as DOCUMENT_KEY, document_slot, document_slot_reserved
 from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
 from .gates import select_prefetch_facts, select_bounded_anchors, select_bounded_facts
 from .followup import (
+    _has_conflicting_date,
     clean_notification_question,
     clean_notification_title,
     competing_pending_followups,
@@ -2857,8 +2858,10 @@ class AstakosMemoryProvider(MemoryProvider):
                             if (slot is not None and slot.ctx.session_id == tctx.session_id)
                             else ""
                         )
+                        if _has_conflicting_date(live_target, owner_msg, now=write_now):
+                            return {"reason": "conflicting_completion_date"}
                         live_competing = competing_pending_followups(
-                            live_target, live_pending, owner_text=owner_msg,
+                            live_target, live_pending, owner_text=owner_msg, now=write_now,
                         )
                         if len(live_competing) >= 2:
                             return {
