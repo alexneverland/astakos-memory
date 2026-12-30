@@ -513,8 +513,6 @@ def invoke_hermes_aux_llm(
     ]
 
     if not cfg.allow_fallback or single_dispatch:
-        if req_prov == "auto" and cfg.allow_fallback:
-            req_model = ""
         if (not req_prov or req_prov == "auto") and not cfg.allow_fallback:
             meta["outcome"] = "auth_rejected"
             return None, meta
@@ -522,7 +520,7 @@ def invoke_hermes_aux_llm(
         # Verify & resolve pinned client strictly BEFORE sending any personal memory bytes
         try:
             client, resolved_model = resolve_provider_client(
-                req_prov, model=(req_model or None) if req_prov != "auto" else None, task="compression"
+                req_prov, model=req_model or None, task="compression"
             ) if req_prov else (None, None)
         except Exception as exc:
             if not (single_dispatch and cfg.allow_fallback):
@@ -562,7 +560,7 @@ def invoke_hermes_aux_llm(
                 return None, meta
 
         res_mod = str(resolved_model or "").strip()
-        if res_mod and req_model and res_mod.lower() != req_model.lower():
+        if req_prov != "auto" and res_mod and req_model and res_mod.lower() != req_model.lower():
             meta["outcome"] = "auth_rejected"
             meta["model"] = res_mod
             if hasattr(client, "close"):

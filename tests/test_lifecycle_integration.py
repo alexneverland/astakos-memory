@@ -418,6 +418,26 @@ class TestLifecycleIntegration(unittest.TestCase):
         self.assertEqual(len(attempts), 1)
         auxiliary.call_llm.assert_not_called()
 
+    def test_single_dispatch_auto_passes_explicit_model_to_hermes(self):
+        dispatch = Mock(return_value=object())
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=dispatch)),
+            _hermes_aux_effective_provider="fixture-provider",
+        )
+        auxiliary = ModuleType("agent.auxiliary_client")
+        auxiliary.call_llm = Mock()
+        auxiliary.extract_content_or_reasoning = Mock(return_value="fixture result")
+        auxiliary.resolve_provider_client = Mock(return_value=(client, "configured-model"))
+        config = CuratorConfig(provider="auto", model="configured-model", allow_fallback=True)
+        with patch.dict(sys.modules, {"agent.auxiliary_client": auxiliary}):
+            text, meta = invoke_hermes_aux_llm("test", "synthetic input", config=config, single_dispatch=True)
+        auxiliary.resolve_provider_client.assert_called_once_with("auto", model="configured-model", task="compression")
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.kwargs["model"], "configured-model")
+        self.assertEqual(text, "fixture result")
+        self.assertEqual(meta["provider"], "fixture-provider")
+        auxiliary.call_llm.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
