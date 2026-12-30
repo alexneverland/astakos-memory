@@ -1644,6 +1644,30 @@ class AstakosCurator:
                 and project_followup_for_shortlist(f.get("structured_value")) is not None
             ))
         candidate_by_id = {f["id"]: f for f in candidates}
+        # Surface up to 3 relevant archived_unconfirmed commitments solely for late
+        # explicit owner resolution. NEVER add them to all_pending/all_unresolved so
+        # they cannot pollute rc.18 ambiguity checks against active commitments.
+        if referenced is None and not episode_command and eff_ctx.user_id:
+            try:
+                archived_pool = self.store.list_archived_unconfirmed_followups(eff_ctx, limit=20)
+            except Exception:
+                archived_pool = []
+            if archived_pool:
+                query_tokens = set(folded_tokens(user_text or "")) | set(folded_tokens(search_q or ""))
+                query_tokens = {tok for tok in query_tokens if len(tok) >= 3}
+                if query_tokens:
+                    scored_arch = []
+                    for af in archived_pool:
+                        if af["id"] in candidate_by_id:
+                            continue
+                        af_tokens = set(folded_tokens(str(af.get("content") or ""))) | set(folded_tokens(str(af.get("entity") or "")))
+                        overlap = len(query_tokens & af_tokens)
+                        if overlap >= 1:
+                            scored_arch.append((overlap, af))
+                    scored_arch.sort(key=lambda pair: (-pair[0], str(pair[1].get("updated_at") or "")))
+                    for _ov, af in scored_arch[:3]:
+                        candidates.append(af)
+                        candidate_by_id[af["id"]] = af
         allowed_ids = set(candidate_by_id)
         episode_sources = [
             fact for fact in candidates
@@ -1676,6 +1700,9 @@ class AstakosCurator:
                 item_block[DOCUMENT_KEY] = doc
             if projected_fv is not None:
                 item_block["followup_v1"] = projected_fv
+            if f.get("status") == "archived":
+                item_block["status"] = "archived"
+                item_block["lifecycle_disposition"] = "archived_unconfirmed"
             existing_block.append(item_block)
         if omitted_pending:
             existing_block.append({

@@ -165,6 +165,60 @@ class TestLifecycleStageB(unittest.TestCase):
         self.assertEqual(resolved["superseded_ids"], [fid])
         self.assertEqual(self.store.list_archived_unconfirmed_followups(self.ctx), [])
 
+    def test_curator_late_resolution_of_archived_unconfirmed_without_polluting_active_ambiguity(self):
+        from astakos_memory.curator import AstakosCurator
+
+        f_arch = self._add_followup(
+            "clinic-visit-archived",
+            "Appointment at the clinic on 2026-12-10.",
+            start_at="2026-12-10",
+            created_at=self.now - timedelta(days=25),
+        )
+        f_active = self._add_followup(
+            "clinic-followup-active",
+            "Call the clinic for blood test results.",
+            category="task",
+            status="pending",
+            created_at=self.now - timedelta(days=1),
+        )
+        _create_bridge_db(self.home)
+        reviewer = LifecycleReviewer(
+            self.store,
+            hermes_home=self.home,
+            policy=LifecycleReviewPolicy(enable_auto_archive=True),
+            clock=lambda: self.now,
+        )
+        reviewer.run_pass(self.ctx, force=True)
+
+        # Confirm archived item is NOT in active pending list (never pollutes ambiguity).
+        active_ids = {f["id"] for f in self.store.list_active_pending_followups(self.ctx, now=self.now)}
+        self.assertNotIn(f_arch, active_ids)
+        self.assertIn(f_active, active_ids)
+
+        captured_prompts: list[str] = []
+
+        def _fake_llm(system_prompt: str, user_prompt: str) -> str:
+            captured_prompts.append(user_prompt)
+            return (
+                '{"ops": [{"action": "UPDATE", "replaces_id": "' + f_arch + '", '
+                '"content": "Owner completed the 2026-12-10 clinic visit.", '
+                '"memory_type": "fact", "verification_state": "user_confirmed", '
+                '"evidence_span": "went to the clinic appointment on 2026-12-10", '
+                '"structured_value": {"followup_v1": {"category": "appointment", "status": "completed", '
+                '"responsibility": "owner", "episode_key": "clinic-visit-archived"}}}]}'
+            )
+
+        curator = AstakosCurator(self.store, llm_fn=_fake_llm)
+        out = curator.curate_turn(
+            user_text="Actually I went to the clinic appointment on 2026-12-10.",
+            assistant_text="Great, glad you made it.",
+            ctx=self.ctx,
+            now=self.now,
+        )
+        self.assertEqual(out["status"], "curated")
+        self.assertTrue(any("archived_unconfirmed" in p for p in captured_prompts))
+        self.assertEqual(self.store.list_archived_unconfirmed_followups(self.ctx), [])
+
     def test_forgotten_fact_cannot_be_resurrected_via_resolve_archived(self):
         fid = self._add_followup("forgotten-ep", "Forgotten task.")
         self.store.forget_fact(fid, ctx=self.ctx, reason="owner_forget", now=self.now)
