@@ -2,6 +2,33 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-rc.17] - 2026-12-30
+
+Crowded-context follow-up resolution fix (PR #67, merged at `1ad7f43`), paired with Follow-up Bridge `v0.1.0-rc.8` (schema v6, unchanged) and Memory Explorer `v1.0.0-rc.3` (unchanged). Schema v3 unchanged; zero new dependencies; zero extra runtime LLM calls.
+
+- **Crowded-context ambiguity detection (`astakos_memory/followup.py`, `astakos_memory/curator.py`)**:
+  - Folded `_AMBIGUITY_STOPWORDS` through `fold_greek()` so Greek final-sigma stopwords (e.g. `στις` → `στισ`) no longer leak as identifying tokens.
+  - Removed global single-token competitor expansion in `competing_pending_followups()` and restricted `other_unique_hit` vetoes strictly to close same-category siblings (`_is_close_sibling()`), eliminating incidental lexical collisions from unrelated pending obligations.
+  - Required at least one distinguishing token beyond category stems and tokens shared with other same-category pending items whenever 2+ pending follow-ups share a category (rejecting generic replies such as `"The task is done."` with `clarification_required`).
+  - Added transient (never persisted) verbatim `evidence_span` grounding with secret/private checks, disjoint peer resolution for multi-completion messages, and full-identity episode contradiction grouping `(owner_user_id, canonical_category, episode_key, applicable_channel)`.
+  - Listed `evidence_span` in `_CURATOR_SYSTEM_PROMPT`'s `Allowed keys` line while trimming redundant phrasing (`5,859` chars `< 5,900`).
+- **Year-aware, `date_order`-aware completion date validation (`astakos_memory/followup.py`, `astakos_memory/curator.py`, `astakos_memory/__init__.py`)**:
+  - Honored configured `store.date_order` (`dmy` / `mdy` / `None`) across ISO, dotted, and slash dates, masking valid date spans before bare-number extraction.
+  - Upgraded `_text_calendar_dates()` / `_has_conflicting_date()` to year-aware `(year|None, month, day)` tuples so explicit wrong-year references always reject across all categories.
+  - Distinguished fixed-date `appointment` anchors and competing siblings from unique non-appointment tasks, allowing plausible retrospective actual completion dates within `[min(target_anchor, observed_at, created_at), max(ref_dates)]` while rejecting pre-creation, wrong-year, and future dates.
+  - Tightened `_CALENDAR_SLASH_RE` and added `_is_fractional_measurement()` so fractional measurements (e.g. `3/8-inch`, `3/8"`, `1 3/8 wrench`, `1/2 tablet`, `1/2 κιλό`) and partial regex boundaries are excluded without affecting legitimate DMY/MDY dates (including `"on 3/8 in Athens"`).
+  - Validated every explicit date mention in the full owner message — including dates outside a truncated `evidence_span` — excluding only peer-owned confirmation dates.
+- **Separately tracked (out of scope)**:
+  - Date-only `appointment → outcome_checkin` category transitions.
+  - Bridge `REVOKE`/`RESTORE` proposal reactivation (kept separate so revocation safety invariants are not weakened).
+- **Verification (Hermes Python `3.14.9`)**:
+  - Full Memory suite (complete paired env: `HERMES_WORKSPACE`, `ASTAKOS_BRIDGE_REPO`, `ASTAKOS_EXPLORER_REPO`): `612` ran (`611` passed, `0` failed, `0` errors, `1` skipped: POSIX-only `test_markdown_export.py::test_posix_permission_fail_closed` on Windows; runs on Linux CI Python `3.11` & `3.12`).
+  - Paired Bridge `v0.1.0-rc.8` suite (`BRIDGE_TEST_HERMES=1`, `ASTAKOS_REQUIRE_PAIRED_MEMORY=1`): `311/311` passed (`0` skipped).
+  - Explorer `v1.0.0-rc.3` compatibility suite: `38/38` Python + `1/1` Node JS (`0` skipped).
+  - Hermes `plugins_install_scan.scan_plugin`: `verdict=safe` (`5` pre-existing baseline findings, `0` new).
+  - Bounded 4-call isolated live curator evaluation (`openai-codex` / `gpt-6.2-sol`, `allow_fallback=False`, real MPNet embedder, 18-fact anonymized crowded DB, `prod_untouched=True`): all 3 writing calls emitted top-level `evidence_span=True` (`1_separate_call` `ops_applied=1`, `2_separate_football` `ops_applied=1`, `3_combined_both` `ops_applied=2`, `4_genuinely_ambiguous` `ok_noop` `ops_applied=0`); zero-LLM replay against real Bridge binding hashes + `track_status` rule closed completed items cleanly as `completed / structured_status_completed` and kept ambiguous items `active` (`errors=0`).
+  - GitHub CI `3/3` green on PR #67 (`5f30dda`); Codex review threads resolved (`#5095825608`, `#5095897217`, `#5096048561`, `#5096167255`, `#5096260449`, `#5096260455`, `#5096260464`).
+
 ## [0.2.0-rc.16] - 2026-12-30
 
 Follow-up regression simplification (PR #65, merged at `bd188fc`), paired with Follow-up Bridge `v0.1.0-rc.8` (schema v6, unchanged) and Memory Explorer `v1.0.0-rc.3` (unchanged). Schema v3 unchanged; zero new dependencies; zero extra runtime LLM calls.
