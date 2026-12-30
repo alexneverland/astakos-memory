@@ -32,6 +32,7 @@ from .authz import (
     sql_read_filter,
     sql_retrieval_filter,
 )
+from .ambiguity_resolver import empty_ambiguity_telemetry, merge_ambiguity_telemetry
 from .embedder import Embedder
 from .followup import FOLLOWUP_COMPLETED, FOLLOWUP_RESOLVED, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
@@ -1589,6 +1590,64 @@ class AstakosStore:
                 (ts, profile_id or self.profile_id, outcome, provider, model, float(latency_ms), int(ops_applied)),
             ),
         )
+
+    def record_ambiguity_resolver_metric(
+        self,
+        *,
+        outcome: str,
+        detail: str,
+        provider: str = "",
+        model: str = "",
+        latency_ms: float = 0.0,
+        usage: Optional[Mapping[str, Any]] = None,
+        additional_llm_calls: int = 1,
+    ) -> None:
+        """Atomically persist zero-PII aggregate ambiguity resolver telemetry in schema_meta."""
+        def _tx(conn: sqlite3.Connection) -> None:
+            row = conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'ambiguity_resolver_telemetry_json'"
+            ).fetchone()
+            existing: Optional[Dict[str, Any]] = None
+            if row and row[0]:
+                try:
+                    parsed = json.loads(str(row[0]))
+                    if isinstance(parsed, dict):
+                        existing = parsed
+                except (ValueError, TypeError):
+                    existing = None
+            merged = merge_ambiguity_telemetry(
+                existing,
+                outcome=outcome,
+                detail=detail,
+                provider=provider,
+                model=model,
+                latency_ms=latency_ms,
+                usage=usage,
+                additional_llm_calls=additional_llm_calls,
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
+                ("ambiguity_resolver_telemetry_json", json.dumps(merged, ensure_ascii=False, separators=(",", ":"))),
+            )
+
+        self._write_tx("record_curator_metric", _tx)
+
+    def get_ambiguity_resolver_telemetry(self) -> Dict[str, Any]:
+        """Return zero-PII aggregate ambiguity resolver telemetry (never raises on corrupt meta)."""
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'ambiguity_resolver_telemetry_json'"
+            ).fetchone()
+        if not row or not row[0]:
+            return empty_ambiguity_telemetry()
+        try:
+            parsed = json.loads(str(row[0]))
+            if isinstance(parsed, dict):
+                return {**empty_ambiguity_telemetry(), **parsed}
+        except (ValueError, TypeError):
+            pass
+        return empty_ambiguity_telemetry()
 
     @staticmethod
     def _record_relationship_counts(conn, profile_id, now_iso, counts):
@@ -6883,6 +6942,7 @@ class AstakosStore:
             "relationship_counts_by_status": rel_counts,
             "relationship_outcomes": relationship_metrics,
             "curator_outcomes": metric_counts,
+            "ambiguity_resolver": self.get_ambiguity_resolver_telemetry(),
             "curator_recovery": {
                 "pending": int(rec_rows.get("pending", 0)),
                 "in_flight": int(rec_rows.get("in_flight", 0)),

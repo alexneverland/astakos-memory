@@ -20,6 +20,7 @@ import sqlite3
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from .ambiguity_resolver import empty_ambiguity_telemetry
 from .authz import AccessContext, canonical_profile_id
 from .embedder import DEFAULT_MODEL, _SHARED_MODEL_POOL
 from .recovery import parse_iso_utc
@@ -249,6 +250,7 @@ def _read_standalone_store_diagnostics(home: Path, *, now: Optional[datetime] = 
                 "secure_delete": None,
                 "pending_cleanup": None,
                 "vector_backend": None,
+                "ambiguity_resolver": empty_ambiguity_telemetry(),
                 "curator_recovery": None,
                 "embedder_cache": None,
             },
@@ -291,12 +293,22 @@ def _read_standalone_store_diagnostics(home: Path, *, now: Optional[datetime] = 
             backoff_raw = str(meta.get("recovery_backoff_until") or "").strip()
             backoff_dt = parse_iso_utc(backoff_raw) if backoff_raw else None
             backoff_active = bool(backoff_dt is not None and backoff_dt > now_dt)
+            raw_amb = str(meta.get("ambiguity_resolver_telemetry_json") or "").strip()
+            amb_tel = empty_ambiguity_telemetry()
+            if raw_amb:
+                try:
+                    parsed_amb = json.loads(raw_amb)
+                    if isinstance(parsed_amb, dict):
+                        amb_tel = {**amb_tel, **parsed_amb}
+                except (ValueError, TypeError):
+                    pass
             base = {
                 "schema_version": sv,
                 "sqlite_quick_check": str(qc),
                 "secure_delete": None,
                 "pending_cleanup": pending_cleanup,
                 "vector_backend": None,
+                "ambiguity_resolver": amb_tel,
                 "curator_recovery": {
                     "pending": pending_q,
                     "in_flight": in_flight_q,
@@ -331,6 +343,7 @@ def _read_standalone_store_diagnostics(home: Path, *, now: Optional[datetime] = 
                 "secure_delete": None,
                 "pending_cleanup": None,
                 "vector_backend": None,
+                "ambiguity_resolver": empty_ambiguity_telemetry(),
                 "curator_recovery": None,
                 "embedder_cache": None,
             },
@@ -474,6 +487,7 @@ def collect_unified_diagnostics(
             "cache_stats": base.get("embedder_cache"),
         },
         "curator_recovery": rec_block,
+        "ambiguity_resolver": base.get("ambiguity_resolver") or empty_ambiguity_telemetry(),
         "native_memory_integration": {
             "mirror_enabled": bool(cfg_health["native_memory_mirror_enabled"]),
             "sdk_hook_supported": True,

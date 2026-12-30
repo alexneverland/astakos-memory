@@ -12,6 +12,14 @@ import re
 import time
 from typing import Any, Callable, ContextManager, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
+from .ambiguity_resolver import (
+    _AMBIGUITY_RESOLVER_SYSTEM_PROMPT,
+    AmbiguityProposal,
+    VerifiedResolverDecision,
+    build_ambiguity_resolver_prompt,
+    parse_and_verify_resolver_decisions,
+    select_competing_candidates_for_resolver,
+)
 from .authz import APPLICABLE_CHANNELS, AccessContext, VISIBILITIES
 from .hygiene import (
     RecalledMemoryItem,
@@ -435,11 +443,46 @@ def _classify_llm_exception(exc: Exception) -> str:
     return "provider_unavailable"
 
 
+def _extract_usage_tokens(response: Any) -> Optional[Dict[str, int]]:
+    """Extract normalized non-negative token counts from an LLM response when available."""
+    usage = getattr(response, "usage", None)
+    if usage is None and isinstance(response, Mapping):
+        usage = response.get("usage")
+    if usage is None:
+        return None
+
+    def _get_int(names: Tuple[str, ...]) -> Optional[int]:
+        for name in names:
+            val = usage.get(name) if isinstance(usage, Mapping) else getattr(usage, name, None)
+            if type(val) is bool or val is None:
+                continue
+            if isinstance(val, (int, float)) and math.isfinite(float(val)) and int(val) >= 0:
+                return int(val)
+        return None
+
+    prompt_toks = _get_int(("prompt_tokens", "input_tokens"))
+    completion_toks = _get_int(("completion_tokens", "output_tokens"))
+    total_toks = _get_int(("total_tokens",))
+    if prompt_toks is None and completion_toks is None and total_toks is None:
+        return None
+    out: Dict[str, int] = {}
+    if prompt_toks is not None:
+        out["prompt_tokens"] = prompt_toks
+    if completion_toks is not None:
+        out["completion_tokens"] = completion_toks
+    if total_toks is not None:
+        out["total_tokens"] = total_toks
+    elif prompt_toks is not None or completion_toks is not None:
+        out["total_tokens"] = (prompt_toks or 0) + (completion_toks or 0)
+    return out
+
+
 def invoke_hermes_aux_llm(
     system_prompt: str,
     user_prompt: str,
     *,
     config: Optional[CuratorConfig] = None,
+    max_tokens: int = 1200,
 ) -> Tuple[Optional[str], Dict[str, Any]]:
     """Invoke Hermes auxiliary runtime with fail-closed pre-egress provider verification.
 
@@ -521,13 +564,16 @@ def invoke_hermes_aux_llm(
                 try:
                     call_kwargs: Dict[str, Any] = {
                         "messages": messages,
-                        "max_tokens": 1200,
+                        "max_tokens": int(max_tokens),
                         "timeout": cfg.timeout_s,
                     }
                     if target_model:
                         call_kwargs["model"] = target_model
                     response = client.chat.completions.create(**call_kwargs)
                     meta["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+                    usage = _extract_usage_tokens(response)
+                    if usage is not None:
+                        meta["usage"] = usage
                     text = extract_content_or_reasoning(response)
                     if isinstance(text, str) and text.strip():
                         meta["outcome"] = "ok"
@@ -562,7 +608,7 @@ def invoke_hermes_aux_llm(
                 provider=req_prov or None,
                 model=req_model or None,
                 messages=messages,
-                max_tokens=1200,
+                max_tokens=int(max_tokens),
                 timeout=cfg.timeout_s,
                 route_info=route_info,
                 latency_info=latency_info,
@@ -571,6 +617,9 @@ def invoke_hermes_aux_llm(
             meta["provider"] = route_info.get("provider") or req_prov
             meta["model"] = route_info.get("model") or req_model
             meta["telemetry"] = latency_info
+            usage = _extract_usage_tokens(response)
+            if usage is not None:
+                meta["usage"] = usage
             text = extract_content_or_reasoning(response)
             if isinstance(text, str) and text.strip():
                 meta["outcome"] = "ok"
@@ -1193,6 +1242,25 @@ class AstakosCurator:
                 return None, {"outcome": _classify_llm_exception(exc), "provider": "custom", "model": "custom", "latency_ms": ms}
         return invoke_hermes_aux_llm(_CURATOR_SYSTEM_PROMPT, user_prompt, config=self.config)
 
+    def _call_ambiguity_resolver(self, resolver_prompt: str) -> Tuple[Optional[str], Dict[str, Any]]:
+        """Single-shot bounded resolver call reusing the exact configured curator provider/model."""
+        if self._custom_llm is not None:
+            t0 = time.perf_counter()
+            try:
+                raw = self._custom_llm(_AMBIGUITY_RESOLVER_SYSTEM_PROMPT, resolver_prompt)
+                ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                return raw, {"outcome": "ok" if raw is not None else "invalid_json", "provider": "custom", "model": "custom", "latency_ms": ms}
+            except Exception as exc:
+                ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                return None, {"outcome": _classify_llm_exception(exc), "provider": "custom", "model": "custom", "latency_ms": ms}
+        resolver_cfg = replace(self.config, max_retries=0)
+        return invoke_hermes_aux_llm(
+            _AMBIGUITY_RESOLVER_SYSTEM_PROMPT,
+            resolver_prompt,
+            config=resolver_cfg,
+            max_tokens=450,
+        )
+
     @staticmethod
     def _explicit_batch_header_scope(reference, user, titles):
         """Pre-validate optional '#N:' headers before any model call.
@@ -1352,7 +1420,7 @@ class AstakosCurator:
             raw_prev = ""
         if (user_had_private or any_steer_had_private) and not user_text.strip() and not steering_updates:
             self.store.record_curator_metric("skipped_private_turn", profile_id=eff_ctx.profile_id, provider="local", model="privacy")
-            return {"status": "skipped", "outcome": "private_excluded", "ops_applied": 0, "results": []}
+            return {"status": "skipped", "outcome": "private_excluded", "ops_applied": 0, "results": [], "llm_calls": 0, "additional_llm_calls": 0}
         if user_had_private or any_steer_had_private:
             # Never pass the main model's reply when user/steer held <private> text: it may echo private details.
             assistant_text = ""
@@ -1360,7 +1428,7 @@ class AstakosCurator:
         if (contains_secret(user_text) or contains_secret(assistant_text)
                 or any(contains_secret(text) for text in steering_updates)):
             self.store.record_curator_metric("blocked_secret", profile_id=eff_ctx.profile_id, provider="local", model="scrubber")
-            return {"status": "blocked_secret", "outcome": "blocked_secret", "ops_applied": 0, "results": []}
+            return {"status": "blocked_secret", "outcome": "blocked_secret", "ops_applied": 0, "results": [], "llm_calls": 0, "additional_llm_calls": 0}
 
         # Metadata-first synthetic Hermes notification check (before stripping/embeddings/LLM)
         has_valid_reminder_ref = reminder_reference is not None and not reminder_reference.unresolved
@@ -1386,7 +1454,7 @@ class AstakosCurator:
         if is_synthetic:
             if not has_verified_steering:
                 self.store.record_curator_metric("skipped_synthetic_turn", profile_id=eff_ctx.profile_id, provider="local", model="filter")
-                return {"status": "skipped", "outcome": synth_reason, "ops_applied": 0, "results": []}
+                return {"status": "skipped", "outcome": synth_reason, "ops_applied": 0, "results": [], "llm_calls": 0, "additional_llm_calls": 0}
             # Preserve only verified owner steering; exclude the synthetic notification itself.
             user_text = ""
 
@@ -1399,7 +1467,7 @@ class AstakosCurator:
         any_steer_had_injected = any(p[1] for p in steer_pairs)
         if (user_had_injected or any_steer_had_injected) and not cleaned_user.strip() and not any(s.strip() for s in cleaned_steers):
             self.store.record_curator_metric("skipped_injected_memory", profile_id=eff_ctx.profile_id, provider="local", model="filter")
-            return {"status": "skipped", "outcome": "injected_memory_only", "ops_applied": 0, "results": []}
+            return {"status": "skipped", "outcome": "injected_memory_only", "ops_applied": 0, "results": [], "llm_calls": 0, "additional_llm_calls": 0}
         user_text = cleaned_user
         assistant_text = cleaned_asst
         steering_updates = cleaned_steers
@@ -1512,7 +1580,7 @@ class AstakosCurator:
         if should_skip_curate(effective_user, assistant_text=assistant_text or raw_prev,
                               has_reminder_reference=has_any_reminder_ref):
             self.store.record_curator_metric("skipped", profile_id=eff_ctx.profile_id, provider="local", model="filter")
-            return {"status": "skipped", "outcome": "skipped", "ops_applied": 0, "results": []}
+            return {"status": "skipped", "outcome": "skipped", "ops_applied": 0, "results": [], "llm_calls": 0, "additional_llm_calls": 0}
 
         # Gather ONLY authorized active candidates for shortlist
         search_q = effective_user
@@ -1775,6 +1843,9 @@ class AstakosCurator:
 
         with network_window():
             raw, telemetry = self._call_judge(prompt)
+        llm_calls = 1
+        additional_llm_calls = 0
+        ambiguity_resolver_summary: Optional[Dict[str, Any]] = None
         if raw is None:
             outcome = telemetry.get("outcome") or "provider_unavailable"
             self.store.record_curator_metric(
@@ -1784,7 +1855,17 @@ class AstakosCurator:
                 model=str(telemetry.get("model") or ""),
                 latency_ms=float(telemetry.get("latency_ms") or 0.0),
             )
-            return {"status": "failed", "outcome": outcome, "ops_applied": 0, "results": []}
+            fail_out: Dict[str, Any] = {
+                "status": "failed",
+                "outcome": outcome,
+                "ops_applied": 0,
+                "results": [],
+                "llm_calls": llm_calls,
+                "additional_llm_calls": 0,
+            }
+            if isinstance(telemetry.get("usage"), dict):
+                fail_out["curator_usage"] = telemetry["usage"]
+            return fail_out
 
         ops, parse_err = _parse_ops_json(raw)
         if ops is None:
@@ -1795,7 +1876,17 @@ class AstakosCurator:
                 model=str(telemetry.get("model") or ""),
                 latency_ms=float(telemetry.get("latency_ms") or 0.0),
             )
-            return {"status": "failed", "outcome": parse_err or "invalid_json", "ops_applied": 0, "results": []}
+            inv_out: Dict[str, Any] = {
+                "status": "failed",
+                "outcome": parse_err or "invalid_json",
+                "ops_applied": 0,
+                "results": [],
+                "llm_calls": llm_calls,
+                "additional_llm_calls": 0,
+            }
+            if isinstance(telemetry.get("usage"), dict):
+                inv_out["curator_usage"] = telemetry["usage"]
+            return inv_out
 
         capped_ops = ops[: self.config.max_ops_per_turn]
         results: List[Optional[Dict[str, Any]]] = [None] * len(capped_ops)
@@ -1979,6 +2070,293 @@ class AstakosCurator:
                 if d_anchors:
                     turn_completion_dates[rid] = d_anchors
 
+        # Bounded pre-commit ambiguity escalation: inspect pending-completion UPDATE ops
+        # that pass all hard safety, schema, authorization, date, and privacy guards but
+        # hit deterministic lexical ambiguity. At most ONE focused resolver LLM call per
+        # eligible owner turn, strictly outside any DB write transaction.
+        resolved_by_orig_idx: Dict[int, Tuple[VerifiedResolverDecision, int, Dict[str, int]]] = {}
+        if (
+            referenced is None
+            and not episode_command
+            and not scheduling_handled
+            and not followup_handled
+            and eff_ctx.user_id
+            and eff_ctx.is_primary_context
+            and not eff_ctx.user_id.startswith("bot:")
+            and any(_is_pending_completion(op) for op in capped_ops)
+        ):
+            live_snapshot: Optional[List[Dict[str, Any]]] = None
+            escalated_proposals: List[AmbiguityProposal] = []
+            escalated_meta: Dict[int, Tuple[int, Dict[str, int]]] = {}
+            is_short_confirm = looks_like_short_confirmation(effective_user)
+            adv_ids_tuple = tuple(advisory_referenced.keys())
+            for orig_idx, raw_op in ordered_ops:
+                if orig_idx in pre_rejected or not _is_pending_completion(raw_op):
+                    continue
+                if isinstance(raw_op, dict) and payload_contains_private_marker(raw_op):
+                    continue
+                raw_rid = raw_op.get("replaces_id") if isinstance(raw_op, dict) else None
+                target_hint = candidate_by_id.get(raw_rid.strip()) if isinstance(raw_rid, str) else None
+                pre_op, pre_err = validate_curator_op(
+                    raw_op,
+                    allowed_ids=allowed_ids,
+                    user_text=user_text,
+                    allow_forget=allow_forget,
+                    existing_sv=target_hint.get("structured_value") if isinstance(target_hint, dict) else None,
+                )
+                if pre_op is None or pre_err:
+                    continue
+                if _is_learned_lesson(raw_op) or (isinstance(target_hint, dict) and _is_learned_lesson(target_hint)):
+                    continue
+                if has_document(pre_op.get("structured_value")) or document_slot_reserved(pre_op.get("slot_key")):
+                    continue
+                if not isinstance(target_hint, dict) or has_document(target_hint.get("structured_value")):
+                    continue
+                if _is_relationship_enrichment_op(raw_op, pre_op, target_hint, referenced=referenced, lesson=False):
+                    continue
+                tracked_hint = project_followup_for_shortlist(target_hint.get("structured_value"))
+                patch_hint = project_followup_for_shortlist(pre_op.get("structured_value"))
+                if (
+                    not tracked_hint or not tracked_hint.get("episode_key")
+                    or target_hint.get("verification_state") != "user_confirmed"
+                    or target_hint.get("owner_user_id") != eff_ctx.user_id
+                    or pre_op.get("verification_state") != "user_confirmed"
+                    or not patch_hint
+                    or patch_hint.get("category") != tracked_hint["category"]
+                    or patch_hint.get("episode_key", tracked_hint["episode_key"]) != tracked_hint["episode_key"]
+                    or pre_op.get("memory_type") != "fact"
+                    or pre_op.get("relation_type")
+                    or canonical_status(patch_hint.get("status")) not in FOLLOWUP_RESOLVED
+                ):
+                    continue
+                if (tracked_hint.get("category") == "outcome_checkin" or patch_hint.get("category") == "outcome_checkin") and (
+                    target_hint.get("visibility") != "user_private"
+                    or (pre_op.get("visibility") or pre_op.get("scope")) not in {None, "user_private"}
+                ):
+                    continue
+                if live_snapshot is None:
+                    live_snapshot = self.store.list_active_pending_followups(
+                        eff_ctx, now=now, limit=None, include_acknowledged=True,
+                    )
+                combined_map: Dict[str, Dict[str, Any]] = {f["id"]: f for f in turn_pending}
+                for pf in live_snapshot:
+                    combined_map[pf["id"]] = pf
+                live_target = next((f for f in live_snapshot if f.get("id") == target_hint.get("id")), None)
+                if live_target is None or int(live_target.get("revision") or 1) != int(target_hint.get("revision") or 1):
+                    continue
+                live_target_id = str(live_target.get("id") or "")
+                has_sib = any(
+                    cid != live_target_id and _is_close_sibling(live_target, pf, date_order=store_date_order)
+                    for cid, pf in combined_map.items()
+                )
+                pre_span = (op_spans.get(orig_idx) or (None, None))[0]
+                pre_peer_ids = tuple(sorted(peer_resolved_by_idx.get(orig_idx, ())))
+                pre_peer_dates: Set[CalendarDate] = set().union(
+                    *(dates for rid_k, dates in turn_completion_dates.items() if rid_k != live_target_id)
+                ) if len(turn_completion_dates) > 1 else set()
+                if pre_span is not None and _has_conflicting_date(
+                    live_target, pre_span, now=now, date_order=store_date_order, has_competing_sibling=has_sib,
+                ):
+                    continue
+                if _has_conflicting_date(
+                    live_target, effective_user, now=now, date_order=store_date_order, has_competing_sibling=has_sib,
+                ):
+                    owner_mentions = _text_calendar_date_mentions(effective_user, date_order=store_date_order)
+                    allowed_dates = (
+                        pre_peer_dates
+                        | _episode_date_anchors(live_target, date_order=store_date_order)
+                        | _reference_dates(now)
+                    )
+                    if not (owner_mentions and all(_date_sets_intersect(m, allowed_dates) for m in owner_mentions)):
+                        continue
+                ev_pre = pre_span or effective_user
+                comp = competing_pending_followups(
+                    live_target,
+                    list(combined_map.values()),
+                    owner_text=ev_pre,
+                    full_owner_text=effective_user,
+                    peer_resolved_ids=pre_peer_ids,
+                    now=now,
+                    date_order=store_date_order,
+                )
+                if len(comp) < 2:
+                    continue
+                if len(adv_ids_tuple) == 1 and live_target_id == adv_ids_tuple[0]:
+                    owner_toks = _followup_mod._owner_identifying_tokens(effective_user, date_order=store_date_order)
+                    target_toks = _followup_mod._episode_identifying_tokens(live_target, date_order=store_date_order)
+                    hits_other = any(
+                        str(f.get("id") or "") != adv_ids_tuple[0]
+                        and bool(owner_toks & (_followup_mod._episode_identifying_tokens(f, date_order=store_date_order) - target_toks))
+                        for f in comp
+                    )
+                    if not hits_other:
+                        continue
+                if is_short_confirm or len(folded_tokens(effective_user)) <= 3:
+                    owner_toks = _followup_mod._owner_identifying_tokens(effective_user, date_order=store_date_order)
+                    target_toks = _followup_mod._episode_identifying_tokens(live_target, date_order=store_date_order)
+                    if not (owner_toks & target_toks):
+                        continue
+                struct_comp = competing_pending_followups(
+                    live_target,
+                    list(combined_map.values()),
+                    owner_text=None,
+                    now=now,
+                    date_order=store_date_order,
+                )
+                merged_comp_by_id: Dict[str, Dict[str, Any]] = {str(f["id"]): f for f in comp if f.get("id")}
+                for sf in struct_comp:
+                    sf_id = str(sf.get("id") or "")
+                    if sf_id and sf_id not in merged_comp_by_id:
+                        merged_comp_by_id[sf_id] = sf
+                merged_comp = list(merged_comp_by_id.values())
+                selected_cands, cands_truncated = select_competing_candidates_for_resolver(
+                    live_target, merged_comp, date_order=store_date_order,
+                )
+                if cands_truncated:
+                    # Fail closed when close/structural competitors exceed the bounded resolver cap.
+                    continue
+                cand_revs = {str(f["id"]): int(f.get("revision") or 1) for f in merged_comp}
+                p_idx = len(escalated_proposals)
+                escalated_proposals.append(AmbiguityProposal(
+                    orig_idx=orig_idx,
+                    proposal_index=p_idx,
+                    proposed_target_id=live_target_id,
+                    target_revision=int(live_target.get("revision") or 1),
+                    target_fact=dict(live_target),
+                    proposed_status=str(canonical_status(patch_hint.get("status")) or ""),
+                    proposed_content=str(pre_op.get("content") or ""),
+                    proposed_evidence_span=pre_span,
+                    competing_facts=selected_cands,
+                    authorized_candidate_ids=frozenset(str(f["id"]) for f in selected_cands),
+                    candidate_revisions=cand_revs,
+                    has_close_sibling=has_sib,
+                    peer_dates=frozenset(pre_peer_dates),
+                ))
+                escalated_meta[orig_idx] = (int(live_target.get("revision") or 1), cand_revs)
+
+            if escalated_proposals:
+                adv_msgs_for_res = (
+                    tuple(
+                        strip_private_blocks(m)[0]
+                        for m in (reminder_reference.member_texts or (reminder_reference.message,))
+                        if m and m.strip()
+                    )
+                    if (advisory_referenced and reminder_reference is not None)
+                    else ()
+                )
+                resolver_prompt, block_reason = build_ambiguity_resolver_prompt(
+                    escalated_proposals,
+                    safe_user=safe_user,
+                    steering_updates=tuple(
+                        redact_secrets(sanitize_for_curator_fence(u))[: self.config.max_user_chars]
+                        for u in steering_updates
+                    ),
+                    advisory_reminder_texts=adv_msgs_for_res,
+                    now_iso=now_iso,
+                    date_order=store_date_order,
+                )
+                if block_reason:
+                    self.store.record_ambiguity_resolver_metric(
+                        outcome="failed",
+                        detail=block_reason,
+                        provider="local",
+                        model="scrubber",
+                        latency_ms=0.0,
+                        additional_llm_calls=0,
+                    )
+                    ambiguity_resolver_summary = {
+                        "invoked": True,
+                        "outcome": "failed",
+                        "detail": block_reason,
+                        "provider": "local",
+                        "model": "scrubber",
+                        "latency_ms": 0.0,
+                        "additional_llm_calls": 0,
+                        "proposals": len(escalated_proposals),
+                        "resolved_count": 0,
+                        "abstained_count": 0,
+                        "failed_count": len(escalated_proposals),
+                    }
+                else:
+                    with network_window():
+                        resolver_raw, resolver_meta = self._call_ambiguity_resolver(resolver_prompt)
+                    llm_calls += 1
+                    additional_llm_calls = 1
+                    r_prov = str(resolver_meta.get("provider") or "")
+                    r_mod = str(resolver_meta.get("model") or "")
+                    r_lat = float(resolver_meta.get("latency_ms") or 0.0)
+                    r_usage = resolver_meta.get("usage") if isinstance(resolver_meta.get("usage"), dict) else None
+                    if resolver_raw is None:
+                        r_detail = str(resolver_meta.get("outcome") or "provider_unavailable")
+                        r_outcome = "failed"
+                        res_count = 0
+                        abs_count = 0
+                        fail_count = len(escalated_proposals)
+                    else:
+                        verified_map, r_parse_err = parse_and_verify_resolver_decisions(
+                            resolver_raw,
+                            escalated_proposals,
+                            owner_span_sources=owner_span_sources,
+                            effective_user=effective_user,
+                            now=now,
+                            date_order=store_date_order,
+                        )
+                        if r_parse_err:
+                            r_outcome = "failed"
+                            r_detail = r_parse_err
+                            res_count = 0
+                            abs_count = 0
+                            fail_count = len(escalated_proposals)
+                        else:
+                            res_count = 0
+                            abs_count = 0
+                            fail_count = 0
+                            first_fail_detail = ""
+                            for dec in verified_map.values():
+                                if dec.decision == "resolved":
+                                    res_count += 1
+                                    exp_rev, snap_revs = escalated_meta[dec.orig_idx]
+                                    resolved_by_orig_idx[dec.orig_idx] = (dec, exp_rev, snap_revs)
+                                elif dec.decision == "abstained":
+                                    abs_count += 1
+                                else:
+                                    fail_count += 1
+                                    if not first_fail_detail:
+                                        first_fail_detail = dec.detail
+                            if res_count > 0:
+                                r_outcome = "resolved"
+                                r_detail = "resolved" if (abs_count == 0 and fail_count == 0) else "partial_resolved"
+                            elif abs_count == len(escalated_proposals):
+                                r_outcome = "abstained"
+                                r_detail = "abstained"
+                            else:
+                                r_outcome = "failed"
+                                r_detail = first_fail_detail or "resolver_failed"
+                    self.store.record_ambiguity_resolver_metric(
+                        outcome=r_outcome,
+                        detail=r_detail,
+                        provider=r_prov,
+                        model=r_mod,
+                        latency_ms=r_lat,
+                        usage=r_usage,
+                        additional_llm_calls=1,
+                    )
+                    ambiguity_resolver_summary = {
+                        "invoked": True,
+                        "outcome": r_outcome,
+                        "detail": r_detail,
+                        "provider": r_prov,
+                        "model": r_mod,
+                        "latency_ms": r_lat,
+                        "additional_llm_calls": 1,
+                        "proposals": len(escalated_proposals),
+                        "resolved_count": res_count,
+                        "abstained_count": abs_count,
+                        "failed_count": fail_count,
+                    }
+                    if r_usage is not None:
+                        ambiguity_resolver_summary["usage"] = r_usage
+
         for orig_idx, raw_op in ordered_ops:
             if orig_idx in pre_rejected:
                 rej_reason = pre_rejected[orig_idx]
@@ -2117,6 +2495,7 @@ class AstakosCurator:
                         _turn_added_ids: Set[str] = turn_added_ids,
                         _now: Optional[datetime] = now,
                         _date_order: Optional[str] = store_date_order,
+                        _resolved_entry: Optional[Tuple[VerifiedResolverDecision, int, Dict[str, int]]] = resolved_by_orig_idx.get(orig_idx),
                     ) -> Optional[Dict[str, Any]]:
                         combined_by_id: Dict[str, Dict[str, Any]] = {f["id"]: f for f in _turn_pending}
                         for pf in live_pending:
@@ -2127,9 +2506,18 @@ class AstakosCurator:
                             and _is_close_sibling(live_target, pf, date_order=_date_order)
                             for cid, pf in combined_by_id.items()
                         )
-                        ev_text = _span_text or _owner_text
+                        ev_text = (
+                            _resolved_entry[0].evidence_span
+                            if (_resolved_entry is not None and _resolved_entry[0].evidence_span)
+                            else (_span_text or _owner_text)
+                        )
                         if _span_text is not None and _has_conflicting_date(
                             live_target, _span_text, now=_now, date_order=_date_order,
+                            has_competing_sibling=has_sibling,
+                        ):
+                            return {"reason": "conflicting_completion_date"}
+                        if _resolved_entry is not None and _resolved_entry[0].evidence_span and _has_conflicting_date(
+                            live_target, _resolved_entry[0].evidence_span, now=_now, date_order=_date_order,
                             has_competing_sibling=has_sibling,
                         ):
                             return {"reason": "conflicting_completion_date"}
@@ -2148,6 +2536,10 @@ class AstakosCurator:
                                 and all(_date_sets_intersect(m, allowed_dates) for m in owner_mentions)
                             ):
                                 return {"reason": "conflicting_completion_date"}
+                        if _resolved_entry is not None:
+                            r_dec, r_exp_rev, r_snap_revs = _resolved_entry
+                            if live_target_id != r_dec.target_id or int(live_target.get("revision") or 1) != r_exp_rev:
+                                return {"reason": "stale_revision"}
                         competing = competing_pending_followups(
                             live_target,
                             list(combined_by_id.values()),
@@ -2157,6 +2549,13 @@ class AstakosCurator:
                             now=_now,
                             date_order=_date_order,
                         )
+                        if len(competing) >= 2 and _resolved_entry is not None:
+                            _, _, r_snap_revs = _resolved_entry
+                            for cf in competing:
+                                cid = str(cf.get("id") or "")
+                                if cid not in r_snap_revs or int(cf.get("revision") or 1) != r_snap_revs[cid]:
+                                    return {"reason": "stale_revision"}
+                            return None
                         if len(competing) >= 2 and len(_adv_ids) == 1 and live_target.get("id") == _adv_ids[0]:
                             # A single verified recent reminder provides conversational context for a
                             # brief confirmation ("Yes"/"Done"), provided owner text does not hit a
@@ -2543,8 +2942,13 @@ class AstakosCurator:
                             bound_resolved_committed = True
                 elif st == "unchanged":
                     dup_count += 1
-                elif res.get("reason") in {"stale_revision", "stale_slot_target"}:
+                elif (
+                    res.get("reason") in {"stale_revision", "stale_slot_target"}
+                    or (orig_idx in resolved_by_orig_idx and str(res.get("reason") or "").startswith("target_not_active"))
+                ):
                     had_stale = True
+                    if orig_idx in resolved_by_orig_idx and ambiguity_resolver_summary is not None:
+                        ambiguity_resolver_summary["commit_stale"] = True
                 elif "denied" in str(res.get("reason")) or "unauthorized" in str(res.get("reason")):
                     had_auth_reject = True
                 elif st == "rejected":
@@ -2747,7 +3151,13 @@ class AstakosCurator:
             "outcome": outcome,
             "ops_applied": wrote_count,
             "results": final_results,
+            "llm_calls": llm_calls,
+            "additional_llm_calls": additional_llm_calls,
         }
+        if isinstance(telemetry.get("usage"), dict):
+            out["curator_usage"] = telemetry["usage"]
+        if ambiguity_resolver_summary is not None:
+            out["ambiguity_resolver"] = ambiguity_resolver_summary
         if unique_reasons:
             out["rejection_reasons"] = unique_reasons
         return out
