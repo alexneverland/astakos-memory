@@ -2,6 +2,29 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-rc.18] - 2026-12-30
+
+Bounded, provider-neutral second-stage LLM ambiguity resolution for pending follow-ups (PR #69, merged at `bead1dc`), paired with Follow-up Bridge `v0.1.0-rc.8` (schema v6, unchanged) and Memory Explorer `v1.0.0-rc.3` (unchanged). Schema v3 unchanged; zero new dependencies.
+
+- **Bounded ambiguity resolver (`astakos_memory/ambiguity_resolver.py`, `astakos_memory/curator.py`)**:
+  - Preserves the single-call Curator path (`0` extra LLM calls) for routine chat, `NOOP`, ordinary `ADD`, unambiguous follow-ups, bare zero-overlap replies (`<= 3` tokens or short confirmations), strict native swipe-replies, and all hard safety rejections (`conflicting_completion_date`, authorization, bot turns, stale revisions, secrets, `<private>`).
+  - Escalates at most once per eligible owner turn (`max_retries=0`, `max_tokens=450`, batched across all escalated proposals), reusing the exact configured Curator provider, model, and `allow_fallback` setting strictly outside any SQLite write transaction (`network_window()`).
+  - Language-agnostic and domain-neutral (no hardcoded model names, object rules, or verb lists). Sends only owner-authored text, optional advisory reminder texts, and compact redacted summaries of the proposed resolution and authorized competing candidates (Tier 1 target → Tier 2 close siblings → Tier 3 same-entity/topic structural competitors; fails closed with `0` extra calls if relevant competitors exceed the cap of `8`).
+  - Enforces strict unique JSON output (`resolve`/`abstain`), exact authorized target match, verbatim substantive owner `evidence_span`, non-conflicting dates, and disjoint targets/spans across multi-proposal turns. Snapshots merged lexical + structural competitor revisions and revalidates target and competitor revisions at commit time, failing closed (`stale_revision` / `target_not_active:*` / `StaleCuratorResponse`, zero partial writes) on concurrent changes.
+- **Zero-PII telemetry & installer (`astakos_memory/store.py`, `astakos_memory/diagnostics.py`, `scripts/install_plugin.py`)**:
+  - Persists aggregate counters in `schema_meta['ambiguity_resolver_telemetry_json']` via `stats_only` writes (invocations, `resolved`/`abstained`/`failed` outcomes, safe detail codes, provider/model, latency, measured token usage, and extra calls per turn). Exposed in `get_diagnostics()` and live/standalone `collect_unified_diagnostics()`.
+  - Added `ambiguity_resolver.py` to `scripts/install_plugin.py` (`PLUGIN_FILES`, `23` installed files).
+- **Intentional boundary & measured overhead**:
+  - Extraction misses where the primary Curator emits only `ADD` or `NOOP` (without a pending-completion `UPDATE`) intentionally stay at `0` additional LLM calls to avoid paying a second model call on routine `ADD`/`NOOP` turns.
+  - Isolated synthetic live-LLM evaluation (`openai-codex` / `gpt-6.2-sol`, `allow_fallback=False`, local cached MPNet): `0` extra calls / tokens on clear follow-ups, genuine `NOOP`s, and routine chat; `+1` call (`~881–1,023` total tokens: `800–935` prompt + `71–88` completion; `~2.45–2.84 s` latency) only when an eligible ambiguous `UPDATE` escalates.
+- **Verification (Hermes Python `3.14.9`, full integration env vars)**:
+  - Complete Memory suite (`HERMES_WORKSPACE`, `ASTAKOS_BRIDGE_REPO`, `ASTAKOS_EXPLORER_REPO`, `BRIDGE_TEST_HERMES=1`, `ASTAKOS_REQUIRE_PAIRED_MEMORY=1`): `626` ran (`625` passed, `0` failed, `0` errors, `1` skipped: POSIX-only `test_markdown_export.py::test_posix_permission_fail_closed` on Windows).
+  - Paired Bridge `v0.1.0-rc.8` (`074ce7c`) suite: `311/311` passed (`0` skipped).
+  - Explorer `v1.0.0-rc.3` compatibility suite: `38/38` Python (`0` skipped, `54.7ms` perf) + `1/1` Node JS (`v24.13.0`, `81.3ms`).
+  - Isolated plugin install (`23/23` files) and synthetic namespace import verified (`register` callable, `ambiguity_resolver` loaded).
+  - Hermes `plugins_install_scan.scan_plugin`: `verdict=safe` (`5` pre-existing baseline findings, `0` new).
+  - GitHub CI `3/3` green on PR #69 (`d9e5cae`); Codex review thread `#5100746357` resolved after aligning `AGENTS.md`.
+
 ## [0.2.0-rc.17] - 2026-12-30
 
 Crowded-context follow-up resolution fix (PR #67, merged at `1ad7f43`), paired with Follow-up Bridge `v0.1.0-rc.8` (schema v6, unchanged) and Memory Explorer `v1.0.0-rc.3` (unchanged). Schema v3 unchanged; zero new dependencies; zero extra runtime LLM calls.
