@@ -4943,6 +4943,242 @@ class AstakosStore:
 
         return self._write_tx("resolve_archived_followup", _tx)
 
+    def supersede_duplicate_followup(
+        self,
+        winner_id: str,
+        winner_expected_revision: int,
+        loser_id: str,
+        loser_expected_revision: int,
+        *,
+        ctx: AccessContext,
+        explicit_owner_confirmed: bool = False,
+        independent_identity_proof: Optional[Mapping[str, Any]] = None,
+        bridge_state: Optional[Mapping[str, Any]] = None,
+        reason: str = "duplicate_episode_supersede",
+        source: str = "lifecycle_review",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Purpose-built safe supersession primitive for duplicate ``followup_v1`` episodes.
+
+        Does NOT weaken generic ``merge_facts()``. Rejects bare unconfirmed LLM-only calls,
+        conflicting terminal outcomes or agent execution results, cross-scope pairs, and
+        stale revisions. Preserves provenance, relationships, non-conflicting metadata,
+        owner suppression, and BOTH episode keys inside ``dedup_lineage_episode_keys``.
+        """
+        if not ctx.user_id:
+            return {"status": "rejected", "reason": "owner_required"}
+        if not winner_id or not loser_id or winner_id == loser_id:
+            return {"status": "rejected", "reason": "invalid_duplicate_pair"}
+        if (
+            type(winner_expected_revision) is not int or winner_expected_revision < 1
+            or type(loser_expected_revision) is not int or loser_expected_revision < 1
+        ):
+            return {"status": "rejected", "reason": "invalid_expected_revision"}
+        has_valid_proof = False
+        if isinstance(independent_identity_proof, Mapping):
+            proof_kind = str(independent_identity_proof.get("kind") or "")
+            if proof_kind == "same_category_episode_key" and independent_identity_proof.get("verified") is True:
+                has_valid_proof = True
+            elif proof_kind == "same_session_title_date" and independent_identity_proof.get("verified") is True:
+                has_valid_proof = True
+        if not (explicit_owner_confirmed is True or has_valid_proof):
+            return {"status": "rejected", "reason": "requires_owner_confirmation_or_identity_proof"}
+
+        clean_reason = str(reason or "duplicate_episode_supersede").strip().lower()[:64]
+        if not re.fullmatch(r"[a-z0-9_]{1,64}", clean_reason):
+            clean_reason = "duplicate_episode_supersede"
+        now_iso = _utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            w_row = conn.execute("SELECT * FROM facts WHERE id = ?", (winner_id,)).fetchone()
+            l_row = conn.execute("SELECT * FROM facts WHERE id = ?", (loser_id,)).fetchone()
+            if w_row is None or l_row is None:
+                return {"status": "rejected", "reason": "missing_source_fact"}
+            winner = self._row_to_dict(w_row)
+            loser = self._row_to_dict(l_row)
+
+            for label, fact, exp_rev in (
+                ("winner", winner, winner_expected_revision),
+                ("loser", loser, loser_expected_revision),
+            ):
+                ok, auth_reason = can_mutate_target(ctx, fact)
+                if not ok:
+                    return {"status": "rejected", "reason": f"{label}_{auth_reason}"}
+                if str(fact.get("status")) != "active":
+                    return {"status": "rejected", "reason": f"{label}_not_active:{fact.get('status')}"}
+                if int(fact.get("revision") or 1) != exp_rev:
+                    return {"status": "rejected", "reason": "stale_revision"}
+                if not is_tracked_followup_fact(
+                    fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value")
+                ):
+                    return {"status": "rejected", "reason": f"{label}_not_tracked_followup"}
+
+            # Exact scope match required.
+            w_vis = normalize_visibility(winner.get("visibility"), winner.get("scope"))
+            l_vis = normalize_visibility(loser.get("visibility"), loser.get("scope"))
+            if (
+                winner["profile_id"] != loser["profile_id"]
+                or str(winner.get("owner_user_id") or "") != str(loser.get("owner_user_id") or "")
+                or w_vis != l_vis
+                or (winner.get("applicable_channel") or None) != (loser.get("applicable_channel") or None)
+            ):
+                return {"status": "rejected", "reason": "scope_mismatch"}
+
+            w_sv = dict(winner.get("structured_value") or {})
+            l_sv = dict(loser.get("structured_value") or {})
+            w_fv = dict(w_sv.get("followup_v1") or {})
+            l_fv = dict(l_sv.get("followup_v1") or {})
+
+            # Validate independent identity proof against actual DB records (never trust caller flag blindly).
+            if not explicit_owner_confirmed:
+                pk = str((independent_identity_proof or {}).get("kind") or "")
+                if pk == "same_category_episode_key":
+                    if not (
+                        w_fv.get("category") and w_fv.get("category") == l_fv.get("category")
+                        and w_fv.get("episode_key") and w_fv.get("episode_key") == l_fv.get("episode_key")
+                    ):
+                        return {"status": "rejected", "reason": "identity_proof_mismatch"}
+                elif pk == "same_session_title_date":
+                    same_sess = bool(winner.get("session_id") and winner.get("session_id") == loser.get("session_id"))
+                    w_title = fold_greek(str(w_fv.get("notification_title") or ""))
+                    l_title = fold_greek(str(l_fv.get("notification_title") or ""))
+                    w_date = str(w_fv.get("start_at") or w_fv.get("due_at") or w_fv.get("check_at") or "")[:10]
+                    l_date = str(l_fv.get("start_at") or l_fv.get("due_at") or l_fv.get("check_at") or "")[:10]
+                    if not (same_sess and w_title and w_title == l_title and w_date and w_date == l_date):
+                        return {"status": "rejected", "reason": "identity_proof_mismatch"}
+
+            # Responsibility compatibility.
+            w_resp = get_followup_responsibility(w_sv)
+            l_resp = get_followup_responsibility(l_sv)
+            if (w_resp == "agent") != (l_resp == "agent"):
+                return {"status": "rejected", "reason": "responsibility_mismatch"}
+
+            # Reject conflicting terminal outcomes!
+            w_st = canonical_status(w_fv.get("status", w_fv.get("state")))
+            l_st = canonical_status(l_fv.get("status", l_fv.get("state")))
+            w_term = "completed" if w_st in FOLLOWUP_COMPLETED else ("cancelled" if w_st in FOLLOWUP_CANCELLED else "")
+            l_term = "completed" if l_st in FOLLOWUP_COMPLETED else ("cancelled" if l_st in FOLLOWUP_CANCELLED else "")
+            if w_term and l_term and w_term != l_term:
+                return {"status": "rejected", "reason": "conflicting_terminal_outcomes"}
+            if l_term and not w_term:
+                return {"status": "rejected", "reason": "cannot_supersede_resolved_with_unresolved"}
+
+            # Reject conflicting agent execution results!
+            w_ae = w_fv.get("agent_execution") if isinstance(w_fv.get("agent_execution"), dict) else {}
+            l_ae = l_fv.get("agent_execution") if isinstance(l_fv.get("agent_execution"), dict) else {}
+            if (
+                w_ae.get("status")
+                and l_ae.get("status")
+                and w_ae["status"] != l_ae["status"]
+                and {w_ae["status"], l_ae["status"]} & {"completed", "failed", "cancelled"}
+            ):
+                return {"status": "rejected", "reason": "conflicting_agent_execution_outcomes"}
+
+            # Preserve BOTH episode keys and any prior lineage keys.
+            lineage_eps: List[str] = []
+            for src_fv in (w_fv, l_fv):
+                for raw_ep in list(src_fv.get("dedup_lineage_episode_keys") or []) + [src_fv.get("episode_key")]:
+                    ep_val = str(raw_ep or "").strip()
+                    if ep_val and ep_val not in lineage_eps and len(lineage_eps) < 8:
+                        lineage_eps.append(ep_val)
+
+            # Preserve notification suppression if EITHER fact or Bridge state was suppressed.
+            b_sup = bool(
+                isinstance(bridge_state, Mapping)
+                and (bridge_state.get("winner_suppressed") or bridge_state.get("loser_suppressed"))
+            )
+            eff_suppressed = (
+                is_notification_suppressed_followup(w_sv)
+                or is_notification_suppressed_followup(l_sv)
+                or b_sup
+            )
+
+            # Preserve non-conflicting richer metadata from loser onto winner!
+            enriched_fv = dict(w_fv)
+            changed_winner = False
+            if lineage_eps and enriched_fv.get("dedup_lineage_episode_keys") != lineage_eps:
+                enriched_fv["dedup_lineage_episode_keys"] = lineage_eps
+                changed_winner = True
+            if eff_suppressed and enriched_fv.get("notification_suppressed") is not True:
+                enriched_fv["notification_suppressed"] = True
+                changed_winner = True
+            for opt_key in ("responsibility", "notification_title", "notification_question", "start_at", "end_at", "due_at", "deadline", "check_at", "recheck_at", "eta"):
+                if opt_key not in enriched_fv and l_fv.get(opt_key) is not None:
+                    enriched_fv[opt_key] = l_fv[opt_key]
+                    changed_winner = True
+            eff_entity = str(winner.get("entity") or "").strip() or str(loser.get("entity") or "").strip()
+            if eff_entity != str(winner.get("entity") or "").strip():
+                changed_winner = True
+            eff_merged_from = list(dict.fromkeys([
+                *(str(x) for x in (winner.get("merged_from") or []) if x),
+                *(str(x) for x in (loser.get("merged_from") or []) if x),
+                loser_id,
+            ]))
+
+            # Inherit active relationships from loser without dropping winner's relationships.
+            loser_rels = conn.execute(
+                "SELECT * FROM entity_relationships WHERE source_fact_id = ? AND status = 'active'",
+                (loser_id,),
+            ).fetchall()
+            if loser_rels:
+                changed_winner = True
+
+            # Record canonical winner update cleanly (keeping winner_id when possible to preserve Bridge bindings!).
+            new_sv = dict(w_sv)
+            new_sv["followup_v1"] = enriched_fv
+            new_winner_rev = int(winner.get("revision") or 1)
+            if changed_winner or eff_merged_from != list(winner.get("merged_from") or []):
+                new_winner_rev += 1
+                conn.execute(
+                    "UPDATE facts SET entity = ?, entity_id = ?, structured_value_json = ?, "
+                    "merged_from_json = ?, revision = ?, updated_at = ? WHERE id = ?",
+                    (
+                        eff_entity, canonical_entity_id(eff_entity),
+                        json.dumps(new_sv, ensure_ascii=False),
+                        json.dumps(eff_merged_from), new_winner_rev, now_iso, winner_id,
+                    ),
+                )
+            for rr in loser_rels:
+                # Re-point non-conflicting active relationship edges to canonical winner_id.
+                dup_edge = conn.execute(
+                    "SELECT 1 FROM entity_relationships WHERE source_fact_id = ? AND subject_entity_id = ? "
+                    "AND predicate = ? AND object_entity_id = ? AND status = 'active' LIMIT 1",
+                    (winner_id, rr["subject_entity_id"], rr["predicate"], rr["object_entity_id"]),
+                ).fetchone()
+                if dup_edge is None:
+                    conn.execute(
+                        "UPDATE entity_relationships SET source_fact_id = ?, updated_at = ? WHERE id = ?",
+                        (winner_id, now_iso, rr["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE entity_relationships SET status = 'superseded', valid_until = COALESCE(valid_until, ?), updated_at = ? WHERE id = ?",
+                        (now_iso, now_iso, rr["id"]),
+                    )
+
+            conn.execute(
+                "UPDATE facts SET status = 'superseded', superseded_by = ?, superseded_by_ids_json = ?, updated_at = ? WHERE id = ?",
+                (winner_id, json.dumps([winner_id]), now_iso, loser_id),
+            )
+            conn.execute("DELETE FROM followup_lifecycle_reviews WHERE fact_id = ?", (loser_id,))
+            self._log(
+                conn, "DEDUP_SUPERSEDE",
+                profile_id=ctx.profile_id, session_id=ctx.session_id,
+                target_id=loser_id, slot_key=loser.get("slot_key") or None,
+                reason=f"{clean_reason}|winner={winner_id}",
+                source=source, ts=now_iso,
+            )
+            return {
+                "status": "superseded",
+                "winner_id": winner_id,
+                "winner_revision": new_winner_rev,
+                "loser_id": loser_id,
+                "notification_suppressed": eff_suppressed,
+                "lineage_episode_keys": lineage_eps,
+            }
+
+        return self._write_tx("supersede_duplicate_followup", _tx)
+
     def archive_stale_facts(
         self,
         *,
