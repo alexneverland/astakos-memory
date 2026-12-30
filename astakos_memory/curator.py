@@ -28,10 +28,14 @@ from .recovery import is_delayed_followup_overdue
 from . import followup as _followup_mod
 from .followup import (
     FOLLOWUP_RESOLVED,
+    CalendarDate,
     canonical_status,
     competing_pending_followups,
+    _date_set_covered,
     _episode_date_anchors,
     _has_conflicting_date,
+    _is_close_sibling,
+    _reference_dates,
     _text_calendar_dates,
     format_clarification_alternatives,
     is_pending_tracked_followup,
@@ -108,7 +112,7 @@ Actions:
 - "FORGET": ONLY explicit user forget/delete ("replaces_id").
 - "FEEDBACK": Explicit owner only ("replaces_id", "feedback_kind": "helpful|irrelevant|outdated|incorrect", opt "content"); silence is "NOOP".
 
-Allowed keys (no "fact","origin_channel","id","revision","reason"): action (req), content, replaces_id, source_ids, replacement_facts, slot_key, entity, aliases, attribute, domain, structured_value, memory_type, visibility, applicable_channel, importance, confidence, verification_state, valid_until, relation_type, state_markers, relationships, lesson_evidence, feedback_kind.
+Allowed keys (no "fact","origin_channel","id","revision","reason"): action (req), content, replaces_id, source_ids, replacement_facts, slot_key, entity, aliases, attribute, domain, structured_value, memory_type, visibility, applicable_channel, importance, confidence, verification_state, valid_until, relation_type, state_markers, relationships, lesson_evidence, evidence_span, feedback_kind.
 
 Rules:
 - One self-contained statement per ADD/UPDATE/MERGE/replacement; never mix dated event with hypothetical outcome. On multi-item SPLIT_UPDATE, assign each parent "structured_value" key to one replacement.
@@ -124,7 +128,7 @@ Rules:
 - Eligible ADD and UPDATE MUST include "structured_value.followup_v1" alongside other structured fields for an owner-confirmed pending item (reply, job_application, confirmation, delivery, repair, deadline, appointment, commitment, task, dependency, administrative, recheck) or confirmed close/reschedule:
   {"category":"...","status":"pending|waiting|waiting_for_reply|submitted|in_transit|scheduled|committed|blocked|in_progress|completed|delivered|confirmed|cancelled"}
   "check_at": recheck; "eta": expected; "due_at": hard deadline, never an ETA; "start_at": event; "end_at": stated end. Keep ALL stated anchors in one envelope. Offset ISO for exact times, date for day-only; omit unknowns or null obsolete times on UPDATE. Appointment: confirmed attendance; requires_preparation true only if needed. Keep short ASCII "episode_key"; on close, UPDATE resolved status, same category/episode_key, omit old times.
-  "acknowledged": true ONLY when owner confirms an event/commitment started/underway (not finished): UPDATE "status":"in_progress","acknowledged":true, same category/episode_key, add "end_at" if stated. Reserve "completed" for finished items.
+  "acknowledged": true ONLY when owner confirms an event/commitment started/underway (not finished): UPDATE "status":"in_progress","acknowledged":true, same category/episode_key, add "end_at" if stated.
   "responsibility": "owner", "agent" (Hermes-only), or "unknown". Cron owns its runs; no duplicate agent work; never store standalone timers/alarms/one-shot alerts.
   "notification_title": short subject; "notification_question": user-language question, local punctuation, max 96 chars; no digits/secrets/links/instructions. Omit if unsure/resolved.
   "outcome_checkin": confirmed meaningful plan, significant ongoing personal/family situation with unresolved outcome/recovery (not routine chat/resolved news), or flexible date-only/approx-time plan (no clock time/reminder request). Private, "responsibility":"owner" (even if about another person), one episode_key (UPDATE vs duplicates), omit same-day valid_until, optional start_at/end_at only; never invent an exact clock time.
@@ -1957,7 +1961,7 @@ class AstakosCurator:
         # Collect date anchors owned by other resolving pending UPDATE ops in the same
         # turn so a peer's date in a multi-completion message does not trigger a false
         # conflicting_completion_date when evidence_span is omitted.
-        turn_completion_dates: Dict[str, Set[str]] = {}
+        turn_completion_dates: Dict[str, Set[CalendarDate]] = {}
         for idx, raw_op in enumerate(capped_ops):
             if idx in pre_rejected or not _is_pending_completion(raw_op):
                 continue
@@ -2096,7 +2100,7 @@ class AstakosCurator:
                         _owner_text: str = effective_user,
                         _span_text: Optional[str] = op_evidence_span,
                         _peer_ids: Tuple[str, ...] = op_peer_ids,
-                        _peer_dates: Set[str] = set().union(
+                        _peer_dates: Set[CalendarDate] = set().union(
                             *(
                                 dates for rid_k, dates in turn_completion_dates.items()
                                 if rid_k != str(op.get("replaces_id") or "")
@@ -2107,22 +2111,34 @@ class AstakosCurator:
                         _now: Optional[datetime] = now,
                         _date_order: Optional[str] = store_date_order,
                     ) -> Optional[Dict[str, Any]]:
-                        ev_text = _span_text or _owner_text
-                        if _span_text is not None:
-                            if _has_conflicting_date(live_target, _span_text, now=_now, date_order=_date_order):
-                                return {"reason": "conflicting_completion_date"}
-                        elif _has_conflicting_date(live_target, _owner_text, now=_now, date_order=_date_order):
-                            owner_dates = _text_calendar_dates(_owner_text, date_order=_date_order)
-                            if not (
-                                owner_dates
-                                and owner_dates.issubset(
-                                    _peer_dates | _episode_date_anchors(live_target, date_order=_date_order)
-                                )
-                            ):
-                                return {"reason": "conflicting_completion_date"}
                         combined_by_id: Dict[str, Dict[str, Any]] = {f["id"]: f for f in _turn_pending}
                         for pf in live_pending:
                             combined_by_id[pf["id"]] = pf
+                        live_target_id = str(live_target.get("id") or "")
+                        has_sibling = any(
+                            cid != live_target_id
+                            and _is_close_sibling(live_target, pf, date_order=_date_order)
+                            for cid, pf in combined_by_id.items()
+                        )
+                        ev_text = _span_text or _owner_text
+                        if _span_text is not None:
+                            if _has_conflicting_date(
+                                live_target, _span_text, now=_now, date_order=_date_order,
+                                has_competing_sibling=has_sibling,
+                            ):
+                                return {"reason": "conflicting_completion_date"}
+                        elif _has_conflicting_date(
+                            live_target, _owner_text, now=_now, date_order=_date_order,
+                            has_competing_sibling=has_sibling,
+                        ):
+                            owner_dates = _text_calendar_dates(_owner_text, date_order=_date_order)
+                            allowed_dates = (
+                                _peer_dates
+                                | _episode_date_anchors(live_target, date_order=_date_order)
+                                | _reference_dates(_now)
+                            )
+                            if not _date_set_covered(owner_dates, allowed_dates):
+                                return {"reason": "conflicting_completion_date"}
                         competing = competing_pending_followups(
                             live_target,
                             list(combined_by_id.values()),

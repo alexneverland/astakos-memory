@@ -77,6 +77,7 @@ from .embedder import DEFAULT_MODEL, Embedder, FastEmbedMultilingualEmbedder
 from .gates import select_prefetch_facts, select_bounded_anchors, select_bounded_facts
 from .followup import (
     _has_conflicting_date,
+    _is_close_sibling,
     clean_notification_question,
     clean_notification_title,
     competing_pending_followups,
@@ -2858,8 +2859,15 @@ class AstakosMemoryProvider(MemoryProvider):
                             if (slot is not None and slot.ctx.session_id == tctx.session_id)
                             else ""
                         )
+                        live_target_id = str(live_target.get("id") or "")
+                        has_sibling = any(
+                            str(pf.get("id") or "") != live_target_id
+                            and _is_close_sibling(live_target, pf, date_order=self._store.date_order)
+                            for pf in live_pending
+                        )
                         if _has_conflicting_date(
                             live_target, owner_msg, now=write_now, date_order=self._store.date_order,
+                            has_competing_sibling=has_sibling,
                         ):
                             return {"reason": "conflicting_completion_date"}
                         live_competing = competing_pending_followups(

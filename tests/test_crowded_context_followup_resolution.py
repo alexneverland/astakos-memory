@@ -568,16 +568,28 @@ class CrowdedContextFollowupResolutionTests(unittest.TestCase):
         _home, _bdb, _prof, tg_ctx, _dk, store, ids = self._seed_crowded_env()
         before = _snapshot_states(store, tg_ctx)
         call_fact = store._active_fact_by_id(ids["call"], tg_ctx)
-        self.assertTrue(_has_conflicting_date(call_fact, "Ολοκληρώθηκε στις 25/12.", now=self.NOW))
+        fb_fact = store._active_fact_by_id(ids["football"], tg_ctx)
+        # Fixed-date appointment always rejects a different calendar date
+        self.assertTrue(_has_conflicting_date(fb_fact, "Ολοκληρώθηκε στις 25/12.", now=self.NOW))
+        # Wrong year always rejects even for a non-appointment task
+        self.assertTrue(_has_conflicting_date(call_fact, "Ολοκληρώθηκε στις 16/12/2025.", now=self.NOW))
+        # Pre-creation and future dates reject even for a unique task
+        self.assertTrue(_has_conflicting_date(call_fact, "Ολοκληρώθηκε στις 10/12/2026.", now=self.NOW))
+        self.assertTrue(_has_conflicting_date(call_fact, "Ολοκληρώθηκε στις 05/01/2027.", now=self.NOW))
+        # Competing sibling prevents accepting a non-anchor date on a task
+        self.assertTrue(_has_conflicting_date(
+            call_fact, "Ολοκληρώθηκε στις 25/12.", now=self.NOW, has_competing_sibling=True,
+        ))
         self.assertFalse(_has_conflicting_date(call_fact, "Στις 30/12 θυμάμαι ότι έγινε το τηλεφώνημα της 16/12.", now=self.NOW))
+        # Curator rejects conflicting date on fixed-date appointment (football 29/12 vs 25/12)
         cur = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
-            "action": "UPDATE", "replaces_id": ids["call"],
-            "evidence_span": "τηλεφώνημα στον Πέτρο στις 25/12",
-            "content": "Πήρε τηλέφωνο στις 25/12.", "entity": "Πέτρος", "memory_type": "fact",
-            "verification_state": "user_confirmed",
-            "structured_value": {"followup_v1": {"category": "task", "status": "completed", "responsibility": "owner", "episode_key": "petros-second-call-16"}},
+            "action": "UPDATE", "replaces_id": ids["football"],
+            "evidence_span": "πήγαμε στο ποδόσφαιρο με τον Πέτρο στις 25/12",
+            "content": "Πήγε ποδόσφαιρο στις 25/12.", "entity": "Πέτρος", "attribute": "ποδόσφαιρο",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {"category": "appointment", "status": "completed", "responsibility": "owner", "episode_key": "petros-football-29"}},
         }]}))
-        res = cur.curate_turn("Έγινε το τηλεφώνημα στον Πέτρο στις 25/12.", "ΟΚ", ctx=tg_ctx, now=self.NOW)
+        res = cur.curate_turn("Ναι πήγαμε στο ποδόσφαιρο με τον Πέτρο στις 25/12.", "ΟΚ", ctx=tg_ctx, now=self.NOW)
         self.assertEqual(res["ops_applied"], 0, res)
         self.assertEqual(res["results"][0]["reason"], "conflicting_completion_date")
         self._assert_unrelated_unchanged(before, _snapshot_states(store, tg_ctx), set(), 0)
@@ -1078,6 +1090,168 @@ class CrowdedContextFollowupResolutionTests(unittest.TestCase):
         r_deliv = cur_deliv.curate_turn("The delivery arrived.", "Great!", ctx=desk_ctx, now=self.NOW)
         self.assertEqual(r_deliv["ops_applied"], 1, r_deliv)
         self.assertEqual(_snapshot_states(store, desk_ctx)[garden_id], before_cross[garden_id])
+
+    def test_retrospective_late_task_completion_allowed_for_unique_task(self) -> None:
+        # Invoice task due 2026-12-20, observed 2026-12-15, completed 2026-12-28 (reported 2026-12-30)
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        home = Path(td.name)
+        mem_dir = home / "astakos_memory"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "config.json").write_text(json.dumps({"owner_links": LINKS, "date_order": "dmy"}), encoding="utf-8")
+        (mem_dir / "owner-links.json").write_text(json.dumps(LINKS), encoding="utf-8")
+        prof = canonical_profile_id(home)
+        desk_ctx = AccessContext(
+            profile_id=prof, user_id=OWNER, session_id="s-retro",
+            origin_channel="desktop", verified_channel="desktop", gateway_session_key=DESK_GSK,
+        )
+        store = AstakosStore(mem_dir / "astakos_memory.db", HashEmbedder(), profile_id=prof, date_order="dmy")
+        self.addCleanup(store.close)
+        inv_id = store.add_fact(
+            "Pay electricity invoice by 2026-12-20.",
+            ctx=desk_ctx, entity="Invoice", attribute="payment", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "committed", "responsibility": "owner",
+                "episode_key": "invoice-dec-20", "due_at": "2026-12-20",
+            }},
+            now=datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc),
+        )["id"]
+        inv_fact = store._active_fact_by_id(inv_id, desk_ctx)
+        # Positive: late actual completion (28/12) and early completion (18/12)
+        self.assertFalse(_has_conflicting_date(inv_fact, "I paid the invoice on 2026-12-28.", now=self.NOW, date_order="dmy"))
+        self.assertFalse(_has_conflicting_date(inv_fact, "I paid the invoice on 2026-12-18.", now=self.NOW, date_order="dmy"))
+        # Negative: pre-creation (10/12), wrong year (2025-12-20), and future (2027-01-15)
+        self.assertTrue(_has_conflicting_date(inv_fact, "I paid the invoice on 2026-12-10.", now=self.NOW, date_order="dmy"))
+        self.assertTrue(_has_conflicting_date(inv_fact, "I paid the invoice on 2025-12-20.", now=self.NOW, date_order="dmy"))
+        self.assertTrue(_has_conflicting_date(inv_fact, "I paid the invoice on 2027-01-15.", now=self.NOW, date_order="dmy"))
+
+        # Curator accepts late completion "I paid the invoice on 2026-12-28."
+        cur_late = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": inv_id,
+            "evidence_span": "paid the invoice on 2026-12-28",
+            "content": "Paid electricity invoice on 2026-12-28.", "entity": "Invoice", "attribute": "payment",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "task", "status": "completed", "responsibility": "owner",
+                "episode_key": "invoice-dec-20",
+            }},
+        }]}))
+        r_late = cur_late.curate_turn("I paid the invoice on 2026-12-28.", "Noted!", ctx=desk_ctx, now=self.NOW)
+        self.assertEqual(r_late["ops_applied"], 1, r_late)
+
+        # Explicit astakos_remember tool path also accepts late completion
+        inv2 = store.add_fact(
+            "Pay water invoice by 2026-12-20.",
+            ctx=desk_ctx, entity="WaterInvoice", attribute="payment", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "committed", "responsibility": "owner",
+                "episode_key": "water-invoice-dec-20", "due_at": "2026-12-20",
+            }},
+            now=datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc),
+        )["id"]
+        p = AstakosMemoryProvider()
+        self.addCleanup(p.shutdown)
+        p.initialize("s-retro-tool", hermes_home=str(home), platform="desktop", gateway_session_key=DESK_GSK, is_multiplexed=True, embedder=HashEmbedder())
+        p.on_turn_start(1, "I paid the water invoice on 2026-12-28.", author_id=DESK_ACTOR, platform="desktop", caller_gsk=DESK_GSK)
+        out = json.loads(p.handle_tool_call("astakos_remember", {
+            "content": "Paid water invoice on 2026-12-28.",
+            "replaces_id": inv2, "expected_revision": 1,
+            "memory_type": "fact",
+            "structured_value": {"followup_v1": {
+                "category": "task", "status": "completed", "episode_key": "water-invoice-dec-20",
+            }},
+        }))
+        self.assertEqual(out["status"], "updated", out)
+
+    def test_wrong_year_episode_reference_rejected(self) -> None:
+        # Even if observed_at predates 2025-12-16, explicit wrong year 16/12/2025 vs 2026-12-16 rejects!
+        old_task = {
+            "id": "b" * 32,
+            "content": "Call mentor on 2026-12-16.",
+            "observed_at": "2025-12-01T10:00:00+00:00",
+            "structured_value": {"followup_v1": {"category": "task", "status": "committed", "start_at": "2026-12-16"}},
+        }
+        self.assertTrue(_has_conflicting_date(old_task, "Done the call on 16/12/2025.", now=self.NOW, date_order="dmy"))
+        self.assertFalse(_has_conflicting_date(old_task, "Done the call on 16/12/2026.", now=self.NOW, date_order="dmy"))
+
+        # Under mdy, 05/06/2025 against 2026-05-06 appointment rejects as wrong year
+        _home, desk_ctx, store, may_id, _ = self._make_date_order_env("mdy")
+        cur_wy = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": may_id,
+            "evidence_span": "dentist appointment on 05/06/2025",
+            "content": "Attended dentist appointment.", "entity": "Dentist", "attribute": "appointment",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "responsibility": "owner",
+                "episode_key": "dentist-may-06",
+            }},
+        }]}))
+        r_wy = cur_wy.curate_turn("I attended the dentist appointment on 05/06/2025.", "OK", ctx=desk_ctx, now=self.NOW)
+        self.assertEqual(r_wy["ops_applied"], 0, r_wy)
+        self.assertEqual(r_wy["results"][0]["reason"], "conflicting_completion_date")
+
+    def test_ambiguous_same_date_tasks_require_clarification(self) -> None:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        home = Path(td.name)
+        mem_dir = home / "astakos_memory"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "config.json").write_text(json.dumps({"owner_links": LINKS, "date_order": "dmy"}), encoding="utf-8")
+        (mem_dir / "owner-links.json").write_text(json.dumps(LINKS), encoding="utf-8")
+        prof = canonical_profile_id(home)
+        desk_ctx = AccessContext(
+            profile_id=prof, user_id=OWNER, session_id="s-samedate",
+            origin_channel="desktop", verified_channel="desktop", gateway_session_key=DESK_GSK,
+        )
+        store = AstakosStore(mem_dir / "astakos_memory.db", HashEmbedder(), profile_id=prof, date_order="dmy")
+        self.addCleanup(store.close)
+        t1 = store.add_fact(
+            "Pay electricity invoice due 2026-12-20.",
+            ctx=desk_ctx, entity="Electricity", attribute="invoice", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "committed", "responsibility": "owner",
+                "episode_key": "elec-20", "due_at": "2026-12-20",
+            }},
+            now=self.NOW - timedelta(days=12),
+        )["id"]
+        t2 = store.add_fact(
+            "Submit tax form due 2026-12-20.",
+            ctx=desk_ctx, entity="TaxOffice", attribute="form", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "committed", "responsibility": "owner",
+                "episode_key": "tax-20", "due_at": "2026-12-20",
+            }},
+            now=self.NOW - timedelta(days=12),
+        )["id"]
+        before = _snapshot_states(store, desk_ctx)
+        cur = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": t1,
+            "content": "Finished task.", "entity": "Electricity", "attribute": "invoice",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "task", "status": "completed", "responsibility": "owner",
+                "episode_key": "elec-20",
+            }},
+        }]}))
+        res = cur.curate_turn("I finished the 20/12 task.", "OK", ctx=desk_ctx, now=self.NOW)
+        self.assertEqual(res["ops_applied"], 0, res)
+        self.assertEqual(res["outcome"], "clarification_required", res)
+        self.assertEqual(_snapshot_states(store, desk_ctx), before)
+        self.assertIn(t1, before)
+        self.assertIn(t2, before)
+
+    def test_curator_prompt_lists_evidence_span_within_size_limit(self) -> None:
+        from astakos_memory.curator import _CURATOR_SYSTEM_PROMPT
+        allowed_line = next(
+            (ln for ln in _CURATOR_SYSTEM_PROMPT.splitlines() if ln.startswith("Allowed keys")),
+            "",
+        )
+        self.assertIn("evidence_span", allowed_line)
+        self.assertLess(len(_CURATOR_SYSTEM_PROMPT), 5900)
 
 
 if __name__ == "__main__":

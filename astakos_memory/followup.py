@@ -619,10 +619,14 @@ def _episode_topic_stems(fact: Mapping[str, Any]) -> set[str]:
     return _bilingual_identifying_stems(" ".join(p for p in parts if p))
 
 
-def _text_calendar_dates(text: str, *, date_order: Optional[str] = None) -> set[str]:
-    """Extract normalized ``d/m`` calendar dates from explicit ISO, dotted, or slash dates."""
+_FIXED_DATE_CATEGORIES = frozenset({"appointment"})
+CalendarDate = Tuple[Optional[int], int, int]
+
+
+def _text_calendar_dates(text: str, *, date_order: Optional[str] = None) -> set[CalendarDate]:
+    """Extract normalized ``(year|None, month, day)`` dates from ISO, dotted, or slash dates."""
     raw = text or ""
-    dates: set[str] = set()
+    dates: set[CalendarDate] = set()
     for y, m, d in _CALENDAR_ISO_RE.findall(raw):
         yi, mi, di = int(y), int(m), int(d)
         if not (1900 <= yi <= 2100):
@@ -631,7 +635,7 @@ def _text_calendar_dates(text: str, *, date_order: Optional[str] = None) -> set[
             date(yi, mi, di)
         except ValueError:
             continue
-        dates.add(f"{di}/{mi}")
+        dates.add((yi, mi, di))
     for d, m, y in _CALENDAR_DOT_RE.findall(raw):
         di, mi, yi = int(d), int(m), int(y)
         if not (1900 <= yi <= 2100):
@@ -640,10 +644,10 @@ def _text_calendar_dates(text: str, *, date_order: Optional[str] = None) -> set[
             date(yi, mi, di)
         except ValueError:
             continue
-        dates.add(f"{di}/{mi}")
+        dates.add((yi, mi, di))
     for first, second, year_str in _CALENDAR_SLASH_RE.findall(raw):
-        for di, mi, _fy in _slash_day_month_candidates(int(first), int(second), year_str, date_order):
-            dates.add(f"{di}/{mi}")
+        for di, mi, fy in _slash_day_month_candidates(int(first), int(second), year_str, date_order):
+            dates.add((fy, mi, di))
     return dates
 
 
@@ -651,8 +655,8 @@ def _episode_date_anchors(
     fact: Mapping[str, Any],
     *,
     date_order: Optional[str] = None,
-) -> set[str]:
-    """Return normalized ``d/m`` calendar date anchors from schedule fields and content."""
+) -> set[CalendarDate]:
+    """Return normalized ``(year|None, month, day)`` anchors from schedule fields and content."""
     fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
     dates = _text_calendar_dates(str(fact.get("content") or ""), date_order=date_order)
     for key in ("start_at", "due_at", "check_at", "eta", "end_at"):
@@ -662,17 +666,69 @@ def _episode_date_anchors(
     return dates
 
 
+def _dates_match(a: CalendarDate, b: CalendarDate) -> bool:
+    return a[1] == b[1] and a[2] == b[2] and (a[0] is None or b[0] is None or a[0] == b[0])
+
+
+def _date_sets_intersect(left: set[CalendarDate], right: set[CalendarDate]) -> bool:
+    return any(_dates_match(a, b) for a in left for b in right)
+
+
+def _date_set_covered(dates: set[CalendarDate], allowed: set[CalendarDate]) -> bool:
+    return bool(dates) and all(any(_dates_match(d, a) for a in allowed) for d in dates)
+
+
+def _reference_dates(now: Optional[datetime]) -> set[CalendarDate]:
+    ref_dates: set[CalendarDate] = set()
+    if now is not None:
+        if now.tzinfo is not None:
+            utc_now = now.astimezone(timezone.utc)
+            local_now = now.astimezone()
+            ref_dates.add((utc_now.year, utc_now.month, utc_now.day))
+            ref_dates.add((local_now.year, local_now.month, local_now.day))
+        else:
+            ref_dates.add((now.year, now.month, now.day))
+    return ref_dates
+
+
+def _fact_observed_dates(fact: Mapping[str, Any]) -> set[date]:
+    out: set[date] = set()
+    for key in ("observed_at", "created_at"):
+        raw = fact.get(key)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        candidate = raw.strip()
+        if candidate.endswith(("Z", "z")):
+            candidate = candidate[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(candidate)
+        except ValueError:
+            continue
+        if dt.tzinfo is not None:
+            out.add(dt.astimezone(timezone.utc).date())
+            out.add(dt.astimezone().date())
+        else:
+            out.add(dt.date())
+    return out
+
+
 def _has_conflicting_date(
     target: Mapping[str, Any],
     owner_text: str,
     *,
     now: Optional[datetime] = None,
     date_order: Optional[str] = None,
+    has_competing_sibling: bool = False,
 ) -> bool:
     """Return True iff owner text states explicit calendar date(s) conflicting with target.
 
-    Allows mentioning the reference date ``now`` (e.g. "on 30/12 I finished the 16/12 task"
-    or "finished on 30/12"). Ignores bare day numbers so non-date quantities never collide.
+    - Always rejects explicit wrong-year references matching a target month/day with a
+      different year (e.g. ``16/12/2025`` against ``2026-12-16``).
+    - Allows mentioning the target anchor date(s) or reference date ``now``.
+    - For non-fixed-date categories (i.e. not ``appointment``) with no competing close
+      sibling, also allows a plausible retrospective/actual completion date within
+      ``[min(target_anchor, observed_at, created_at), max(ref_dates)]``.
+    - Ignores bare day numbers so non-date quantities never collide.
     """
     owner_dates = _text_calendar_dates(owner_text, date_order=date_order)
     if not owner_dates:
@@ -680,19 +736,41 @@ def _has_conflicting_date(
     target_dates = _episode_date_anchors(target, date_order=date_order)
     if not target_dates:
         return False
-    if owner_dates & target_dates:
+    ref_dates = _reference_dates(now)
+    allowed_exact = target_dates | ref_dates
+    for oy, om, od in owner_dates:
+        if oy is None:
+            continue
+        if any(ty is not None and tm == om and td == od and oy != ty for ty, tm, td in target_dates):
+            if not any(_dates_match((oy, om, od), ad) for ad in allowed_exact):
+                return True
+    if _date_sets_intersect(owner_dates, target_dates):
         return False
-    ref_dates: set[str] = set()
-    if now is not None:
-        if now.tzinfo is not None:
-            utc_now = now.astimezone(timezone.utc)
-            local_now = now.astimezone()
-            ref_dates.add(f"{utc_now.day}/{utc_now.month}")
-            ref_dates.add(f"{local_now.day}/{local_now.month}")
-        else:
-            ref_dates.add(f"{now.day}/{now.month}")
-    if owner_dates & ref_dates:
+    if ref_dates and _date_sets_intersect(owner_dates, ref_dates):
         return False
+    fv = project_followup_for_shortlist(target.get("structured_value")) or {}
+    cat = canonical_category(fv.get("category"))
+    if cat not in _FIXED_DATE_CATEGORIES and not has_competing_sibling and ref_dates:
+        latest_valid_day = max(date(y, m, d) for y, m, d in ref_dates if y is not None)
+        boundary_dates = {date(y, m, d) for y, m, d in target_dates if y is not None} | _fact_observed_dates(target)
+        if boundary_dates:
+            earliest_valid_day = min(boundary_dates)
+            for oy, om, od in owner_dates:
+                if oy is not None:
+                    try:
+                        cand_day = date(oy, om, od)
+                    except ValueError:
+                        continue
+                    if earliest_valid_day <= cand_day <= latest_valid_day:
+                        return False
+                else:
+                    for yr in range(earliest_valid_day.year, min(latest_valid_day.year, earliest_valid_day.year + 2) + 1):
+                        try:
+                            cand_day = date(yr, om, od)
+                        except ValueError:
+                            continue
+                        if earliest_valid_day <= cand_day <= latest_valid_day:
+                            return False
     return True
 
 
