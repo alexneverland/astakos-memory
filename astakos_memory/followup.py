@@ -851,6 +851,13 @@ def competing_pending_followups(
     }
     target_tokens = tokens_by_id[target_id]
     target_overlap = owner_tokens & target_tokens
+    same_cat_by_id = {
+        cid: fact for cid, fact in same_owner_by_id.items()
+        if cid == target_id
+        or (target_cat and canonical_category(
+            (project_followup_for_shortlist(fact.get("structured_value")) or {}).get("category")
+        ) == target_cat)
+    }
 
     if not target_overlap:
         # Owner text names nothing from the target (e.g. bare "Done." / "The second one").
@@ -858,16 +865,17 @@ def competing_pending_followups(
         # canonical category exists; allow when only unrelated-category items remain.
         if len(structural_by_id) >= 2:
             return sorted(structural_by_id.values(), key=followup_sort_key)
-        same_cat = {
-            cid: fact for cid, fact in same_owner_by_id.items()
-            if cid == target_id
-            or (target_cat and canonical_category(
-                (project_followup_for_shortlist(fact.get("structured_value")) or {}).get("category")
-            ) == target_cat)
-        }
-        if len(same_cat) >= 2:
-            return sorted(same_cat.values(), key=followup_sort_key)
+        if len(same_cat_by_id) >= 2:
+            return sorted(same_cat_by_id.values(), key=followup_sort_key)
         return [same_owner_by_id[target_id]]
+
+    if len(same_cat_by_id) >= 2:
+        other_same_cat_tokens: set[str] = set(_bilingual_identifying_stems(target_cat))
+        for cid, fact in same_cat_by_id.items():
+            if cid != target_id:
+                other_same_cat_tokens |= _episode_identifying_tokens(fact, date_order=date_order)
+        if not (target_overlap - other_same_cat_tokens):
+            return sorted(same_cat_by_id.values(), key=followup_sort_key)
 
     if len(competing) <= 1:
         return [same_owner_by_id[target_id]]

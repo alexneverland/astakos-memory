@@ -933,6 +933,152 @@ class CrowdedContextFollowupResolutionTests(unittest.TestCase):
         }
         self.assertFalse(_has_conflicting_date(dec_fact, "I attended on 12/16/2026.", now=self.NOW, date_order=None))
 
+    def test_generic_category_reply_rejected_when_multiple_same_category_pending(self) -> None:
+        # 1. Two unrelated tasks ("Repair the bicycle tire" vs "Water the garden")
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        home = Path(td.name)
+        mem_dir = home / "astakos_memory"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "config.json").write_text(json.dumps({"owner_links": LINKS}), encoding="utf-8")
+        (mem_dir / "owner-links.json").write_text(json.dumps(LINKS), encoding="utf-8")
+        prof = canonical_profile_id(home)
+        desk_ctx = AccessContext(
+            profile_id=prof, user_id=OWNER, session_id="s-gen-cat",
+            origin_channel="desktop", verified_channel="desktop", gateway_session_key=DESK_GSK,
+        )
+        store = AstakosStore(mem_dir / "astakos_memory.db", HashEmbedder(), profile_id=prof)
+        self.addCleanup(store.close)
+        bike_id = store.add_fact(
+            "Repair the bicycle tire.",
+            ctx=desk_ctx, entity="Bicycle", attribute="repair", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "committed", "responsibility": "owner",
+                "episode_key": "repair-bike-tire",
+            }},
+            now=self.NOW - timedelta(days=2),
+        )["id"]
+        garden_id = store.add_fact(
+            "Water the garden.",
+            ctx=desk_ctx, entity="Garden", attribute="watering", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "committed", "responsibility": "owner",
+                "episode_key": "water-garden",
+            }},
+            now=self.NOW - timedelta(days=1),
+        )["id"]
+        before = _snapshot_states(store, desk_ctx)
+
+        # Curator rejects generic "The task is done."
+        cur_generic = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": bike_id,
+            "content": "Repaired the bicycle tire.", "entity": "Bicycle", "attribute": "repair",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "task", "status": "completed", "responsibility": "owner",
+                "episode_key": "repair-bike-tire",
+            }},
+        }]}))
+        r_gen = cur_generic.curate_turn("The task is done.", "Great!", ctx=desk_ctx, now=self.NOW)
+        self.assertEqual(r_gen["ops_applied"], 0, r_gen)
+        self.assertEqual(r_gen["outcome"], "clarification_required", r_gen)
+        self._assert_unrelated_unchanged(before, _snapshot_states(store, desk_ctx), set(), 0)
+
+        # Explicit astakos_remember also rejects generic "The task is done."
+        p = AstakosMemoryProvider()
+        self.addCleanup(p.shutdown)
+        p.initialize("s-gen-tool", hermes_home=str(home), platform="desktop", gateway_session_key=DESK_GSK, is_multiplexed=True, embedder=HashEmbedder())
+        p.on_turn_start(1, "The task is done.", author_id=DESK_ACTOR, platform="desktop", caller_gsk=DESK_GSK)
+        out_gen = json.loads(p.handle_tool_call("astakos_remember", {
+            "content": "Repaired the bicycle tire.",
+            "replaces_id": bike_id, "expected_revision": 1,
+            "memory_type": "fact",
+            "structured_value": {"followup_v1": {
+                "category": "task", "status": "completed", "episode_key": "repair-bike-tire",
+            }},
+        }))
+        self.assertEqual(out_gen["status"], "rejected", out_gen)
+        self.assertEqual(out_gen["reason"], "clarification_required", out_gen)
+        self._assert_unrelated_unchanged(before, _snapshot_states(store, desk_ctx), set(), 0)
+
+        # 2. Cross-category same-entity ("Alex" task + appointment) plus unrelated task ("Garden")
+        alex_task = store.add_fact(
+            "Send contract to Alex.",
+            ctx=desk_ctx, entity="Alex", attribute="contract", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "committed", "responsibility": "owner",
+                "episode_key": "alex-contract-task",
+            }},
+            now=self.NOW - timedelta(hours=12),
+        )["id"]
+        alex_appt = store.add_fact(
+            "Coffee meeting with Alex.",
+            ctx=desk_ctx, entity="Alex", attribute="coffee", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "alex-coffee-appt",
+            }},
+            now=self.NOW - timedelta(hours=10),
+        )["id"]
+        deliv_id = store.add_fact(
+            "Package delivery arriving.",
+            ctx=desk_ctx, entity="Courier", attribute="parcel", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "delivery", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "courier-parcel-delivery",
+            }},
+            now=self.NOW - timedelta(hours=8),
+        )["id"]
+        before_cross = _snapshot_states(store, desk_ctx)
+        cur_cross = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": alex_task,
+            "content": "Sent contract to Alex.", "entity": "Alex", "attribute": "contract",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "task", "status": "completed", "responsibility": "owner",
+                "episode_key": "alex-contract-task",
+            }},
+        }]}))
+        r_cross = cur_cross.curate_turn("The task is done.", "OK", ctx=desk_ctx, now=self.NOW)
+        self.assertEqual(r_cross["ops_applied"], 0, r_cross)
+        self.assertEqual(r_cross["outcome"], "clarification_required", r_cross)
+        self._assert_unrelated_unchanged(before_cross, _snapshot_states(store, desk_ctx), set(), 0)
+
+        # 3. Specific reply resolves only the bicycle task, leaving garden and others active
+        cur_spec = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": bike_id,
+            "content": "Repaired the bicycle tire.", "entity": "Bicycle", "attribute": "repair",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "task", "status": "completed", "responsibility": "owner",
+                "episode_key": "repair-bike-tire",
+            }},
+        }]}))
+        r_spec = cur_spec.curate_turn("I repaired the bicycle tire.", "Nice!", ctx=desk_ctx, now=self.NOW)
+        self.assertEqual(r_spec["ops_applied"], 1, r_spec)
+        after_spec = _snapshot_states(store, desk_ctx)
+        self.assertEqual(after_spec[garden_id], before_cross[garden_id])
+        self.assertEqual(after_spec[alex_appt], before_cross[alex_appt])
+
+        # 4. Unique category ("delivery") still resolves cleanly
+        cur_deliv = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": deliv_id,
+            "content": "Package delivery arrived.", "entity": "Courier", "attribute": "parcel",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "delivery", "status": "completed", "responsibility": "owner",
+                "episode_key": "courier-parcel-delivery",
+            }},
+        }]}))
+        r_deliv = cur_deliv.curate_turn("The delivery arrived.", "Great!", ctx=desk_ctx, now=self.NOW)
+        self.assertEqual(r_deliv["ops_applied"], 1, r_deliv)
+        self.assertEqual(_snapshot_states(store, desk_ctx)[garden_id], before_cross[garden_id])
+
 
 if __name__ == "__main__":
     unittest.main()
