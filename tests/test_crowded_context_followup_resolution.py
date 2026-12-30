@@ -745,6 +745,194 @@ class CrowdedContextFollowupResolutionTests(unittest.TestCase):
         self.assertEqual(r_ov["outcome"], "clarification_required")
         self._assert_unrelated_unchanged(before_ov, _snapshot_states(store, tg_ctx), set(), 0)
 
+    # ---- REGRESSION: Configured date_order in completion date & sibling checks ----
+    def _make_date_order_env(self, date_order: str | None, *, with_june_sibling: bool = False):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        home = Path(td.name)
+        mem_dir = home / "astakos_memory"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        cfg = {"owner_links": LINKS}
+        if date_order is not None:
+            cfg["date_order"] = date_order
+        (mem_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        (mem_dir / "owner-links.json").write_text(json.dumps(LINKS), encoding="utf-8")
+        prof = canonical_profile_id(home)
+        desk_ctx = AccessContext(
+            profile_id=prof, user_id=OWNER, session_id="s-date-order",
+            origin_channel="desktop", verified_channel="desktop", gateway_session_key=DESK_GSK,
+        )
+        store = AstakosStore(mem_dir / "astakos_memory.db", HashEmbedder(), profile_id=prof, date_order=date_order)
+        self.addCleanup(store.close)
+        may_id = store.add_fact(
+            "Dentist appointment scheduled for 2026-05-06.",
+            ctx=desk_ctx, entity="Dentist", attribute="appointment", memory_type="fact",
+            visibility="user_private", verification_state="user_confirmed",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                "episode_key": "dentist-may-06", "start_at": "2026-05-06",
+            }},
+            now=self.NOW - timedelta(days=5),
+        )["id"]
+        june_id = None
+        if with_june_sibling:
+            june_id = store.add_fact(
+                "Dentist appointment scheduled for 2026-06-05.",
+                ctx=desk_ctx, entity="Dentist", attribute="appointment", memory_type="fact",
+                visibility="user_private", verification_state="user_confirmed",
+                structured_value={"followup_v1": {
+                    "category": "appointment", "status": "scheduled", "responsibility": "owner",
+                    "episode_key": "dentist-jun-05", "start_at": "2026-06-05",
+                }},
+                now=self.NOW - timedelta(days=4),
+            )["id"]
+        return home, desk_ctx, store, may_id, june_id
+
+    def test_date_order_mdy_curator_and_tool_completion(self) -> None:
+        home, desk_ctx, store, may_id, _ = self._make_date_order_env("mdy")
+        cur = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": may_id,
+            "evidence_span": "dentist appointment on 05/06/2026",
+            "content": "Attended dentist appointment on 2026-05-06.",
+            "entity": "Dentist", "attribute": "appointment",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "responsibility": "owner",
+                "episode_key": "dentist-may-06",
+            }},
+        }]}))
+        res = cur.curate_turn("I attended the dentist appointment on 05/06/2026.", "Great!", ctx=desk_ctx, now=self.NOW)
+        self.assertEqual(res["ops_applied"], 1, res)
+        self.assertEqual(store._active_fact_by_id(may_id, desk_ctx), None)
+
+        # Explicit astakos_remember tool path with date_order="mdy"
+        home2, desk_ctx2, store2, may_id2, _ = self._make_date_order_env("mdy")
+        p = AstakosMemoryProvider()
+        self.addCleanup(p.shutdown)
+        p.initialize("s-mdy-tool", hermes_home=str(home2), platform="desktop", gateway_session_key=DESK_GSK, is_multiplexed=True, embedder=HashEmbedder())
+        p.on_turn_start(1, "I attended the dentist appointment on 05/06/2026.", author_id=DESK_ACTOR, platform="desktop", caller_gsk=DESK_GSK)
+        out = json.loads(p.handle_tool_call("astakos_remember", {
+            "content": "Attended dentist appointment on 2026-05-06.",
+            "replaces_id": may_id2, "expected_revision": 1,
+            "memory_type": "fact",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "episode_key": "dentist-may-06",
+            }},
+        }))
+        self.assertEqual(out["status"], "updated", out)
+
+        # Competing siblings 2026-05-06 vs 2026-06-05 under mdy
+        _h3, desk_ctx3, store3, may_id3, june_id3 = self._make_date_order_env("mdy", with_june_sibling=True)
+        before3 = _snapshot_states(store3, desk_ctx3)
+        cur_conflict = AstakosCurator(store3, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": may_id3,
+            "evidence_span": "dentist appointment on 06/05/2026",
+            "content": "Attended dentist appointment on 2026-05-06.",
+            "entity": "Dentist", "attribute": "appointment",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "responsibility": "owner",
+                "episode_key": "dentist-may-06",
+            }},
+        }]}))
+        r_bad = cur_conflict.curate_turn("I attended the dentist appointment on 06/05/2026.", "OK", ctx=desk_ctx3, now=self.NOW)
+        self.assertEqual(r_bad["ops_applied"], 0, r_bad)
+        self.assertEqual(r_bad["results"][0]["reason"], "conflicting_completion_date")
+        self._assert_unrelated_unchanged(before3, _snapshot_states(store3, desk_ctx3), set(), 0)
+
+        cur_ok = AstakosCurator(store3, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": may_id3,
+            "evidence_span": "dentist appointment on 05/06/2026",
+            "content": "Attended dentist appointment on 2026-05-06.",
+            "entity": "Dentist", "attribute": "appointment",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "responsibility": "owner",
+                "episode_key": "dentist-may-06",
+            }},
+        }]}))
+        r_ok = cur_ok.curate_turn("I attended the dentist appointment on 05/06/2026.", "Great!", ctx=desk_ctx3, now=self.NOW)
+        self.assertEqual(r_ok["ops_applied"], 1, r_ok)
+        self.assertEqual(_snapshot_states(store3, desk_ctx3)[june_id3], before3[june_id3])
+
+    def test_date_order_dmy_accepts_day_first_and_rejects_swapped(self) -> None:
+        _home, desk_ctx, store, may_id, _ = self._make_date_order_env("dmy")
+        before = _snapshot_states(store, desk_ctx)
+        cur_swapped = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": may_id,
+            "evidence_span": "dentist appointment on 05/06/2026",
+            "content": "Attended dentist appointment on 2026-05-06.",
+            "entity": "Dentist", "attribute": "appointment",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "responsibility": "owner",
+                "episode_key": "dentist-may-06",
+            }},
+        }]}))
+        r_bad = cur_swapped.curate_turn("I attended the dentist appointment on 05/06/2026.", "OK", ctx=desk_ctx, now=self.NOW)
+        self.assertEqual(r_bad["ops_applied"], 0, r_bad)
+        self.assertEqual(r_bad["results"][0]["reason"], "conflicting_completion_date")
+        self._assert_unrelated_unchanged(before, _snapshot_states(store, desk_ctx), set(), 0)
+
+        cur_ok = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": may_id,
+            "evidence_span": "dentist appointment on 06/05/2026",
+            "content": "Attended dentist appointment on 2026-05-06.",
+            "entity": "Dentist", "attribute": "appointment",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "responsibility": "owner",
+                "episode_key": "dentist-may-06",
+            }},
+        }]}))
+        r_ok = cur_ok.curate_turn("I attended the dentist appointment on 06/05/2026.", "Great!", ctx=desk_ctx, now=self.NOW)
+        self.assertEqual(r_ok["ops_applied"], 1, r_ok)
+
+    def test_date_order_none_ambiguity_conflict_and_unambiguous_slash(self) -> None:
+        # Ambiguous 05/06/2026 with competing 2026-05-06 & 2026-06-05 siblings -> clarification_required
+        _home, desk_ctx, store, may_id, _june_id = self._make_date_order_env(None, with_june_sibling=True)
+        before = _snapshot_states(store, desk_ctx)
+        cur_amb = AstakosCurator(store, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": may_id,
+            "evidence_span": "dentist appointment on 05/06/2026",
+            "content": "Attended dentist appointment on 2026-05-06.",
+            "entity": "Dentist", "attribute": "appointment",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "responsibility": "owner",
+                "episode_key": "dentist-may-06",
+            }},
+        }]}))
+        r_amb = cur_amb.curate_turn("I attended the dentist appointment on 05/06/2026.", "OK", ctx=desk_ctx, now=self.NOW)
+        self.assertEqual(r_amb["ops_applied"], 0, r_amb)
+        self.assertEqual(r_amb["outcome"], "clarification_required", r_amb)
+        self._assert_unrelated_unchanged(before, _snapshot_states(store, desk_ctx), set(), 0)
+
+        # Single 2026-05-06 appointment with 05/07/2026 -> conflicting_completion_date under both orders
+        _h2, desk_ctx2, store2, may_id2, _ = self._make_date_order_env(None)
+        cur_conf = AstakosCurator(store2, llm_fn=lambda _s, _u: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": may_id2,
+            "evidence_span": "dentist appointment on 05/07/2026",
+            "content": "Attended dentist appointment on 2026-05-06.",
+            "entity": "Dentist", "attribute": "appointment",
+            "memory_type": "fact", "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "appointment", "status": "completed", "responsibility": "owner",
+                "episode_key": "dentist-may-06",
+            }},
+        }]}))
+        r_conf = cur_conf.curate_turn("I attended the dentist appointment on 05/07/2026.", "OK", ctx=desk_ctx2, now=self.NOW)
+        self.assertEqual(r_conf["ops_applied"], 0, r_conf)
+        self.assertEqual(r_conf["results"][0]["reason"], "conflicting_completion_date")
+
+        # Unambiguous 12/16/2026 matches 2026-12-16 even when date_order is None
+        dec_fact = {
+            "id": "a" * 32,
+            "content": "Dentist appointment scheduled for 2026-12-16.",
+            "structured_value": {"followup_v1": {"category": "appointment", "status": "scheduled", "start_at": "2026-12-16"}},
+        }
+        self.assertFalse(_has_conflicting_date(dec_fact, "I attended on 12/16/2026.", now=self.NOW, date_order=None))
+
 
 if __name__ == "__main__":
     unittest.main()

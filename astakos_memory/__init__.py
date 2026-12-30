@@ -2858,10 +2858,13 @@ class AstakosMemoryProvider(MemoryProvider):
                             if (slot is not None and slot.ctx.session_id == tctx.session_id)
                             else ""
                         )
-                        if _has_conflicting_date(live_target, owner_msg, now=write_now):
+                        if _has_conflicting_date(
+                            live_target, owner_msg, now=write_now, date_order=self._store.date_order,
+                        ):
                             return {"reason": "conflicting_completion_date"}
                         live_competing = competing_pending_followups(
                             live_target, live_pending, owner_text=owner_msg, now=write_now,
+                            date_order=self._store.date_order,
                         )
                         if len(live_competing) >= 2:
                             return {

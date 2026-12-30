@@ -1870,6 +1870,7 @@ class AstakosCurator:
 
         # Pre-validate transient evidence_span grounding, contradictory multi-ops,
         # and mutually disjoint peer resolutions (all strictly pre-persistence).
+        store_date_order: Optional[str] = getattr(self.store, "date_order", None)
         owner_span_sources: Tuple[str, ...] = tuple(
             s for s in (
                 safe_user,
@@ -1937,14 +1938,14 @@ class AstakosCurator:
                 peer_candidates.append((idx, rid, norm_span, span_range, tgt))
         for i_pos in range(len(peer_candidates)):
             idx_a, rid_a, span_a, range_a, tgt_a = peer_candidates[i_pos]
-            toks_a = _followup_mod._owner_identifying_tokens(span_a)
-            ep_a = _followup_mod._episode_identifying_tokens(tgt_a)
+            toks_a = _followup_mod._owner_identifying_tokens(span_a, date_order=store_date_order)
+            ep_a = _followup_mod._episode_identifying_tokens(tgt_a, date_order=store_date_order)
             for j_pos in range(i_pos + 1, len(peer_candidates)):
                 idx_b, rid_b, span_b, range_b, tgt_b = peer_candidates[j_pos]
                 if rid_a == rid_b or _spans_overlap(range_a, range_b):
                     continue
-                toks_b = _followup_mod._owner_identifying_tokens(span_b)
-                ep_b = _followup_mod._episode_identifying_tokens(tgt_b)
+                toks_b = _followup_mod._owner_identifying_tokens(span_b, date_order=store_date_order)
+                ep_b = _followup_mod._episode_identifying_tokens(tgt_b, date_order=store_date_order)
                 uniq_a = ep_a - ep_b
                 uniq_b = ep_b - ep_a
                 a_ok = bool(toks_a & uniq_a) and not bool(toks_a & uniq_b)
@@ -1963,7 +1964,7 @@ class AstakosCurator:
             rid = str(raw_op["replaces_id"]).strip()
             tgt = candidate_by_id.get(rid)
             if isinstance(tgt, dict):
-                d_anchors = _episode_date_anchors(tgt)
+                d_anchors = _episode_date_anchors(tgt, date_order=store_date_order)
                 if d_anchors:
                     turn_completion_dates[rid] = d_anchors
 
@@ -2104,14 +2105,20 @@ class AstakosCurator:
                         _adv_ids: Tuple[str, ...] = tuple(advisory_referenced.keys()),
                         _turn_added_ids: Set[str] = turn_added_ids,
                         _now: Optional[datetime] = now,
+                        _date_order: Optional[str] = store_date_order,
                     ) -> Optional[Dict[str, Any]]:
                         ev_text = _span_text or _owner_text
                         if _span_text is not None:
-                            if _has_conflicting_date(live_target, _span_text, now=_now):
+                            if _has_conflicting_date(live_target, _span_text, now=_now, date_order=_date_order):
                                 return {"reason": "conflicting_completion_date"}
-                        elif _has_conflicting_date(live_target, _owner_text, now=_now):
-                            owner_dates = _text_calendar_dates(_owner_text)
-                            if not (owner_dates and owner_dates.issubset(_peer_dates | _episode_date_anchors(live_target))):
+                        elif _has_conflicting_date(live_target, _owner_text, now=_now, date_order=_date_order):
+                            owner_dates = _text_calendar_dates(_owner_text, date_order=_date_order)
+                            if not (
+                                owner_dates
+                                and owner_dates.issubset(
+                                    _peer_dates | _episode_date_anchors(live_target, date_order=_date_order)
+                                )
+                            ):
                                 return {"reason": "conflicting_completion_date"}
                         combined_by_id: Dict[str, Dict[str, Any]] = {f["id"]: f for f in _turn_pending}
                         for pf in live_pending:
@@ -2123,17 +2130,21 @@ class AstakosCurator:
                             full_owner_text=_owner_text,
                             peer_resolved_ids=_peer_ids,
                             now=_now,
+                            date_order=_date_order,
                         )
                         if len(competing) >= 2 and len(_adv_ids) == 1 and live_target.get("id") == _adv_ids[0]:
                             # A single verified recent reminder provides conversational context for a
                             # brief confirmation ("Yes"/"Done"), provided owner text does not hit a
                             # unique identifying token of another structural competitor.
-                            owner_toks = _followup_mod._owner_identifying_tokens(_owner_text)
-                            target_toks = _followup_mod._episode_identifying_tokens(live_target)
+                            owner_toks = _followup_mod._owner_identifying_tokens(_owner_text, date_order=_date_order)
+                            target_toks = _followup_mod._episode_identifying_tokens(live_target, date_order=_date_order)
                             hits_other = any(
                                 str(f.get("id") or "") != _adv_ids[0]
                                 and str(f.get("id") or "") not in _turn_added_ids
-                                and bool(owner_toks & (_followup_mod._episode_identifying_tokens(f) - target_toks))
+                                and bool(
+                                    owner_toks
+                                    & (_followup_mod._episode_identifying_tokens(f, date_order=_date_order) - target_toks)
+                                )
                                 for f in competing
                             )
                             if not hits_other:

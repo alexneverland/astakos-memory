@@ -6,7 +6,7 @@ introducing any runtime dependency on the Bridge package or altering the SQLite 
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import re
 import unicodedata
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -429,7 +429,8 @@ _RAW_AMBIGUITY_STOPWORDS = (
 _AMBIGUITY_STOPWORDS = frozenset(fold_greek(w) for w in _RAW_AMBIGUITY_STOPWORDS)
 _HEX_ID_RE = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
 _CALENDAR_ISO_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
-_CALENDAR_DM_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/\d{2,4})?\b")
+_CALENDAR_DOT_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b")
+_CALENDAR_SLASH_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b")
 
 
 def _bilingual_identifying_stems(text: str) -> set[str]:
@@ -461,27 +462,121 @@ def _bilingual_identifying_stems(text: str) -> set[str]:
     return out
 
 
-def _owner_identifying_tokens(text: str) -> set[str]:
+def _slash_day_month_candidates(
+    first: int,
+    second: int,
+    year_str: Optional[str],
+    date_order: Optional[str],
+) -> List[Tuple[int, int, Optional[int]]]:
+    """Return valid ``(day, month, full_year)`` interpretations for a slash date.
+
+    Matches ``text_norm._slash_dates`` order semantics: ``mdy`` parses ``M/D``,
+    ``dmy`` parses ``D/M``, and ``None`` returns both valid interpretations so
+    ambiguous tokens fail closed in disambiguation without causing false conflicts.
+    """
+    if not year_str:
+        full_year: Optional[int] = None
+        check_year = 2000
+    elif len(year_str) == 4:
+        yr = int(year_str)
+        if not (1900 <= yr <= 2100):
+            return []
+        full_year = yr
+        check_year = yr
+    elif len(year_str) == 2:
+        full_year = None
+        check_year = 2000
+    else:
+        return []
+    pairs: Tuple[Tuple[int, int], ...] = (
+        ((first, second),) if date_order == "mdy" else ((second, first),)
+    )
+    if date_order is None:
+        pairs += ((first, second),)
+    seen: set[Tuple[int, int]] = set()
+    out: List[Tuple[int, int, Optional[int]]] = []
+    for month, day in pairs:
+        try:
+            date(check_year, month, day)
+        except ValueError:
+            continue
+        key = (day, month)
+        if key not in seen:
+            seen.add(key)
+            out.append((day, month, full_year))
+    return out
+
+
+def _owner_identifying_tokens(text: str, *, date_order: Optional[str] = None) -> set[str]:
     """Extract identifying stems and numeric date tokens from owner-authored text."""
     raw = text or ""
     tokens = _bilingual_identifying_stems(raw)
-    for num in re.findall(r"(?<!\w)\d{1,4}(?!\w)", raw):
+    mask_spans: List[Tuple[int, int]] = []
+    for m in _CALENDAR_ISO_RE.finditer(raw):
+        yi, mi, di = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if not (1900 <= yi <= 2100):
+            continue
+        try:
+            date(yi, mi, di)
+        except ValueError:
+            continue
+        mask_spans.append(m.span())
+        tokens.add(f"{yi:04d}-{mi:02d}-{di:02d}")
+        tokens.add(f"{yi:04d}")
+        tokens.add(f"{di}/{mi}")
+        tokens.add(f"{di}")
+        tokens.add(f"{di:02d}")
+    for m in _CALENDAR_DOT_RE.finditer(raw):
+        di, mi, yi = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if not (1900 <= yi <= 2100):
+            continue
+        try:
+            date(yi, mi, di)
+        except ValueError:
+            continue
+        mask_spans.append(m.span())
+        tokens.add(f"{yi:04d}-{mi:02d}-{di:02d}")
+        tokens.add(f"{yi:04d}")
+        tokens.add(f"{di}/{mi}")
+        tokens.add(f"{di}")
+        tokens.add(f"{di:02d}")
+    for m in _CALENDAR_SLASH_RE.finditer(raw):
+        cands = _slash_day_month_candidates(int(m.group(1)), int(m.group(2)), m.group(3), date_order)
+        if not cands:
+            continue
+        mask_spans.append(m.span())
+        if len(cands) == 1:
+            di, mi, fy = cands[0]
+            tokens.add(f"{di}/{mi}")
+            tokens.add(f"{di}")
+            tokens.add(f"{di:02d}")
+            if fy is not None:
+                tokens.add(f"{fy:04d}")
+                tokens.add(f"{fy:04d}-{mi:02d}-{di:02d}")
+        else:
+            fy = cands[0][2]
+            if fy is not None:
+                tokens.add(f"{fy:04d}")
+    if mask_spans:
+        chars = list(raw)
+        for start, end in mask_spans:
+            chars[start:end] = " " * (end - start)
+        masked_raw = "".join(chars)
+    else:
+        masked_raw = raw
+    for num in re.findall(r"(?<!\w)\d{1,4}(?!\w)", masked_raw):
         tokens.add(num)
         stripped = num.lstrip("0")
         if stripped:
             tokens.add(stripped)
-    for iso in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", raw):
-        tokens.add(iso)
-        _y, m, d = iso.split("-")
-        tokens.add(f"{d.lstrip('0') or '0'}/{m.lstrip('0') or '0'}")
-    for dm in re.findall(r"\b(\d{1,2})/(\d{1,2})(?:/\d{2,4})?\b", raw):
-        d, m = dm[0].lstrip("0") or "0", dm[1].lstrip("0") or "0"
-        tokens.add(f"{d}/{m}")
-        tokens.add(d)
     return tokens
 
 
-def _episode_identifying_tokens(fact: Mapping[str, Any]) -> set[str]:
+def _episode_identifying_tokens(
+    fact: Mapping[str, Any],
+    *,
+    date_order: Optional[str] = None,
+) -> set[str]:
     """Extract human-facing distinguishing stems and date anchors for a tracked follow-up.
 
     Intentionally excludes internal IDs, ``slot_key``, and ``episode_key`` so generic
@@ -499,7 +594,7 @@ def _episode_identifying_tokens(fact: Mapping[str, Any]) -> set[str]:
         )
         if part
     )
-    tokens = _owner_identifying_tokens(body)
+    tokens = _owner_identifying_tokens(body, date_order=date_order)
     for key in ("start_at", "due_at", "check_at", "eta", "end_at"):
         raw_date = fv.get(key)
         if isinstance(raw_date, str) and raw_date.strip():
@@ -524,29 +619,46 @@ def _episode_topic_stems(fact: Mapping[str, Any]) -> set[str]:
     return _bilingual_identifying_stems(" ".join(p for p in parts if p))
 
 
-def _text_calendar_dates(text: str) -> set[str]:
-    """Extract normalized ``d/m`` calendar dates from explicit ISO or slash dates only."""
+def _text_calendar_dates(text: str, *, date_order: Optional[str] = None) -> set[str]:
+    """Extract normalized ``d/m`` calendar dates from explicit ISO, dotted, or slash dates."""
     raw = text or ""
     dates: set[str] = set()
-    for _y, m, d in _CALENDAR_ISO_RE.findall(raw):
-        mi, di = int(m), int(d)
-        if 1 <= mi <= 12 and 1 <= di <= 31:
-            dates.add(f"{di}/{mi}")
-    for d, m in _CALENDAR_DM_RE.findall(raw):
-        di, mi = int(d), int(m)
-        if 1 <= mi <= 12 and 1 <= di <= 31:
+    for y, m, d in _CALENDAR_ISO_RE.findall(raw):
+        yi, mi, di = int(y), int(m), int(d)
+        if not (1900 <= yi <= 2100):
+            continue
+        try:
+            date(yi, mi, di)
+        except ValueError:
+            continue
+        dates.add(f"{di}/{mi}")
+    for d, m, y in _CALENDAR_DOT_RE.findall(raw):
+        di, mi, yi = int(d), int(m), int(y)
+        if not (1900 <= yi <= 2100):
+            continue
+        try:
+            date(yi, mi, di)
+        except ValueError:
+            continue
+        dates.add(f"{di}/{mi}")
+    for first, second, year_str in _CALENDAR_SLASH_RE.findall(raw):
+        for di, mi, _fy in _slash_day_month_candidates(int(first), int(second), year_str, date_order):
             dates.add(f"{di}/{mi}")
     return dates
 
 
-def _episode_date_anchors(fact: Mapping[str, Any]) -> set[str]:
+def _episode_date_anchors(
+    fact: Mapping[str, Any],
+    *,
+    date_order: Optional[str] = None,
+) -> set[str]:
     """Return normalized ``d/m`` calendar date anchors from schedule fields and content."""
     fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
-    dates = _text_calendar_dates(str(fact.get("content") or ""))
+    dates = _text_calendar_dates(str(fact.get("content") or ""), date_order=date_order)
     for key in ("start_at", "due_at", "check_at", "eta", "end_at"):
         raw_date = fv.get(key)
         if isinstance(raw_date, str) and raw_date.strip():
-            dates |= _text_calendar_dates(raw_date.strip()[:10])
+            dates |= _text_calendar_dates(raw_date.strip()[:10], date_order=date_order)
     return dates
 
 
@@ -555,16 +667,17 @@ def _has_conflicting_date(
     owner_text: str,
     *,
     now: Optional[datetime] = None,
+    date_order: Optional[str] = None,
 ) -> bool:
     """Return True iff owner text states explicit calendar date(s) conflicting with target.
 
     Allows mentioning the reference date ``now`` (e.g. "on 30/12 I finished the 16/12 task"
     or "finished on 30/12"). Ignores bare day numbers so non-date quantities never collide.
     """
-    owner_dates = _text_calendar_dates(owner_text)
+    owner_dates = _text_calendar_dates(owner_text, date_order=date_order)
     if not owner_dates:
         return False
-    target_dates = _episode_date_anchors(target)
+    target_dates = _episode_date_anchors(target, date_order=date_order)
     if not target_dates:
         return False
     if owner_dates & target_dates:
@@ -583,7 +696,12 @@ def _has_conflicting_date(
     return True
 
 
-def _is_close_sibling(target: Mapping[str, Any], cand: Mapping[str, Any]) -> bool:
+def _is_close_sibling(
+    target: Mapping[str, Any],
+    cand: Mapping[str, Any],
+    *,
+    date_order: Optional[str] = None,
+) -> bool:
     """True when ``cand`` is a plausible same-category competing sibling for ``target``.
 
     Only close siblings may veto a uniquely identified target via ``other_unique_hit``;
@@ -608,9 +726,9 @@ def _is_close_sibling(target: Mapping[str, Any], cand: Mapping[str, Any]) -> boo
     elif not t_ent and not c_ent:
         ent_compat = True
     elif not t_ent:
-        ent_compat = bool(c_ent_stems and (c_ent_stems & _episode_identifying_tokens(target)))
+        ent_compat = bool(c_ent_stems and (c_ent_stems & _episode_identifying_tokens(target, date_order=date_order)))
     else:
-        ent_compat = bool(t_ent_stems and (t_ent_stems & _episode_identifying_tokens(cand)))
+        ent_compat = bool(t_ent_stems and (t_ent_stems & _episode_identifying_tokens(cand, date_order=date_order)))
     if not ent_compat:
         return False
     t_topic = _episode_topic_stems(target)
@@ -630,6 +748,7 @@ def competing_pending_followups(
     full_owner_text: Optional[str] = None,
     peer_resolved_ids: Sequence[str] = (),
     now: Optional[datetime] = None,
+    date_order: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Return genuinely competing active pending follow-ups for ``target``.
 
@@ -699,10 +818,12 @@ def competing_pending_followups(
                 one_unscoped_related = True
             elif not target_ent:
                 if target_toks_cache is None:
-                    target_toks_cache = _episode_identifying_tokens(target)
+                    target_toks_cache = _episode_identifying_tokens(target, date_order=date_order)
                 one_unscoped_related = bool(cand_ent_stems and (cand_ent_stems & target_toks_cache))
             else:
-                one_unscoped_related = bool(target_ent_stems and (target_ent_stems & _episode_identifying_tokens(candidate)))
+                one_unscoped_related = bool(
+                    target_ent_stems and (target_ent_stems & _episode_identifying_tokens(candidate, date_order=date_order))
+                )
         same_cat_shared_topic = bool(
             target_cat and cand_cat == target_cat and target_topic and (target_topic & _episode_topic_stems(candidate))
         )
@@ -722,9 +843,12 @@ def competing_pending_followups(
     ):
         return [same_owner_by_id[target_id]]
 
-    owner_tokens = _owner_identifying_tokens(owner_text)
+    owner_tokens = _owner_identifying_tokens(owner_text, date_order=date_order)
     competing: Dict[str, Dict[str, Any]] = dict(structural_by_id)
-    tokens_by_id = {cid: _episode_identifying_tokens(fact) for cid, fact in competing.items()}
+    tokens_by_id = {
+        cid: _episode_identifying_tokens(fact, date_order=date_order)
+        for cid, fact in competing.items()
+    }
     target_tokens = tokens_by_id[target_id]
     target_overlap = owner_tokens & target_tokens
 
@@ -751,7 +875,11 @@ def competing_pending_followups(
     # Allow resolution only if owner evidence matches a token unique to target among
     # structural competitors AND matches NO unique token of any close sibling.
     # Disjoint peer resolutions are excluded from full-message cross-veto only.
-    full_tokens = _owner_identifying_tokens(full_owner_text) if full_owner_text is not None else owner_tokens
+    full_tokens = (
+        _owner_identifying_tokens(full_owner_text, date_order=date_order)
+        if full_owner_text is not None
+        else owner_tokens
+    )
     peer_ids = set(peer_resolved_ids or ())
     target_other_union: set[str] = set()
     for cid in competing:
@@ -762,7 +890,7 @@ def competing_pending_followups(
         other_unique_hit = False
         target_fact = competing[target_id]
         for cid, cand in competing.items():
-            if cid == target_id or not _is_close_sibling(target_fact, cand):
+            if cid == target_id or not _is_close_sibling(target_fact, cand, date_order=date_order):
                 continue
             other_union: set[str] = set()
             for ocid in competing:
