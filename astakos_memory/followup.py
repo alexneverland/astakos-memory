@@ -6,6 +6,7 @@ introducing any runtime dependency on the Bridge package or altering the SQLite 
 
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
 import re
 import unicodedata
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -414,7 +415,7 @@ def followup_sort_key(fact: Mapping[str, Any]) -> Tuple[str, str, str]:
     return (anchor or "9999-99-99", created, str(fact.get("id") or ""))
 
 
-_AMBIGUITY_STOPWORDS = frozenset({
+_RAW_AMBIGUITY_STOPWORDS = (
     "στο", "στη", "στην", "στον", "στου", "στησ", "στα", "στις", "στους",
     "του", "τησ", "των", "τον", "την", "τοις", "το", "τα", "τις", "τους",
     "ενα", "ενας", "μια", "για", "απο", "και", "που", "πωσ", "οτι", "εδω",
@@ -424,8 +425,41 @@ _AMBIGUITY_STOPWORDS = frozenset({
     "when", "where", "how", "does", "are", "was", "her", "his", "its", "our",
     "your", "their", "them", "been", "have", "has", "had", "not", "yes", "all",
     "one", "already", "done", "just", "now", "about",
-})
+)
+_AMBIGUITY_STOPWORDS = frozenset(fold_greek(w) for w in _RAW_AMBIGUITY_STOPWORDS)
 _HEX_ID_RE = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
+_CALENDAR_ISO_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_CALENDAR_DOT_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b")
+_CALENDAR_SLASH_RE = re.compile(
+    r"(?<![\w/.-])(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?(?![\w/-]|\.\w)"
+)
+_MEASUREMENT_UNIT_AFTER_RE = re.compile(
+    r"^\s+(?:inch(?:es)?|in\.|ft|feet|foot|yd|yards?|miles?|mm|cm|km|meters?|metres?|"
+    r"oz|ounces?|lb|lbs|pounds?|mg|grams?|kg|ml|liters?|litres?|"
+    r"tsp|teaspoons?|tbsp|tablespoons?|cups?|pints?|quarts?|gal(?:lons?)?|"
+    r"psi|hp|volts?|amps?|watts?|tablets?|pills?|capsules?|doses?|drops?|scoops?|slices?|"
+    r"ιντσ(?:α|εσ)|χιλιοστ\w*|εκατοστ\w*|μετρ\w*|κιλ\w*|γραμμ\w*|λιτρ\w*|"
+    r"κουπ\w*|κουταλ\w*|χαπ\w*|δοσ\w*|σταγον\w*)(?![^\W_])",
+    re.IGNORECASE,
+)
+
+
+def _is_fractional_measurement(
+    raw: str,
+    start: int,
+    end: int,
+    first: int,
+    second: int,
+    year_str: Optional[str],
+) -> bool:
+    """Return True when a yearless slash match is a fractional quantity/measurement."""
+    if year_str is not None:
+        return False
+    if raw[end:end + 1] in {'"', "'", "″", "′", "”"}:
+        return True
+    if 1 <= first < second and re.search(r"(?:^|\s)\d+\s+$", raw[:start]):
+        return True
+    return bool(_MEASUREMENT_UNIT_AFTER_RE.match(fold_greek(raw[end:])))
 
 
 def _bilingual_identifying_stems(text: str) -> set[str]:
@@ -457,27 +491,124 @@ def _bilingual_identifying_stems(text: str) -> set[str]:
     return out
 
 
-def _owner_identifying_tokens(text: str) -> set[str]:
+def _slash_day_month_candidates(
+    first: int,
+    second: int,
+    year_str: Optional[str],
+    date_order: Optional[str],
+) -> List[Tuple[int, int, Optional[int]]]:
+    """Return valid ``(day, month, full_year)`` interpretations for a slash date.
+
+    Matches ``text_norm._slash_dates`` order semantics: ``mdy`` parses ``M/D``,
+    ``dmy`` parses ``D/M``, and ``None`` returns both valid interpretations so
+    ambiguous tokens fail closed in disambiguation without causing false conflicts.
+    """
+    if not year_str:
+        full_year: Optional[int] = None
+        check_year = 2000
+    elif len(year_str) == 4:
+        yr = int(year_str)
+        if not (1900 <= yr <= 2100):
+            return []
+        full_year = yr
+        check_year = yr
+    elif len(year_str) == 2:
+        full_year = None
+        check_year = 2000
+    else:
+        return []
+    pairs: Tuple[Tuple[int, int], ...] = (
+        ((first, second),) if date_order == "mdy" else ((second, first),)
+    )
+    if date_order is None:
+        pairs += ((first, second),)
+    seen: set[Tuple[int, int]] = set()
+    out: List[Tuple[int, int, Optional[int]]] = []
+    for month, day in pairs:
+        try:
+            date(check_year, month, day)
+        except ValueError:
+            continue
+        key = (day, month)
+        if key not in seen:
+            seen.add(key)
+            out.append((day, month, full_year))
+    return out
+
+
+def _owner_identifying_tokens(text: str, *, date_order: Optional[str] = None) -> set[str]:
     """Extract identifying stems and numeric date tokens from owner-authored text."""
     raw = text or ""
     tokens = _bilingual_identifying_stems(raw)
-    for num in re.findall(r"(?<!\w)\d{1,4}(?!\w)", raw):
+    mask_spans: List[Tuple[int, int]] = []
+    for m in _CALENDAR_ISO_RE.finditer(raw):
+        yi, mi, di = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if not (1900 <= yi <= 2100):
+            continue
+        try:
+            date(yi, mi, di)
+        except ValueError:
+            continue
+        mask_spans.append(m.span())
+        tokens.add(f"{yi:04d}-{mi:02d}-{di:02d}")
+        tokens.add(f"{yi:04d}")
+        tokens.add(f"{di}/{mi}")
+        tokens.add(f"{di}")
+        tokens.add(f"{di:02d}")
+    for m in _CALENDAR_DOT_RE.finditer(raw):
+        di, mi, yi = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if not (1900 <= yi <= 2100):
+            continue
+        try:
+            date(yi, mi, di)
+        except ValueError:
+            continue
+        mask_spans.append(m.span())
+        tokens.add(f"{yi:04d}-{mi:02d}-{di:02d}")
+        tokens.add(f"{yi:04d}")
+        tokens.add(f"{di}/{mi}")
+        tokens.add(f"{di}")
+        tokens.add(f"{di:02d}")
+    for m in _CALENDAR_SLASH_RE.finditer(raw):
+        first, second, year_str = int(m.group(1)), int(m.group(2)), m.group(3)
+        if _is_fractional_measurement(raw, m.start(), m.end(), first, second, year_str):
+            continue
+        cands = _slash_day_month_candidates(first, second, year_str, date_order)
+        if not cands:
+            continue
+        mask_spans.append(m.span())
+        if len(cands) == 1:
+            di, mi, fy = cands[0]
+            tokens.add(f"{di}/{mi}")
+            tokens.add(f"{di}")
+            tokens.add(f"{di:02d}")
+            if fy is not None:
+                tokens.add(f"{fy:04d}")
+                tokens.add(f"{fy:04d}-{mi:02d}-{di:02d}")
+        else:
+            fy = cands[0][2]
+            if fy is not None:
+                tokens.add(f"{fy:04d}")
+    if mask_spans:
+        chars = list(raw)
+        for start, end in mask_spans:
+            chars[start:end] = " " * (end - start)
+        masked_raw = "".join(chars)
+    else:
+        masked_raw = raw
+    for num in re.findall(r"(?<!\w)\d{1,4}(?!\w)", masked_raw):
         tokens.add(num)
         stripped = num.lstrip("0")
         if stripped:
             tokens.add(stripped)
-    for iso in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", raw):
-        tokens.add(iso)
-        _y, m, d = iso.split("-")
-        tokens.add(f"{d.lstrip('0') or '0'}/{m.lstrip('0') or '0'}")
-    for dm in re.findall(r"\b(\d{1,2})/(\d{1,2})(?:/\d{2,4})?\b", raw):
-        d, m = dm[0].lstrip("0") or "0", dm[1].lstrip("0") or "0"
-        tokens.add(f"{d}/{m}")
-        tokens.add(d)
     return tokens
 
 
-def _episode_identifying_tokens(fact: Mapping[str, Any]) -> set[str]:
+def _episode_identifying_tokens(
+    fact: Mapping[str, Any],
+    *,
+    date_order: Optional[str] = None,
+) -> set[str]:
     """Extract human-facing distinguishing stems and date anchors for a tracked follow-up.
 
     Intentionally excludes internal IDs, ``slot_key``, and ``episode_key`` so generic
@@ -495,7 +626,7 @@ def _episode_identifying_tokens(fact: Mapping[str, Any]) -> set[str]:
         )
         if part
     )
-    tokens = _owner_identifying_tokens(body)
+    tokens = _owner_identifying_tokens(body, date_order=date_order)
     for key in ("start_at", "due_at", "check_at", "eta", "end_at"):
         raw_date = fv.get(key)
         if isinstance(raw_date, str) and raw_date.strip():
@@ -520,6 +651,229 @@ def _episode_topic_stems(fact: Mapping[str, Any]) -> set[str]:
     return _bilingual_identifying_stems(" ".join(p for p in parts if p))
 
 
+_FIXED_DATE_CATEGORIES = frozenset({"appointment"})
+CalendarDate = Tuple[Optional[int], int, int]
+
+
+def _text_calendar_date_mentions(
+    text: str,
+    *,
+    date_order: Optional[str] = None,
+) -> List[set[CalendarDate]]:
+    """Return one ``set[CalendarDate]`` per explicit ISO, dotted, or slash date mention."""
+    raw = text or ""
+    mentions: List[set[CalendarDate]] = []
+    for y, m, d in _CALENDAR_ISO_RE.findall(raw):
+        yi, mi, di = int(y), int(m), int(d)
+        if not (1900 <= yi <= 2100):
+            continue
+        try:
+            date(yi, mi, di)
+        except ValueError:
+            continue
+        mentions.append({(yi, mi, di)})
+    for d, m, y in _CALENDAR_DOT_RE.findall(raw):
+        di, mi, yi = int(d), int(m), int(y)
+        if not (1900 <= yi <= 2100):
+            continue
+        try:
+            date(yi, mi, di)
+        except ValueError:
+            continue
+        mentions.append({(yi, mi, di)})
+    for m in _CALENDAR_SLASH_RE.finditer(raw):
+        first, second, year_str = int(m.group(1)), int(m.group(2)), m.group(3)
+        if _is_fractional_measurement(raw, m.start(), m.end(), first, second, year_str):
+            continue
+        cands = {
+            (fy, mi, di)
+            for di, mi, fy in _slash_day_month_candidates(first, second, year_str, date_order)
+        }
+        if cands:
+            mentions.append(cands)
+    return mentions
+
+
+def _text_calendar_dates(text: str, *, date_order: Optional[str] = None) -> set[CalendarDate]:
+    """Extract normalized ``(year|None, month, day)`` dates from ISO, dotted, or slash dates."""
+    dates: set[CalendarDate] = set()
+    for mention in _text_calendar_date_mentions(text, date_order=date_order):
+        dates |= mention
+    return dates
+
+
+def _episode_date_anchors(
+    fact: Mapping[str, Any],
+    *,
+    date_order: Optional[str] = None,
+) -> set[CalendarDate]:
+    """Return normalized ``(year|None, month, day)`` anchors from schedule fields and content."""
+    fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
+    dates = _text_calendar_dates(str(fact.get("content") or ""), date_order=date_order)
+    for key in ("start_at", "due_at", "check_at", "eta", "end_at"):
+        raw_date = fv.get(key)
+        if isinstance(raw_date, str) and raw_date.strip():
+            dates |= _text_calendar_dates(raw_date.strip()[:10], date_order=date_order)
+    return dates
+
+
+def _dates_match(a: CalendarDate, b: CalendarDate) -> bool:
+    return a[1] == b[1] and a[2] == b[2] and (a[0] is None or b[0] is None or a[0] == b[0])
+
+
+def _date_sets_intersect(left: set[CalendarDate], right: set[CalendarDate]) -> bool:
+    return any(_dates_match(a, b) for a in left for b in right)
+
+
+def _date_set_covered(dates: set[CalendarDate], allowed: set[CalendarDate]) -> bool:
+    return bool(dates) and all(any(_dates_match(d, a) for a in allowed) for d in dates)
+
+
+def _reference_dates(now: Optional[datetime]) -> set[CalendarDate]:
+    ref_dates: set[CalendarDate] = set()
+    if now is not None:
+        if now.tzinfo is not None:
+            utc_now = now.astimezone(timezone.utc)
+            local_now = now.astimezone()
+            ref_dates.add((utc_now.year, utc_now.month, utc_now.day))
+            ref_dates.add((local_now.year, local_now.month, local_now.day))
+        else:
+            ref_dates.add((now.year, now.month, now.day))
+    return ref_dates
+
+
+def _fact_observed_dates(fact: Mapping[str, Any]) -> set[date]:
+    out: set[date] = set()
+    for key in ("observed_at", "created_at"):
+        raw = fact.get(key)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        candidate = raw.strip()
+        if candidate.endswith(("Z", "z")):
+            candidate = candidate[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(candidate)
+        except ValueError:
+            continue
+        if dt.tzinfo is not None:
+            out.add(dt.astimezone(timezone.utc).date())
+            out.add(dt.astimezone().date())
+        else:
+            out.add(dt.date())
+    return out
+
+
+def _has_conflicting_date(
+    target: Mapping[str, Any],
+    owner_text: str,
+    *,
+    now: Optional[datetime] = None,
+    date_order: Optional[str] = None,
+    has_competing_sibling: bool = False,
+) -> bool:
+    """Return True iff owner text states explicit calendar date(s) conflicting with target.
+
+    - Always rejects explicit wrong-year references matching a target month/day with a
+      different year (e.g. ``16/12/2025`` against ``2026-12-16``).
+    - Allows mentioning the target anchor date(s) or reference date ``now``.
+    - For non-fixed-date categories (i.e. not ``appointment``) with no competing close
+      sibling, also allows a plausible retrospective/actual completion date within
+      ``[min(target_anchor, observed_at, created_at), max(ref_dates)]``.
+    - Ignores bare day numbers so non-date quantities never collide.
+    """
+    mentions = _text_calendar_date_mentions(owner_text, date_order=date_order)
+    if not mentions:
+        return False
+    target_dates = _episode_date_anchors(target, date_order=date_order)
+    if not target_dates:
+        return False
+    ref_dates = _reference_dates(now)
+    allowed_exact = target_dates | ref_dates
+    fv = project_followup_for_shortlist(target.get("structured_value")) or {}
+    cat = canonical_category(fv.get("category"))
+    earliest_valid_day: Optional[date] = None
+    latest_valid_day: Optional[date] = None
+    if cat not in _FIXED_DATE_CATEGORIES and not has_competing_sibling and ref_dates:
+        boundary_dates = {date(y, m, d) for y, m, d in target_dates if y is not None} | _fact_observed_dates(target)
+        if boundary_dates:
+            earliest_valid_day = min(boundary_dates)
+            latest_valid_day = max(date(y, m, d) for y, m, d in ref_dates if y is not None)
+    for cands in mentions:
+        for oy, om, od in cands:
+            if oy is None:
+                continue
+            if any(ty is not None and tm == om and td == od and oy != ty for ty, tm, td in target_dates):
+                if not any(_dates_match((oy, om, od), ad) for ad in allowed_exact):
+                    return True
+        if _date_sets_intersect(cands, allowed_exact):
+            continue
+        retro_ok = False
+        if earliest_valid_day is not None and latest_valid_day is not None:
+            for oy, om, od in cands:
+                if oy is not None:
+                    try:
+                        cand_day = date(oy, om, od)
+                    except ValueError:
+                        continue
+                    if earliest_valid_day <= cand_day <= latest_valid_day:
+                        retro_ok = True
+                        break
+                else:
+                    for yr in range(earliest_valid_day.year, min(latest_valid_day.year, earliest_valid_day.year + 2) + 1):
+                        try:
+                            cand_day = date(yr, om, od)
+                        except ValueError:
+                            continue
+                        if earliest_valid_day <= cand_day <= latest_valid_day:
+                            retro_ok = True
+                            break
+                    if retro_ok:
+                        break
+        if not retro_ok:
+            return True
+    return False
+
+
+def _is_close_sibling(
+    target: Mapping[str, Any],
+    cand: Mapping[str, Any],
+    *,
+    date_order: Optional[str] = None,
+) -> bool:
+    """True when ``cand`` is a plausible same-category competing sibling for ``target``.
+
+    Only close siblings may veto a uniquely identified target via ``other_unique_hit``;
+    unrelated entities/categories/topics are never allowed to veto via incidental overlap.
+    """
+    if str(cand.get("owner_user_id") or "") != str(target.get("owner_user_id") or ""):
+        return False
+    t_fv = project_followup_for_shortlist(target.get("structured_value")) or {}
+    c_fv = project_followup_for_shortlist(cand.get("structured_value")) or {}
+    if _followup_is_agent_owned(t_fv) != _followup_is_agent_owned(c_fv):
+        return False
+    t_cat = canonical_category(t_fv.get("category"))
+    c_cat = canonical_category(c_fv.get("category"))
+    if not t_cat or c_cat != t_cat:
+        return False
+    t_ent = fold_greek(str(target.get("entity") or "")).strip()
+    c_ent = fold_greek(str(cand.get("entity") or "")).strip()
+    t_ent_stems = _bilingual_identifying_stems(str(target.get("entity") or ""))
+    c_ent_stems = _bilingual_identifying_stems(str(cand.get("entity") or ""))
+    if t_ent and c_ent:
+        ent_compat = (c_ent == t_ent) or bool(t_ent_stems and c_ent_stems and (t_ent_stems & c_ent_stems))
+    elif not t_ent and not c_ent:
+        ent_compat = True
+    elif not t_ent:
+        ent_compat = bool(c_ent_stems and (c_ent_stems & _episode_identifying_tokens(target, date_order=date_order)))
+    else:
+        ent_compat = bool(t_ent_stems and (t_ent_stems & _episode_identifying_tokens(cand, date_order=date_order)))
+    if not ent_compat:
+        return False
+    t_topic = _episode_topic_stems(target)
+    c_topic = _episode_topic_stems(cand)
+    return (not t_topic) or (not c_topic) or bool(t_topic & c_topic)
+
+
 def _followup_is_agent_owned(fv: Mapping[str, Any]) -> bool:
     return "responsibility" in fv and normalize_followup_responsibility(fv.get("responsibility")) == "agent"
 
@@ -529,6 +883,10 @@ def competing_pending_followups(
     all_pending: Sequence[Mapping[str, Any]],
     *,
     owner_text: Optional[str] = None,
+    full_owner_text: Optional[str] = None,
+    peer_resolved_ids: Sequence[str] = (),
+    now: Optional[datetime] = None,
+    date_order: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Return genuinely competing active pending follow-ups for ``target``.
 
@@ -536,16 +894,19 @@ def competing_pending_followups(
     - Always scope to same ``owner_user_id`` and matching responsibility class
       (``responsibility="agent"`` tasks never compete with owner-facing follow-ups).
     - Do NOT treat unrelated non-empty entities as competing solely because they
-      share a canonical category (e.g. two unrelated ``task`` items).
+      share a canonical category or incidental body tokens.
     - Structural competition holds when:
       1. Both share the same normalized entity (or intersecting entity stems), OR
-      2. They share a canonical category AND at least one has an empty entity, OR
-      3. They share a canonical category AND overlapping topic stems (attribute/title).
-    - When ``owner_text`` is provided (live completion disambiguation), allow
-      resolution when owner-authored evidence uniquely identifies ``target`` (via
-      explicit 32-hex ID or unique identifying tokens/date anchors not present in any
-      other matched candidate), while refusing to guess on bare/generic replies or
-      model-selected IDs alone.
+      2. Both have an empty entity and share a canonical category, OR
+      3. One has an empty entity, they share a canonical category, AND the unscoped
+         item mentions the other's entity stems or shares topic stems, OR
+      4. They share a canonical category AND overlapping topic stems (attribute/title).
+    - When ``owner_text`` is provided (either the full owner turn or a verified
+      op-specific ``evidence_span``), allow resolution when owner-authored evidence
+      uniquely identifies ``target`` (via explicit 32-hex ID or unique identifying
+      tokens/date anchors) without hitting any unique token of a close sibling.
+      When multiple independent ops carry disjoint verified ``evidence_span``s,
+      ``peer_resolved_ids`` prevents one resolved peer from vetoing the other.
     """
     owner = str(target.get("owner_user_id") or "")
     target_id = str(target.get("id") or "")
@@ -555,6 +916,7 @@ def competing_pending_followups(
     target_cat = canonical_category(target_fv.get("category"))
     target_is_agent = _followup_is_agent_owned(target_fv)
     target_topic = _episode_topic_stems(target)
+    target_toks_cache: Optional[set[str]] = None
 
     same_owner_by_id: Dict[str, Dict[str, Any]] = {}
     if target_id and is_pending_tracked_followup(
@@ -587,13 +949,23 @@ def competing_pending_followups(
             (target_ent and cand_ent and cand_ent == target_ent)
             or (target_ent_stems and cand_ent_stems and (target_ent_stems & cand_ent_stems))
         )
-        same_cat_unscoped_ent = bool(
-            target_cat and cand_cat == target_cat and (not target_ent or not cand_ent)
-        )
+        both_unscoped_same_cat = bool(target_cat and cand_cat == target_cat and not target_ent and not cand_ent)
+        one_unscoped_related = False
+        if target_cat and cand_cat == target_cat and (not target_ent) != (not cand_ent):
+            if target_topic and (target_topic & _episode_topic_stems(candidate)):
+                one_unscoped_related = True
+            elif not target_ent:
+                if target_toks_cache is None:
+                    target_toks_cache = _episode_identifying_tokens(target, date_order=date_order)
+                one_unscoped_related = bool(cand_ent_stems and (cand_ent_stems & target_toks_cache))
+            else:
+                one_unscoped_related = bool(
+                    target_ent_stems and (target_ent_stems & _episode_identifying_tokens(candidate, date_order=date_order))
+                )
         same_cat_shared_topic = bool(
             target_cat and cand_cat == target_cat and target_topic and (target_topic & _episode_topic_stems(candidate))
         )
-        if same_entity or same_cat_unscoped_ent or same_cat_shared_topic:
+        if same_entity or both_unscoped_same_cat or one_unscoped_related or same_cat_shared_topic:
             structural_by_id[cid] = dict(candidate)
 
     if owner_text is None:
@@ -609,10 +981,21 @@ def competing_pending_followups(
     ):
         return [same_owner_by_id[target_id]]
 
-    owner_tokens = _owner_identifying_tokens(owner_text)
-    tokens_by_id = {cid: _episode_identifying_tokens(fact) for cid, fact in same_owner_by_id.items()}
+    owner_tokens = _owner_identifying_tokens(owner_text, date_order=date_order)
+    competing: Dict[str, Dict[str, Any]] = dict(structural_by_id)
+    tokens_by_id = {
+        cid: _episode_identifying_tokens(fact, date_order=date_order)
+        for cid, fact in competing.items()
+    }
     target_tokens = tokens_by_id[target_id]
     target_overlap = owner_tokens & target_tokens
+    same_cat_by_id = {
+        cid: fact for cid, fact in same_owner_by_id.items()
+        if cid == target_id
+        or (target_cat and canonical_category(
+            (project_followup_for_shortlist(fact.get("structured_value")) or {}).get("category")
+        ) == target_cat)
+    }
 
     if not target_overlap:
         # Owner text names nothing from the target (e.g. bare "Done." / "The second one").
@@ -620,33 +1003,30 @@ def competing_pending_followups(
         # canonical category exists; allow when only unrelated-category items remain.
         if len(structural_by_id) >= 2:
             return sorted(structural_by_id.values(), key=followup_sort_key)
-        same_cat = {
-            cid: fact for cid, fact in same_owner_by_id.items()
-            if cid == target_id
-            or (target_cat and canonical_category(
-                (project_followup_for_shortlist(fact.get("structured_value")) or {}).get("category")
-            ) == target_cat)
-        }
-        if len(same_cat) >= 2:
-            return sorted(same_cat.values(), key=followup_sort_key)
+        if len(same_cat_by_id) >= 2:
+            return sorted(same_cat_by_id.values(), key=followup_sort_key)
         return [same_owner_by_id[target_id]]
 
-    # Include any structurally competing item plus any same-owner item whose tokens
-    # also overlap the owner message (even if entity/category differ).
-    competing: Dict[str, Dict[str, Any]] = dict(structural_by_id)
-    for cid, fact in same_owner_by_id.items():
-        if cid not in competing and (owner_tokens & tokens_by_id[cid]):
-            competing[cid] = fact
+    if len(same_cat_by_id) >= 2:
+        other_same_cat_tokens: set[str] = set(_bilingual_identifying_stems(target_cat))
+        for cid, fact in same_cat_by_id.items():
+            if cid != target_id:
+                other_same_cat_tokens |= _episode_identifying_tokens(fact, date_order=date_order)
+        if not (target_overlap - other_same_cat_tokens):
+            return sorted(same_cat_by_id.values(), key=followup_sort_key)
 
     if len(competing) <= 1:
         return [same_owner_by_id[target_id]]
 
-    # Allow resolution only if owner evidence matches a token unique to target and
-    # matches NO unique token of any other competing candidate.
-    matched_ids = [cid for cid in competing if owner_tokens & tokens_by_id[cid]]
-    if len(matched_ids) <= 1:
-        return [same_owner_by_id[target_id]]
-
+    # Allow resolution only if owner evidence matches a token unique to target among
+    # structural competitors AND matches NO unique token of any close sibling.
+    # Disjoint peer resolutions are excluded from full-message cross-veto only.
+    full_tokens = (
+        _owner_identifying_tokens(full_owner_text, date_order=date_order)
+        if full_owner_text is not None
+        else owner_tokens
+    )
+    peer_ids = set(peer_resolved_ids or ())
     target_other_union: set[str] = set()
     for cid in competing:
         if cid != target_id:
@@ -654,14 +1034,19 @@ def competing_pending_followups(
     target_unique = owner_tokens & (target_tokens - target_other_union)
     if target_unique:
         other_unique_hit = False
-        for cid in competing:
-            if cid == target_id:
+        target_fact = competing[target_id]
+        for cid, cand in competing.items():
+            if cid == target_id or not _is_close_sibling(target_fact, cand, date_order=date_order):
                 continue
-            other_union = target_tokens.copy()
+            other_union: set[str] = set()
             for ocid in competing:
-                if ocid != cid and ocid != target_id:
+                if ocid != cid:
                     other_union |= tokens_by_id[ocid]
-            if owner_tokens & (tokens_by_id[cid] - other_union):
+            cand_unique = tokens_by_id[cid] - other_union
+            if owner_tokens & cand_unique:
+                other_unique_hit = True
+                break
+            if cid not in peer_ids and (full_tokens & cand_unique):
                 other_unique_hit = True
                 break
         if not other_unique_hit:
