@@ -96,7 +96,7 @@ class LifecycleReviewPolicy:
     agent_undated_stale_days: int = 7
     recent_recall_grace_days: int = 7
     high_importance_floor: float = 0.85
-    enable_auto_archive: bool = True
+    enable_auto_archive: bool = False
     enable_agent_reconciliation: bool = False
     enable_duplicate_detection: bool = False
     semantic_dedup_enabled: bool = False
@@ -1545,6 +1545,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Inspect and report without writing.")
     parser.add_argument("--force", action="store_true", help="Run even if 6-hour watermark is not due.")
     parser.add_argument("--max-items", type=int, default=25, help="Max unresolved items per pass (1..200).")
+    parser.add_argument(
+        "--enable-auto-archive",
+        action="store_true",
+        help="Explicitly allow archiving eligible unconfirmed past events (default: diagnostic-only).",
+    )
     args = parser.parse_args(argv)
 
     home = Path(args.hermes_home).expanduser().resolve()
@@ -1568,7 +1573,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ctx = _resolve_cli_owner(home)
     store = AstakosStore(db_path, _NoopEmbedder(), profile_id=ctx.profile_id)
     try:
-        policy = LifecycleReviewPolicy(max_items_per_pass=max(1, min(200, int(args.max_items))))
+        policy = LifecycleReviewPolicy(
+            max_items_per_pass=max(1, min(200, int(args.max_items))),
+            enable_auto_archive=bool(args.enable_auto_archive),
+        )
         reviewer = LifecycleReviewer(store, hermes_home=home, policy=policy)
         report = reviewer.run_pass(ctx, force=bool(args.force), dry_run=bool(args.dry_run))
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))

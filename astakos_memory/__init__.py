@@ -653,15 +653,15 @@ class AstakosMemoryProvider(MemoryProvider):
             store = self._store
             home = self._hermes_home
             cfg = self._provider_config_snapshot
-        if not bool(cfg.get("lifecycle_review_enabled", True)):
+        if not _parse_bool_flag(cfg.get("lifecycle_review_enabled"), default=True):
             return
         try:
             policy = LifecycleReviewPolicy(
                 enabled=True,
-                enable_auto_archive=bool(cfg.get("lifecycle_auto_archive_enabled", False)),
-                enable_agent_reconciliation=bool(cfg.get("lifecycle_agent_reconciliation_enabled", False)),
-                enable_duplicate_detection=bool(cfg.get("lifecycle_duplicate_detection_enabled", False)),
-                semantic_dedup_enabled=bool(cfg.get("lifecycle_semantic_dedup_enabled", False)),
+                enable_auto_archive=_parse_bool_flag(cfg.get("lifecycle_auto_archive_enabled"), default=False),
+                enable_agent_reconciliation=_parse_bool_flag(cfg.get("lifecycle_agent_reconciliation_enabled"), default=False),
+                enable_duplicate_detection=_parse_bool_flag(cfg.get("lifecycle_duplicate_detection_enabled"), default=False),
+                semantic_dedup_enabled=_parse_bool_flag(cfg.get("lifecycle_semantic_dedup_enabled"), default=False),
             )
             reviewer = LifecycleReviewer(store, hermes_home=home, policy=policy, clock=self._now)
             if not reviewer.is_due():

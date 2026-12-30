@@ -313,6 +313,60 @@ class TestLifecycleStageA(unittest.TestCase):
         self.assertEqual(self.store.get_followup_lifecycle_review(fid_recent)["disposition"], "stale_unresolved")
         self.assertEqual(self.store.get_followup_lifecycle_review(fid_recent)["reason_code"], "recently_recalled_past_event")
 
+    def test_safe_defaults_first_startup_and_cli_dry_run_make_zero_archives(self):
+        import io
+        from contextlib import redirect_stdout
+        from astakos_memory import AstakosMemoryProvider
+        from astakos_memory.lifecycle_review import main as lifecycle_cli_main
+
+        default_pol = LifecycleReviewPolicy()
+        self.assertFalse(default_pol.enable_auto_archive)
+        self.assertFalse(default_pol.enable_agent_reconciliation)
+        self.assertFalse(default_pol.enable_duplicate_detection)
+        self.assertFalse(default_pol.semantic_dedup_enabled)
+        self.assertEqual(default_pol.dedup_resolution_mode, "flag_only")
+
+        # Past historical appointment eligible for archival ONLY if auto-archive is explicitly enabled.
+        fid = self._add_followup(
+            "past-appt-safe-default",
+            category="appointment",
+            start_at="2026-12-10",
+            created_at=self.now - timedelta(days=25),
+        )
+        _create_bridge_db(self.home, schema_version=6)
+        (self.home / "astakos_memory" / "owner-links.json").write_text(
+            json.dumps({"desktop": {"desktop-1": self.owner_id}}),
+            encoding="utf-8",
+        )
+
+        # CLI --dry-run must exit 0, preview count, and perform zero DB writes.
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = lifecycle_cli_main(["--hermes-home", str(self.home), "--dry-run", "--force"])
+        self.assertEqual(rc, 0)
+        preview = json.loads(buf.getvalue())
+        self.assertTrue(preview.get("dry_run"))
+        self.assertEqual(preview.get("archived_unconfirmed"), 0)
+        self.assertIsNone(self.store.get_followup_lifecycle_review(fid))
+        self.assertIsNotNone(self.store._active_fact_by_id(fid, self.ctx, now=self.now))
+
+        # Provider first-startup piggyback with default config (and string "false") must NOT auto-archive.
+        pv = AstakosMemoryProvider()
+        pv._store = self.store
+        pv._owns_store = True
+        pv._closed = False
+        pv._hermes_home = self.home
+        pv._now = lambda: self.now
+        pv._provider_config_snapshot = {
+            "lifecycle_review_enabled": "true",
+            "lifecycle_auto_archive_enabled": "false",
+        }
+        pv._maybe_run_lifecycle_review(self.ctx)
+        self.assertIsNotNone(self.store._active_fact_by_id(fid, self.ctx, now=self.now))
+        rev = self.store.get_followup_lifecycle_review(fid)
+        self.assertIsNotNone(rev)
+        self.assertNotEqual(rev["disposition"], "archived_unconfirmed")
+
     def test_diagnostics_exposes_zero_pii_independent_lifecycle_counts(self):
         f_sup = self._add_followup("secret-title-shopping-list", content="Private groceries milk bread")
         f_agt = self._add_followup("agent-job-1", responsibility="agent")

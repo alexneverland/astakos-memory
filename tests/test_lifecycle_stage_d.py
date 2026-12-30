@@ -307,6 +307,60 @@ class TestLifecycleStageD(unittest.TestCase):
             )
             subprocess.check_call([sys.executable, "-c", check_code])
 
+        # 1b. Verify rollback suppression safety: pending winner with suppressed loser persists
+        # acknowledged=True and clears check_at/recheck_at so rc.18 sanitizer preserves suppression.
+        f_sup_l = self._add_fv(
+            "ep-rb-sup-l",
+            "Reminder task on 2026-12-22.",
+            entity="Clinic",
+            status="pending",
+            start_at="2026-12-22",
+            title="Clinic call",
+        )
+        f_sup_w = self._add_fv(
+            "ep-rb-sup-w",
+            "Call clinic on 2026-12-22.",
+            entity="Clinic",
+            status="pending",
+            start_at="2026-12-22",
+            title="Clinic call",
+        )
+        with self.store._lock:
+            import json as _json
+            row_w = self.store._conn.execute("SELECT structured_value_json FROM facts WHERE id=?", (f_sup_w,)).fetchone()
+            sv_w = _json.loads(row_w[0])
+            sv_w["followup_v1"]["check_at"] = "2026-12-22T09:00:00+02:00"
+            sv_w["followup_v1"]["recheck_at"] = "2026-12-22T10:00:00+02:00"
+            self.store._conn.execute(
+                "UPDATE facts SET structured_value_json=? WHERE id=?",
+                (_json.dumps(sv_w, ensure_ascii=False), f_sup_w),
+            )
+            self.store._conn.commit()
+        sup_rb = self.store.supersede_duplicate_followup(
+            f_sup_w, 1, f_sup_l, 1,
+            ctx=self.ctx,
+            independent_identity_proof={"kind": "same_session_title_date", "verified": True},
+            bridge_state={"loser_suppressed": True},
+            now=self.now,
+        )
+        self.assertEqual(sup_rb["status"], "superseded")
+        self.assertTrue(sup_rb["notification_suppressed"])
+        w_after = self.store._active_fact_by_id(f_sup_w, self.ctx, now=self.now)
+        w_fv = w_after["structured_value"]["followup_v1"]
+        self.assertTrue(w_fv["notification_suppressed"])
+        self.assertTrue(w_fv["acknowledged"])
+        self.assertNotIn("check_at", w_fv)
+        self.assertNotIn("recheck_at", w_fv)
+        if has_rc18:
+            check_rb = (
+                "import json, sys; sys.path.insert(0, r'" + str(self.home / "rc18_compat") + "'); "
+                "from astakos_memory.followup import sanitize_followup_v1; "
+                f"raw = json.loads({repr(json.dumps(w_fv))}); "
+                "res = sanitize_followup_v1(raw); "
+                "assert res is not None and res.get('acknowledged') is True and 'check_at' not in res and 'recheck_at' not in res, res"
+            )
+            subprocess.check_call([sys.executable, "-c", check_rb])
+
         # 2. Verify permanent erasure purges followup_lifecycle_reviews AND followup_dedup_decisions.
         f1 = self._add_fv("erase-ep-1", "Erase me duplicate one.", start_at="2026-12-14", title="Erase test")
         f2 = self._add_fv("erase-ep-2", "Erase me duplicate two.", start_at="2026-12-14", title="Erase test")
