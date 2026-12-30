@@ -1,5 +1,5 @@
 name: astakos-memory
-version: 0.2.0-rc.18
+version: 0.2.0-rc.19
 description: "Astakos Memory — multilingual Greek/Greeklish/English curated SQLite WAL + MPNet + FTS5 memory provider."
 author: "Lazaros Avramidis (alexneverland)"
 provides_tools:

@@ -2,6 +2,35 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-rc.19] - 2026-12-30
+
+Follow-up Lifecycle Management (Stages A–D, PR #71, merged at `4287b74`), paired with Follow-up Bridge `v0.1.0-rc.9` (schema v6, unchanged) and Memory Explorer `v1.0.0-rc.3` (unchanged). Schema v3 unchanged; zero new dependencies.
+
+- **Additive schema-v3 lifecycle tracking & safe opt-in defaults (`astakos_memory/lifecycle_review.py`, `astakos_memory/store.py`, `astakos_memory/__init__.py`, `astakos_memory/diagnostics.py`)**:
+  - Adds zero-PII auxiliary tables `followup_lifecycle_reviews` and `followup_dedup_decisions` (both purged in `_hard_delete_facts_on_conn()`).
+  - Separates fact visibility, real-world commitment outcome, Bridge notification state (read strictly `?mode=ro` + `PRAGMA query_only=ON`, failing closed to `bridge_unavailable`), and lifecycle review disposition.
+  - Safe first-startup defaults: `lifecycle_review_enabled` defaults to `True` (diagnostic-only disposition tracking), while `enable_auto_archive`, `enable_agent_reconciliation`, `enable_duplicate_detection`, and `semantic_dedup_enabled` all default to `False` everywhere (parsed safely via `_parse_bool_flag()`). Local CLI (`python -m astakos_memory.lifecycle_review`) defaults to diagnostic-only and supports `--dry-run` (zero DB writes) and explicit `--enable-auto-archive`.
+  - Keyset-paginated `list_followup_facts_page()` pushes a JSON1 `NOT IN (FOLLOWUP_RESOLVED | FOLLOWUP_STATUS_ALIASES)` exclusion filter into SQL so 100+ leading resolved facts never starve later pending commitments while preserving accented Greek/hyphenated pending statuses.
+  - Adds `lifecycle_review.py` to `scripts/install_plugin.py` (`25` installed entries, `23` Python files).
+- **Safe archival & late explicit owner resolution (`store.py`, `curator.py`)**:
+  - `archive_unconfirmed_followup()` preserves the original pending `followup_v1.status` (never fabricating completion/cancellation); deadline-bearing, high-importance (`>= 0.85`), undated, recently recalled (`last_recalled_at`), and active Bridge commitments are protected from auto-archival.
+  - `resolve_archived_followup()` allows late explicit owner resolution via curator while keeping `archived_unconfirmed` out of active ambiguity pools and enforcing `pending_completion_validator` transactionally.
+  - Suppressed commitments remain `active` and visible to conversational resolution and `rc.18` ambiguity checks.
+- **Verified 7-state agent execution reconciliation (`hygiene.py`, `lifecycle_review.py`, `store.py`)**:
+  - `ToolExecutionReceipt` maps generic `exit_code=0` to `attempted` (never `completed`). `CronReceiptReader` requires exact `job_id` correlation and matching occurrence windows (`record_agent_execution_outcome()`).
+- **Two-layer duplicate detection & rollback-safe suppression (`lifecycle_review.py`, `store.py`)**:
+  - Layer-1 deterministic pre-filter (exact scope, matching responsibility, anti-recurring date veto, entity/signal conflict veto, cosine `>= 0.86` or title+date+category). Optional Layer-2 provider-neutral semantic verification defaults to `flag_only`, capped at `<= 1` call/pass, `<= 3`/UTC day, `<= 3` pairs/call, revision-cached.
+  - `supersede_duplicate_followup()` preserves both episode keys, entity, relationships, and suppression, emits a companion `UPDATE` `curator_log` entry for `winner_id` so Bridge always re-evaluates the winning episode, and sets `acknowledged=True` (clearing `check_at`/`recheck_at`) on pending suppressed winners so rollback to `rc.18` sanitizer or `rc.8` Bridge never silently reactivates notifications.
+  - `LifecycleReviewer` persists `dup_only_updates` independently when duplicate metadata changes even if a fact's horizon fingerprint is unchanged.
+- **Verification (Hermes Python `3.14.9`)**:
+  - Complete paired Memory suite (`HERMES_WORKSPACE`, `ASTAKOS_BRIDGE_REPO`, `ASTAKOS_EXPLORER_REPO`, `BRIDGE_TEST_HERMES=1`, `ASTAKOS_REQUIRE_PAIRED_MEMORY=1`): `655` ran (`654` passed, `0` failed, `0` errors, `1` skipped: POSIX-only `test_markdown_export.py::test_posix_permission_fail_closed` on Windows; runs on Linux CI).
+  - Paired Bridge suite (`ASTAKOS_REQUIRE_LIFECYCLE_TESTS=1`): `326/326` passed (`0` skipped).
+  - Explorer `v1.0.0-rc.3`: `38/38` Python + `1/1` Node JS (`0` skipped).
+  - Isolated plugin install (`25` entries, `23` `.py` files) and namespace import verified; `tools.plugin_guard.scan_plugin`: `verdict=safe` (`5` pre-existing baseline findings, `0` new).
+  - Rollback gate verified against archived `v0.2.0-rc.18` `sanitize_followup_v1()` and `v0.1.0-rc.8` Bridge `candidate_rules`.
+  - Bounded 1-call real-model dedup eval (`openai-codex/gpt-6.2-sol`, `allow_fallback=False`): `3/3` correct in `1` call (`1,014` tokens).
+  - GitHub CI `3/3` green on PR #71 (`d47c066`); all 3 Codex review threads resolved.
+
 ## [0.2.0-rc.18] - 2026-12-30
 
 Bounded, provider-neutral second-stage LLM ambiguity resolution for pending follow-ups (PR #69, merged at `bead1dc`), paired with Follow-up Bridge `v0.1.0-rc.8` (schema v6, unchanged) and Memory Explorer `v1.0.0-rc.3` (unchanged). Schema v3 unchanged; zero new dependencies.
