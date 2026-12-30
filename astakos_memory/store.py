@@ -4907,6 +4907,9 @@ class AstakosStore:
             base_fv["status"] = canon_st
             new_sv = dict(old_sv)
             new_sv["followup_v1"] = base_fv
+            new_sv = reconcile_followup_patch(old_sv, {"followup_v1": base_fv}, new_sv)
+            new_sv["followup_v1"].pop("lifecycle_disposition", None)
+            new_sv["followup_v1"].pop("archived_reason", None)
             new_id = uuid4().hex
             next_rev = expected_revision + 1
 
@@ -5117,19 +5120,14 @@ class AstakosStore:
                 if enriched_fv.get("notification_suppressed") is not True:
                     enriched_fv["notification_suppressed"] = True
                     changed_winner = True
-                # Preserve rollback safety against pre-rc.19 sanitizers and rc.8 Bridge:
-                # clearing recheck anchors and setting acknowledged=True prevents silent
-                # notification reactivation if rolled back, while rc.18/rc.19 Memory keep
-                # the commitment active and eligible for conversational resolution.
-                if canonical_status(enriched_fv.get("status", enriched_fv.get("state"))) in FOLLOWUP_PENDING:
-                    for anchor_k in ("check_at", "recheck_at"):
-                        if anchor_k in enriched_fv:
-                            enriched_fv.pop(anchor_k, None)
-                            changed_winner = True
-                    if enriched_fv.get("acknowledged") is not True:
-                        enriched_fv["acknowledged"] = True
+                # An owner's acknowledgment is independent of notification suppression.
+                for anchor_k in ("check_at", "recheck_at"):
+                    if anchor_k in enriched_fv:
+                        enriched_fv.pop(anchor_k)
                         changed_winner = True
             for opt_key in ("responsibility", "notification_title", "notification_question", "start_at", "end_at", "due_at", "deadline", "check_at", "recheck_at", "eta"):
+                if eff_suppressed and opt_key in ("check_at", "recheck_at"):
+                    continue
                 if opt_key not in enriched_fv and l_fv.get(opt_key) is not None:
                     enriched_fv[opt_key] = l_fv[opt_key]
                     changed_winner = True

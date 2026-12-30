@@ -229,12 +229,39 @@ def normalize_followup_responsibility(value: Any) -> str:
     return value if isinstance(value, str) and value in {"owner", "agent", "unknown"} else "unknown"
 
 
+def episode_calendar_anchors(envelope: Mapping[str, Any]) -> Dict[str, str]:
+    """Original event boundaries and deadlines, excluding reminder and completion times."""
+    raw_event = envelope.get("event")
+    event = raw_event if isinstance(raw_event, Mapping) else {}
+    anchors: Dict[str, str] = {}
+    for key in ("start_at", "end_at", "due_at", "deadline"):
+        direct = _clean_schedule_str(envelope.get(key))
+        nested = _clean_schedule_str(event.get(key)) if key in ("start_at", "end_at") else None
+        if direct and nested and direct != nested:
+            return {}
+        value = direct or nested
+        if value is not None:
+            try:
+                if len(value) == 10:
+                    date.fromisoformat(value)
+                else:
+                    datetime.fromisoformat(value)
+            except ValueError:
+                return {}
+            # Reject compact and week dates, which are not stored calendar anchors.
+            if value[4:5] != "-" or value[7:8] != "-":
+                return {}
+            anchors[key] = value
+    return anchors
+
+
 def sanitize_followup_v1(
     raw: Any,
     *,
     base: Optional[Dict[str, Any]] = None,
     allow_null_schedule: bool = False,
     allow_partial_update: bool = False,
+    stored_episode_anchors: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Validate and normalize a ``followup_v1`` envelope. Returns None if invalid."""
     if not isinstance(raw, dict):
@@ -297,6 +324,11 @@ def sanitize_followup_v1(
             ep_clean = ep.strip()
             if FOLLOWUP_SAFE_ID.fullmatch(ep_clean) and not contains_secret(ep_clean):
                 clean["episode_key"] = ep_clean
+
+    if stored_episode_anchors and status in FOLLOWUP_RESOLVED and isinstance(raw.get("episode_anchors"), dict):
+        anchors = episode_calendar_anchors(raw["episode_anchors"])
+        if anchors:
+            clean["episode_anchors"] = anchors
 
     if "notification_title" in raw:
         title = clean_notification_title(raw["notification_title"])
@@ -497,7 +529,7 @@ def project_followup_for_shortlist(structured_value: Any) -> Optional[Dict[str, 
     raw_fv = structured_value["followup_v1"]
     if payload_contains_secret(raw_fv):
         return None
-    return sanitize_followup_v1(raw_fv)
+    return sanitize_followup_v1(raw_fv, stored_episode_anchors=True)
 
 
 def is_tracked_followup_fact(memory_type: Any, relation_type: Any, structured_value: Any) -> bool:
@@ -1426,8 +1458,17 @@ def reconcile_followup_patch(
             out.pop("followup_v1", None)
             return out
 
+        merged_fv.pop("episode_anchors", None)
         if new_status in FOLLOWUP_RESOLVED:
             merged_fv.pop("acknowledged", None)
+            if isinstance(old_fv, dict) and target_episode and target_episode == old_ep and target_cat == old_cat:
+                old_anchors = old_fv.get("episode_anchors")
+                if old_status in FOLLOWUP_RESOLVED:
+                    anchors = episode_calendar_anchors(old_anchors) if isinstance(old_anchors, dict) else {}
+                else:
+                    anchors = episode_calendar_anchors(old_fv) if old_status in FOLLOWUP_PENDING else {}
+                if anchors:
+                    merged_fv["episode_anchors"] = anchors
             _strip_schedule_keys(merged_fv)
             _clear_legacy_pending_statuses(
                 out, new_status, target_cat=target_cat, target_episode=target_episode,
