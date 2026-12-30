@@ -577,6 +577,108 @@ def _merge_review_telemetry(existing_raw: str, report: LifecycleReviewReport) ->
     return base
 
 
+class CronReceiptReader:
+    """Strictly read-only inspector for Hermes ``cron/jobs.json`` occurrence verification."""
+
+    def __init__(self, hermes_home: Path) -> None:
+        self.hermes_home = Path(hermes_home)
+
+    def load_jobs_by_id(self) -> Optional[Dict[str, Dict[str, Any]]]:
+        jobs_path, missing = _safe_profile_file_status(self.hermes_home, "cron", "jobs.json")
+        if jobs_path is None:
+            return {} if missing else None
+        try:
+            raw = json.loads(jobs_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return None
+        jobs = raw.get("jobs") if isinstance(raw, dict) else raw
+        if not isinstance(jobs, list):
+            return None
+        out: Dict[str, Dict[str, Any]] = {}
+        for job in jobs:
+            if isinstance(job, dict) and isinstance(job.get("id"), str) and job["id"].strip():
+                out[job["id"].strip()] = job
+        return out
+
+
+def evaluate_cron_receipt(
+    fact: Mapping[str, Any],
+    fv: Mapping[str, Any],
+    jobs_by_id: Optional[Mapping[str, Mapping[str, Any]]],
+) -> Tuple[str, str, bool]:
+    """Evaluate verified cron receipt for an agent commitment.
+
+    Returns ``(execution_status, reason_code, verified_complete)``.
+    Never treats deletion, disablement, error, or occurrence mismatch as owner cancellation.
+    """
+    ref = fv.get("agent_execution_ref")
+    if not isinstance(ref, dict) or ref.get("kind") != "hermes_cron":
+        return "", "", False
+    job_id = str(ref.get("job_id") or "").strip()
+    if not job_id or jobs_by_id is None:
+        return "unknown", "cron_registry_unavailable", False
+    job = jobs_by_id.get(job_id)
+    if job is None:
+        return "unknown", "cron_job_missing", False
+
+    schedule_kind = str(ref.get("schedule_kind") or (job.get("schedule") or {}).get("kind") or "").strip().lower()
+    state = str(job.get("state") or "").strip().lower()
+    last_status = str(job.get("last_status") or "").strip().lower()
+    enabled = job.get("enabled")
+    last_run_dt = parse_iso_utc(str(job.get("last_run_at") or ""))
+    created_dt = parse_iso_utc(str(fact.get("created_at") or ""))
+    verifiable_ok = ref.get("completion_verifiable_by_job_ok") is True
+
+    if last_status == "error":
+        return "failed", "cron_last_run_error", False
+
+    if schedule_kind == "once":
+        if state == "completed" and last_status == "ok":
+            if created_dt is not None and (last_run_dt is None or last_run_dt < created_dt):
+                return "unknown", "cron_run_before_creation", False
+            if verifiable_ok:
+                return "completed", "cron_once_verified_ok", True
+            return "attempted", "cron_once_unverified_outcome", False
+        if enabled is False and state != "completed":
+            return "unknown", "cron_job_disabled", False
+        return "scheduled", "cron_once_pending", False
+
+    if schedule_kind == "cron":
+        expected_dt = parse_iso_utc(str(ref.get("expected_run_at") or ""))
+        if expected_dt is None:
+            return "unknown", "recurring_expected_run_missing", False
+        if last_run_dt is None:
+            return "scheduled", "recurring_not_yet_run", False
+        # Strict occurrence window: [expected - 5m, expected + 60m]
+        if not (expected_dt - timedelta(minutes=5) <= last_run_dt <= expected_dt + timedelta(minutes=60)):
+            return "scheduled", "recurring_occurrence_mismatch", False
+        if last_status == "ok":
+            if verifiable_ok:
+                return "completed", "cron_recurring_verified_ok", True
+            return "attempted", "cron_recurring_unverified_outcome", False
+        if enabled is False:
+            return "unknown", "cron_job_disabled", False
+        return "scheduled", "recurring_occurrence_pending", False
+
+    return "unknown", "cron_schedule_kind_unsupported", False
+
+
+def evaluate_turn_tool_receipt(receipt: Any) -> Tuple[str, str, bool]:
+    """Map one sanitized ``ToolExecutionReceipt`` to ``(execution_status, reason, verified_complete)``."""
+    status = str(getattr(receipt, "status", "unknown") or "unknown")
+    partial = bool(getattr(receipt, "partial", False))
+    explicit_complete = bool(getattr(receipt, "has_explicit_completion_signal", False))
+    if status == "error":
+        return "failed", "tool_receipt_error", False
+    if partial:
+        return "partially_completed", "tool_receipt_partial", False
+    if status == "ok" and explicit_complete:
+        return "completed", "tool_receipt_verified_complete", True
+    if status == "ok":
+        return "attempted", "tool_receipt_ok_unverified", False
+    return "unknown", "tool_receipt_unknown", False
+
+
 class LifecycleReviewer:
     """Bounded, restart-safe Follow-up Lifecycle Reviewer owned by Astakos Memory."""
 
@@ -587,12 +689,14 @@ class LifecycleReviewer:
         hermes_home: Optional[Path] = None,
         policy: Optional[LifecycleReviewPolicy] = None,
         bridge_reader: Optional[BridgeLifecycleReader] = None,
+        cron_reader: Optional[CronReceiptReader] = None,
         clock: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.store = store
         self.hermes_home = Path(hermes_home) if hermes_home is not None else store.db_path.parent.parent
         self.policy = policy or LifecycleReviewPolicy()
         self.bridge_reader = bridge_reader or BridgeLifecycleReader(self.hermes_home)
+        self.cron_reader = cron_reader or CronReceiptReader(self.hermes_home)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
     def is_due(self, *, now: Optional[datetime] = None) -> bool:
@@ -662,6 +766,11 @@ class LifecycleReviewer:
         report.bridge_reason = bridge_snap.reason
 
         policy_digest = self.policy.digest()
+        cron_jobs_by_id = (
+            self.cron_reader.load_jobs_by_id()
+            if self.policy.enable_agent_reconciliation
+            else None
+        )
         updates_to_persist: List[Dict[str, Any]] = []
         for fact in page:
             report.items_scanned += 1
@@ -670,6 +779,39 @@ class LifecycleReviewer:
             fv = project_followup_for_shortlist(fact.get("structured_value")) or {}
             bstate = bridge_snap.state_for(fid)
             agent_status = get_agent_execution_status(fact.get("structured_value"))
+            if (
+                self.policy.enable_agent_reconciliation
+                and get_followup_responsibility(fact.get("structured_value")) == "agent"
+                and isinstance(fv.get("agent_execution_ref"), dict)
+            ):
+                ae_st, ae_reason, ae_verified = evaluate_cron_receipt(fact, fv, cron_jobs_by_id)
+                if ae_st:
+                    agent_status = ae_st
+                    if not dry_run:
+                        ae_res = self.store.record_agent_execution_outcome(
+                            fid,
+                            frev,
+                            ctx=ctx,
+                            execution_status=ae_st,
+                            reason_code=ae_reason,
+                            verified_complete=ae_verified,
+                            source="cron_receipt",
+                            now=now_dt,
+                        )
+                        if ae_res.get("status") == "updated":
+                            frev = int(ae_res.get("revision") or (frev + 1))
+                            report.agent_reconciled += 1
+                            if ae_res.get("completed"):
+                                report.disposition_counts["resolved_completed"] = (
+                                    report.disposition_counts.get("resolved_completed", 0) + 1
+                                )
+                                continue
+                    elif ae_verified and ae_st == "completed":
+                        report.agent_reconciled += 1
+                        report.disposition_counts["resolved_completed"] = (
+                            report.disposition_counts.get("resolved_completed", 0) + 1
+                        )
+                        continue
             agent_digest = agent_status or "-"
 
             horizon_bucket, disposition, reason_code = classify_horizon(

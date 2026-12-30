@@ -34,7 +34,7 @@ from .authz import (
 )
 from .ambiguity_resolver import empty_ambiguity_telemetry, merge_ambiguity_telemetry
 from .embedder import Embedder
-from .followup import FOLLOWUP_CANCELLED, FOLLOWUP_COMPLETED, FOLLOWUP_PENDING, FOLLOWUP_RESOLVED, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, is_archived_unconfirmed_followup, is_notification_suppressed_followup, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
+from .followup import AGENT_EXECUTION_STATUSES, FOLLOWUP_CANCELLED, FOLLOWUP_COMPLETED, FOLLOWUP_PENDING, FOLLOWUP_RESOLVED, canonical_status, normalize_followup_responsibility, clean_notification_question, clean_notification_title, get_followup_responsibility, is_archived_unconfirmed_followup, is_notification_suppressed_followup, is_pending_tracked_followup, is_tracked_followup_fact, project_followup_for_shortlist, reconcile_followup_patch, sanitize_followup_v1
 from .text_norm import (
     FEEDBACK_KINDS,
     build_phonetic_vocab_from_texts,
@@ -4657,6 +4657,90 @@ class AstakosStore:
                 (*params, safe_limit),
             ).fetchall()
         return [self._row_to_dict(r) for r in rows]
+
+    def record_agent_execution_outcome(
+        self,
+        fact_id: str,
+        expected_revision: int,
+        *,
+        ctx: AccessContext,
+        execution_status: str,
+        reason_code: str,
+        verified_complete: bool = False,
+        source: str = "cron_receipt",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Record a verified 7-state agent execution receipt on a ``responsibility='agent'`` followup.
+
+        Only transitions ``followup_v1.status`` to ``'completed'`` when BOTH
+        ``execution_status == 'completed'`` AND ``verified_complete is True``.
+        Never equates failure, deletion, disablement, or timeout with owner cancellation.
+        """
+        if execution_status not in AGENT_EXECUTION_STATUSES:
+            return {"status": "rejected", "reason": "invalid_agent_execution_status"}
+        if not ctx.user_id or type(expected_revision) is not int or expected_revision < 1:
+            return {"status": "rejected", "reason": "invalid_agent_outcome_request"}
+        clean_reason = str(reason_code or "receipt_recorded").strip().lower()[:64]
+        if not re.fullmatch(r"[a-z0-9_]{1,64}", clean_reason):
+            clean_reason = "receipt_recorded"
+        now_iso = _utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
+            if row is None:
+                return {"status": "rejected", "reason": "target_not_found"}
+            fact = self._row_to_dict(row)
+            ok, auth_reason = can_mutate_target(ctx, fact)
+            if not ok:
+                return {"status": "rejected", "reason": auth_reason}
+            if str(fact.get("status")) != "active":
+                return {"status": "rejected", "reason": f"target_not_active:{fact.get('status')}"}
+            if int(fact.get("revision") or 1) != expected_revision:
+                return {"status": "rejected", "reason": "stale_revision"}
+            sv = dict(fact.get("structured_value") or {})
+            if get_followup_responsibility(sv) != "agent":
+                return {"status": "rejected", "reason": "not_agent_responsibility"}
+            fv = dict(sv.get("followup_v1") or {})
+            old_ae = fv.get("agent_execution") if isinstance(fv.get("agent_execution"), dict) else {}
+            mark_completed = (execution_status == "completed" and verified_complete is True)
+            if (
+                old_ae.get("status") == execution_status
+                and bool(old_ae.get("verified")) == bool(mark_completed)
+                and old_ae.get("reason") == clean_reason
+                and (not mark_completed or fv.get("status") == "completed")
+            ):
+                return {"status": "unchanged", "id": fact_id, "revision": expected_revision}
+            fv["agent_execution"] = {
+                "status": execution_status,
+                "verified": bool(mark_completed),
+                "updated_at": now_iso,
+                "reason": clean_reason,
+            }
+            if mark_completed:
+                fv["status"] = "completed"
+            sv["followup_v1"] = fv
+            new_rev = expected_revision + 1
+            eff_prov = source if mark_completed else str(fact.get("provenance_source") or "curator")
+            conn.execute(
+                "UPDATE facts SET structured_value_json = ?, revision = ?, provenance_source = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(sv, ensure_ascii=False), new_rev, eff_prov, now_iso, fact_id),
+            )
+            self._log(
+                conn, "AGENT_EXECUTION_UPDATE",
+                profile_id=ctx.profile_id, session_id=ctx.session_id,
+                target_id=fact_id, slot_key=fact.get("slot_key") or None,
+                reason=f"{execution_status}:{clean_reason}",
+                source=source, ts=now_iso,
+            )
+            return {
+                "status": "updated",
+                "id": fact_id,
+                "revision": new_rev,
+                "execution_status": execution_status,
+                "completed": mark_completed,
+            }
+
+        return self._write_tx("record_agent_execution_outcome", _tx)
 
     def archive_unconfirmed_followup(
         self,
