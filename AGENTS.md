@@ -8,6 +8,7 @@ This file provides self-contained architectural, security, and testing instructi
 astakos-memory/
 ├── astakos_memory/
 │   ├── __init__.py        # AstakosMemoryProvider, Hermes register(ctx), sync queue, 9 runtime tool schemas
+│   ├── ambiguity_resolver.py # Bounded provider-neutral 2nd-stage LLM disambiguator for pending follow-ups
 │   ├── authz.py           # AccessContext, resolve_verified_channel, sql_read_filter, sql_retrieval_filter, read/write/mutate/rel checks
 │   ├── store.py           # SQLite WAL v3 store, FTS5, fact-scoped aliases, rels, maintenance, cache keys
 │   ├── curator.py         # Write-side LLM curator, prompt fencing, strict JSON validation

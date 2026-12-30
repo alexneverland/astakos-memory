@@ -11,6 +11,7 @@ import sys
 
 PLUGIN_FILES = (
     "__init__.py",
+    "ambiguity_resolver.py",
     "authz.py",
     "curator.py",
     "delegation.py",
