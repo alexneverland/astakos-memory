@@ -675,9 +675,8 @@ class LifecycleReviewer:
             horizon_bucket, disposition, reason_code = classify_horizon(
                 fact, fv, bstate, policy=self.policy, now_dt=now_dt,
             )
-            # In Stage A (when auto-archival action is not invoked directly), record the
-            # reviewed disposition honestly without fabricating completion/cancellation.
             effective_disp = disposition
+            effective_rev = frev
             if effective_disp == "archived_unconfirmed" and not self.policy.enable_auto_archive:
                 effective_disp = "stale_unresolved"
 
@@ -689,20 +688,44 @@ class LifecycleReviewer:
                 horizon_bucket=horizon_bucket,
             )
             existing = self.store.get_followup_lifecycle_review(fid)
-            if existing is not None and str(existing.get("review_fingerprint") or "") == fp:
+            if (
+                existing is not None
+                and str(existing.get("review_fingerprint") or "") == fp
+                and (effective_disp != "archived_unconfirmed" or dry_run)
+            ):
                 report.skipped_unchanged += 1
                 report.disposition_counts[effective_disp] = report.disposition_counts.get(effective_disp, 0) + 1
                 continue
 
-            report.disposition_counts[effective_disp] = report.disposition_counts.get(effective_disp, 0) + 1
-            if effective_disp == "stale_unresolved":
+            if effective_disp == "archived_unconfirmed" and self.policy.enable_auto_archive:
+                if dry_run:
+                    report.archived_unconfirmed += 1
+                else:
+                    arch_res = self.store.archive_unconfirmed_followup(
+                        fid,
+                        frev,
+                        ctx=ctx,
+                        reason_code=reason_code,
+                        bridge_state=bstate.state,
+                        source="lifecycle_review",
+                        now=now_dt,
+                    )
+                    if arch_res.get("status") == "archived":
+                        report.archived_unconfirmed += 1
+                        effective_rev = int(arch_res.get("revision") or (frev + 1))
+                    else:
+                        # Concurrently updated or protected — skip without mutating review metadata.
+                        continue
+            elif effective_disp == "stale_unresolved":
                 report.stale_unresolved += 1
+
+            report.disposition_counts[effective_disp] = report.disposition_counts.get(effective_disp, 0) + 1
             if bstate.notification_suppressed:
                 report.notifications_suppressed += 1
 
             updates_to_persist.append({
                 "fact_id": fid,
-                "fact_revision": frev,
+                "fact_revision": effective_rev,
                 "owner_user_id": str(fact.get("owner_user_id") or ctx.user_id),
                 "fingerprint": fp,
                 "disposition": effective_disp,
@@ -713,6 +736,7 @@ class LifecycleReviewer:
                     bstate.notification_suppressed or is_notification_suppressed_followup(fact.get("structured_value"))
                 ),
                 "agent_execution_status": agent_status,
+                "allow_archived": (effective_disp == "archived_unconfirmed" and not dry_run),
             })
 
         # Fair cursor progression: advance if page was full; reset & schedule next watermark otherwise.
@@ -761,7 +785,8 @@ class LifecycleReviewer:
                     "SELECT status, revision FROM facts WHERE id = ?",
                     (item["fact_id"],),
                 ).fetchone()
-                if cur_row is None or str(cur_row["status"]) != "active" or int(cur_row["revision"]) != int(item["fact_revision"]):
+                allowed_statuses = ("active", "archived") if item.get("allow_archived") else ("active",)
+                if cur_row is None or str(cur_row["status"]) not in allowed_statuses or int(cur_row["revision"]) != int(item["fact_revision"]):
                     continue
                 self.store.upsert_followup_lifecycle_review_on_conn(
                     conn,

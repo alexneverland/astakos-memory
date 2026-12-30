@@ -4658,6 +4658,207 @@ class AstakosStore:
             ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    def archive_unconfirmed_followup(
+        self,
+        fact_id: str,
+        expected_revision: int,
+        *,
+        ctx: AccessContext,
+        reason_code: str,
+        bridge_state: str = "",
+        source: str = "lifecycle_review",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Archive a past-horizon unconfirmed pending followup without fabricating an outcome.
+
+        Sets ``facts.status = 'archived'`` and records ``lifecycle_disposition = 'archived_unconfirmed'``
+        inside ``followup_v1`` while preserving the original pending ``followup_v1.status``.
+        """
+        if not ctx.user_id or type(expected_revision) is not int or expected_revision < 1:
+            return {"status": "rejected", "reason": "invalid_archive_request"}
+        clean_reason = str(reason_code or "past_event_horizon_unconfirmed").strip().lower()[:64]
+        if not re.fullmatch(r"[a-z0-9_]{1,64}", clean_reason):
+            clean_reason = "past_event_horizon_unconfirmed"
+        now_iso = _utc_now(now)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
+            if row is None:
+                return {"status": "rejected", "reason": "target_not_found"}
+            fact = self._row_to_dict(row)
+            ok, auth_reason = can_mutate_target(ctx, fact)
+            if not ok:
+                return {"status": "rejected", "reason": auth_reason}
+            if str(fact.get("status")) != "active":
+                return {"status": "rejected", "reason": f"target_not_active:{fact.get('status')}"}
+            if int(fact.get("revision") or 1) != expected_revision:
+                return {"status": "rejected", "reason": "stale_revision"}
+            if not is_pending_tracked_followup(
+                fact.get("memory_type"), fact.get("relation_type"), fact.get("structured_value"),
+                include_acknowledged=True,
+            ):
+                return {"status": "rejected", "reason": "not_pending_followup"}
+            sv = dict(fact.get("structured_value") or {})
+            fv = dict(sv.get("followup_v1") or {})
+            fv["lifecycle_disposition"] = "archived_unconfirmed"
+            fv["archived_reason"] = clean_reason
+            sv["followup_v1"] = fv
+            new_rev = expected_revision + 1
+            conn.execute(
+                "UPDATE facts SET status = 'archived', structured_value_json = ?, revision = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(sv, ensure_ascii=False), new_rev, now_iso, fact_id),
+            )
+            self._retire_relationships_for_sources(conn, [fact_id], new_status="archived", now_iso=now_iso)
+            self._set_fact_chronology(conn, [fact_id], None)
+            if isinstance(self.vector_backend, SqliteVecBackend):
+                self.vector_backend.sync_delete(conn, [fact_id])
+            self._log(
+                conn, "ARCHIVE_UNCONFIRMED",
+                profile_id=ctx.profile_id, session_id=ctx.session_id,
+                target_id=fact_id, slot_key=fact.get("slot_key") or None,
+                reason=f"{clean_reason}|bridge={bridge_state[:24]}",
+                source=source, ts=now_iso,
+            )
+            return {"status": "archived", "id": fact_id, "revision": new_rev, "reason_code": clean_reason}
+
+        return self._write_tx("archive_unconfirmed_followup", _tx)
+
+    def list_archived_unconfirmed_followups(
+        self,
+        ctx: AccessContext,
+        *,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Return authorized ``archived_unconfirmed`` followup facts for historical access / late resolution."""
+        if not ctx.user_id or limit <= 0:
+            return []
+        clause, params = sql_retrieval_filter(ctx, alias="")
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                f"SELECT * FROM facts WHERE status = 'archived' AND owner_user_id = ? "
+                f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
+                f"AND structured_value_json LIKE '%\"archived_unconfirmed\"%' "
+                f"AND json_valid(structured_value_json) = 1 AND {clause} "
+                f"ORDER BY updated_at DESC LIMIT ?",
+                (ctx.user_id, *params, max(1, min(100, int(limit)))),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            fact = self._row_to_dict(row)
+            if can_read_fact(ctx, fact)[0] and is_archived_unconfirmed_followup(fact.get("structured_value")):
+                out.append(fact)
+        return out
+
+    def resolve_archived_followup(
+        self,
+        fact_id: str,
+        expected_revision: int,
+        *,
+        ctx: AccessContext,
+        new_status: str,
+        content: str,
+        structured_value: Optional[Dict[str, Any]] = None,
+        source: str = "curator",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Allow explicit authorized owner resolution of an ``archived_unconfirmed`` commitment.
+
+        Never resurrects forgotten, revoked, or unrelated archived facts. Preserves full
+        lineage by superseding the archived record into a new active terminal revision.
+        """
+        canon_st = canonical_status(new_status)
+        if canon_st not in FOLLOWUP_RESOLVED:
+            return {"status": "rejected", "reason": "late_resolution_requires_terminal_status"}
+        clean = " ".join((content or "").split())
+        if not clean:
+            return {"status": "rejected", "reason": "empty_content"}
+        if contains_private_marker(clean) or payload_contains_private_marker(structured_value):
+            return {"status": "rejected", "reason": "private_content_excluded"}
+        if contains_secret(clean) or payload_contains_secret(structured_value):
+            return {"status": "rejected", "reason": "secret_detected"}
+        if not ctx.user_id or type(expected_revision) is not int or expected_revision < 1:
+            return {"status": "rejected", "reason": "invalid_resolution_request"}
+        now_iso = _utc_now(now)
+        folded = fold_greek(clean)
+        vec_bytes, emb_model = self._embed_text(clean)
+
+        def _tx(conn: sqlite3.Connection) -> Dict[str, Any]:
+            row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
+            if row is None:
+                return {"status": "rejected", "reason": "target_not_found"}
+            old = self._row_to_dict(row)
+            ok, auth_reason = can_mutate_target(ctx, old)
+            if not ok:
+                return {"status": "rejected", "reason": auth_reason}
+            if str(old.get("status")) != "archived" or not is_archived_unconfirmed_followup(old.get("structured_value")):
+                return {"status": "rejected", "reason": "target_not_archived_unconfirmed"}
+            if int(old.get("revision") or 1) != expected_revision:
+                return {"status": "rejected", "reason": "stale_revision"}
+
+            old_sv = dict(old.get("structured_value") or {})
+            base_fv = dict(old_sv.get("followup_v1") or {})
+            base_fv.pop("lifecycle_disposition", None)
+            base_fv.pop("archived_reason", None)
+            if isinstance(structured_value, dict) and isinstance(structured_value.get("followup_v1"), dict):
+                merged_fv = sanitize_followup_v1(structured_value["followup_v1"], base=base_fv, allow_partial_update=True)
+                if merged_fv is not None:
+                    merged_fv.pop("lifecycle_disposition", None)
+                    merged_fv.pop("archived_reason", None)
+                    base_fv = merged_fv
+            base_fv["status"] = canon_st
+            new_sv = dict(old_sv)
+            new_sv["followup_v1"] = base_fv
+            new_id = uuid4().hex
+            next_rev = expected_revision + 1
+
+            conn.execute(
+                "UPDATE facts SET status = 'superseded', superseded_by = ?, superseded_by_ids_json = ?, updated_at = ? WHERE id = ?",
+                (new_id, json.dumps([new_id]), now_iso, fact_id),
+            )
+            eff_vis = normalize_visibility(old.get("visibility"), old.get("scope"))
+            leg_scope = "global" if eff_vis == "global" else "session"
+            conn.execute(
+                """
+                INSERT INTO facts (
+                    id, profile_id, owner_user_id, visibility, scope, session_id,
+                    applicable_channel, origin_channel, memory_type, slot_key, entity, entity_id,
+                    attribute, domain, structured_value_json, content, content_folded,
+                    provenance_source, provenance_ref, verification_state, confidence, importance,
+                    status, superseded_by, superseded_by_ids_json, merged_from_json, revision,
+                    observed_at, valid_from, valid_until, relation_type, state_markers_json,
+                    embedding, embed_model, recall_count, last_recalled_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, '[]', ?, ?, ?, ?, NULL, ?, ?, ?, ?, 0, NULL, ?, ?)
+                """,
+                (
+                    new_id, old["profile_id"], old["owner_user_id"], eff_vis, leg_scope, old.get("session_id") or "",
+                    old.get("applicable_channel"), ctx.origin_channel or old.get("origin_channel") or "",
+                    old.get("memory_type") or "fact", old.get("slot_key") or "",
+                    old.get("entity") or "", old.get("entity_id") or "",
+                    old.get("attribute") or "", old.get("domain") or "",
+                    json.dumps(new_sv, ensure_ascii=False), clean, folded,
+                    source, old.get("provenance_ref") or "", "user_confirmed",
+                    float(old.get("confidence") or 0.9), float(old.get("importance") or 0.75),
+                    json.dumps([fact_id]), next_rev,
+                    now_iso, now_iso, old.get("relation_type") or "",
+                    json.dumps(old.get("state_markers") or [], ensure_ascii=False),
+                    vec_bytes, emb_model, now_iso, now_iso,
+                ),
+            )
+            conn.execute("DELETE FROM followup_lifecycle_reviews WHERE fact_id = ?", (fact_id,))
+            if isinstance(self.vector_backend, SqliteVecBackend):
+                self.vector_backend.sync_upsert(conn, new_id, vec_bytes, self.embedder.dim, emb_model)
+            self._log(
+                conn, "UPDATE",
+                profile_id=ctx.profile_id, session_id=ctx.session_id,
+                target_id=new_id, slot_key=old.get("slot_key") or None,
+                reason=f"late_resolution_of_archived:{fact_id}",
+                source=source, ts=now_iso,
+            )
+            return {"status": "updated", "id": new_id, "revision": next_rev, "superseded_ids": [fact_id], "resolved_status": canon_st}
+
+        return self._write_tx("resolve_archived_followup", _tx)
+
     def archive_stale_facts(
         self,
         *,

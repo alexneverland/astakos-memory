@@ -2903,6 +2903,34 @@ class AstakosCurator:
                     op = {"content": op["content"], "memory_type": old_type,
                           "verification_state": "user_confirmed"}
                     slot_key = ""
+                if (
+                    target
+                    and target.get("status") == "archived"
+                    and isinstance(target.get("structured_value"), dict)
+                    and isinstance(target["structured_value"].get("followup_v1"), dict)
+                    and target["structured_value"]["followup_v1"].get("lifecycle_disposition") == "archived_unconfirmed"
+                ):
+                    u_patch = project_followup_for_shortlist(op.get("structured_value"))
+                    u_st = canonical_status(u_patch.get("status")) if u_patch else ""
+                    if op.get("verification_state") == "user_confirmed" and u_st in FOLLOWUP_RESOLVED:
+                        res = self.store.resolve_archived_followup(
+                            replaces_id,
+                            int(target.get("revision") or 1),
+                            ctx=eff_ctx,
+                            new_status=u_st,
+                            content=op["content"],
+                            structured_value=op.get("structured_value") if isinstance(op.get("structured_value"), dict) else None,
+                            source="curator",
+                            now=now,
+                        )
+                        if res.get("status") == "updated":
+                            wrote_count += 1
+                        elif res.get("reason") == "stale_revision":
+                            had_stale = True
+                        elif res.get("status") == "rejected":
+                            _record_rejection(str(res.get("reason") or "archived_resolution_rejected"))
+                        results[orig_idx] = {"action": "UPDATE", **res}
+                        continue
                 res = self.store.update_fact(
                     op["content"],
                     ctx=eff_ctx,
