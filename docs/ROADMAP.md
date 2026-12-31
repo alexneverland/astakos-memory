@@ -20,8 +20,9 @@ Memory v0.2.0-rc.22 adds optional Curator-suggested `followup_v1.checkin_delay_h
 (`1..48`) inside the existing single LLM call (zero extra calls, Schema v3 unchanged).
 Paired Bridge v0.1.0-rc.11 adds opt-in deterministic adaptive outcome check-in
 scheduling (`automatic_adaptive_outcome_checkin: false` by default, consent-scoped
-fingerprint, fallback to `automatic_recheck_hours.outcome_checkin`). Explorer
-v1.0.0-rc.4 remains compatible.
+fingerprint, fallback to `automatic_recheck_hours.outcome_checkin`). Memory v0.2.0-rc.23 extends the `verified_auto` Bridge compatibility gate to
+accept both Bridge v0.1.0-rc.10 and v0.1.0-rc.11; Explorer v1.0.0-rc.5 adds
+authoritative Bridge v0.1.0-rc.11 live and automatic policy status support.
 
 Separately scoped follow-up items remain open for dedicated design/review: (1) date-only `appointment → outcome_checkin` category transitions, and (2) Bridge `REVOKE`/`RESTORE` proposal reactivation (kept separate so existing revocation safety invariants are not weakened).
 

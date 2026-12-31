@@ -29,9 +29,10 @@ follow the [controlled lifecycle upgrade](#controlled-upgrade-from-memory-rc19)
 before copying files. Upgrade from rc.20 to rc.21 with lifecycle review paused.
 Keep flag_only through verification and follow the [paired upgrade and opt-in
 instructions](#controlled-opt-in-to-verified-automatic-deduplication). Upgrading
-from rc.21 to rc.22 preserves Schema v3 and existing records; adaptive outcome
-check-in delays remain opt-in (`automatic_adaptive_outcome_checkin: false` by
-default) in paired Bridge v0.1.0-rc.11.
+from rc.21/rc.22 to rc.23 preserves Schema v3 and existing records, enables
+`verified_auto` compatibility with both Bridge v0.1.0-rc.10 and v0.1.0-rc.11,
+and keeps adaptive outcome check-in delays opt-in
+(`automatic_adaptive_outcome_checkin: false` by default) in Bridge v0.1.0-rc.11.
 
 ```bash
 # Preview changes without writing anything:
