@@ -1458,6 +1458,14 @@ def reconcile_followup_patch(
             out.pop("followup_v1", None)
             return out
 
+        if (
+            isinstance(old_fv, dict) and target_episode and target_episode == old_ep and target_cat == old_cat
+            and old_fv.get("notification_suppressed") is True
+            and old_fv.get("dedup_lineage_episode_keys")
+        ):
+            merged_fv["notification_suppressed"] = True
+            merged_fv["dedup_lineage_episode_keys"] = old_fv["dedup_lineage_episode_keys"]
+
         merged_fv.pop("episode_anchors", None)
         if new_status in FOLLOWUP_RESOLVED:
             merged_fv.pop("acknowledged", None)

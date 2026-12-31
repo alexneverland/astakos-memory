@@ -117,3 +117,12 @@ provider loads.
 
 Use the [legacy lifecycle downgrade gate](BACKUP-AND-ROLLBACK.md#legacy-lifecycle-downgrade-gate)
 before switching to a version that cannot represent suppression or lineage.
+
+## Controlled opt-in to verified automatic deduplication
+
+1. Set lifecycle review to paused using the supported Memory setting. Drain current Gateway and Bridge work and back up the offline/checkpointed databases and plugin files. Install Memory rc.21 and Bridge rc.10 before opting in, then verify both effective runtime versions.
+2. Keep "flag_only" during verification. On disposable scoped database copies, run the ordinary lifecycle pass with synthetic or previously cached verifier decisions to inspect the exact eligibility behavior. The diagnostic dry-run does not run the semantic verifier or execute automatic supersession.
+3. Enable "verified_auto" only after owner approval. Leave lifecycle review, duplicate detection and semantic verification enabled when resuming the ordinary watermarked lifecycle hook. Completion, receipts, budgets and uncertainty remain separate from owner acknowledgment.
+4. To stop automatic resolution, return to "flag_only". This does not undo prior resolutions and never restores delivery eligibility. Before rolling back to Bridge rc.9 or older, stop writers and run the existing installer legacy lifecycle rollback check. Any blocker requires keeping a compatible Bridge and preserving the current databases. Restoring an old backup would discard newer data and is not an in-place rollback.
+
+The conservative automatic path only handles an authorized pair with a verifiable completed canonical. It keeps both delivery histories and leaves the combined episode suppressed. A transport invocation that already started before the last source check cannot be recalled.

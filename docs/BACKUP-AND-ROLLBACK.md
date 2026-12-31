@@ -75,3 +75,7 @@ Upgrading via `scripts/install_plugin.py` (or opening `AstakosStore`) also manda
 1. Restore `$HERMES_HOME/config.yaml` (or change `memory.provider:` back to your prior provider).
 2. Restart Hermes gateway.
 3. Optionally remove `$HERMES_HOME/plugins/astakos-memory/`. Your `$HERMES_HOME/astakos_memory/` database remains preserved if you decide to re-enable later.
+
+### Verified duplicate resolution and Bridge downgrade
+
+When a verified automatic resolution has been applied, Bridge rc.9 and earlier cannot enforce the final-send fence on manual bindings. Stop writers and run the installed Memory version's "check-legacy-lifecycle-rollback" installer option against the offline checkpointed profile. If it blocks, retain the compatible Bridge and current databases. The "flag_only" setting stops future automatic resolutions while preserving existing delivery suppression.

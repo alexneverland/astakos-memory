@@ -109,7 +109,9 @@ uses the existing persisted watermark.
 | `lifecycle_agent_reconciliation_enabled` | `false` | Apply correlated execution receipts from authorized cron work |
 | `lifecycle_duplicate_detection_enabled` | `false` | Flag deterministic duplicate candidates |
 | `lifecycle_semantic_dedup_enabled` | `false` | Use the configured curator to verify candidates when duplicate detection is also enabled |
-| `dedup_resolution_mode` | `"flag_only"` | Flag findings for review. This is the supported mode. |
+| `dedup_resolution_mode` | `"flag_only"` | Flag findings for review. Opt in to "verified_auto" only after a controlled paired upgrade. |
+
+With deduplication and semantic verification enabled, "verified_auto" can retire an unresolved duplicate of a verified completion. It requires a revision-bound positive verdict, an authorized completion lineage and independently matching episode evidence. It leaves pending-only, conflicting, ambiguous and graph-dependent pairs flagged. If Bridge is installed, this mode requires Bridge rc.10's final delivery fence. Cached verdicts are reused and normal semantic budgets apply.
 
 See the [controlled upgrade procedure](INSTALLATION.md#controlled-upgrade-from-memory-rc19)
 before loading a profile with previously enabled flags. Semantic verification

@@ -26,6 +26,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check out Bridge delivery-fence compatibility fixture
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: alexneverland/astakos-followup-bridge
+          ref: 5d35f287ea5aee3fe58857c6de18120a9d5762b0
+          path: paired-verified-bridge
+          persist-credentials: false
+
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
@@ -37,6 +45,8 @@ jobs:
           pip install -e ".[dev,sqlite-vec]"
 
       - name: Run offline unit & security hardening suite
+        env:
+          ASTAKOS_VERIFIED_DEDUP_BRIDGE_SRC: ${{ github.workspace }}/paired-verified-bridge
         run: |
           python -m unittest discover -s tests -p "test_*.py" -v
 
