@@ -351,6 +351,52 @@ class TestLifecycleIntegration(unittest.TestCase):
             )
             self.assertEqual(result, {"status": "rejected", "reason": "source_notification_suppressed"})
 
+    def test_verified_dedup_ready_bridge_version_gate(self):
+        from astakos_memory.lifecycle_review import BridgeLifecycleReader
+
+        manifest = self.home / "plugins" / "astakos-followup-bridge" / "plugin.yaml"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        bridge_db = self.home / "plugin-data" / "astakos-followup-bridge" / "bridge.db"
+        bridge_db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(bridge_db)) as conn, conn:
+            conn.execute("CREATE TABLE cursor_meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT INTO cursor_meta VALUES ('schema_version', '6')")
+            conn.execute(
+                "CREATE TABLE followups (id TEXT PRIMARY KEY, profile_id TEXT, owner_user_id TEXT, "
+                "bound_fact_id TEXT, root_fact_id TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE delivery_attempts (attempt_id TEXT PRIMARY KEY, followup_id TEXT, status TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE followup_fact_links (followup_id TEXT, fact_id TEXT)"
+            )
+
+        reader = BridgeLifecycleReader(self.home)
+        for supported in ("0.1.0-rc.10", "0.1.0-rc.11"):
+            with self.subTest(supported=supported):
+                manifest.write_text(f'name: astakos-followup-bridge\nversion: "{supported}"\n', encoding="utf-8")
+                self.assertTrue(reader.verified_dedup_ready(self.ctx, ("f-1", "f-2")))
+
+        for unsupported in ("0.1.0-rc.8", "0.1.0-rc.9", "0.1.0-rc.12", "0.1.0-rc.99", ""):
+            with self.subTest(unsupported=unsupported):
+                manifest.write_text(f'name: astakos-followup-bridge\nversion: "{unsupported}"\n', encoding="utf-8")
+                self.assertFalse(reader.verified_dedup_ready(self.ctx, ("f-1", "f-2")))
+
+        # Preserve existing safety checks on rc.11: claimed delivery or wrong schema must fail closed.
+        manifest.write_text('name: astakos-followup-bridge\nversion: "0.1.0-rc.11"\n', encoding="utf-8")
+        with closing(sqlite3.connect(bridge_db)) as conn, conn:
+            conn.execute(
+                "INSERT INTO followups VALUES ('fu-1', ?, ?, 'f-1', 'f-1')",
+                (self.ctx.profile_id, self.ctx.user_id),
+            )
+            conn.execute("INSERT INTO delivery_attempts VALUES ('att-1', 'fu-1', 'claimed')")
+        self.assertFalse(reader.verified_dedup_ready(self.ctx, ("f-1", "f-2")))
+        with closing(sqlite3.connect(bridge_db)) as conn, conn:
+            conn.execute("DELETE FROM delivery_attempts")
+            conn.execute("UPDATE cursor_meta SET value = '5' WHERE key = 'schema_version'")
+        self.assertFalse(reader.verified_dedup_ready(self.ctx, ("f-1", "f-2")))
+
     def test_verified_auto_abstains_on_conflict_and_pending_only(self):
         _, conflicted, winner = self._verified_resolution_fixture(
             title="Equipment collection", date="2026-12-14T09:00:00+00:00",

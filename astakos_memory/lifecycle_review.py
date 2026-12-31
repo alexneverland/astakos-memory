@@ -289,12 +289,14 @@ class BridgeLifecycleReader:
             by_fact[fact_id] = _derive_bridge_fact_summary(cand, fu)
         return BridgeSnapshot(available=True, reason="ok", by_fact_id=by_fact)
 
+    _VERIFIED_DEDUP_BRIDGE_VERSIONS = frozenset({"0.1.0-rc.10", "0.1.0-rc.11"})
+
     def verified_dedup_ready(self, ctx: AccessContext, fact_ids: Sequence[str]) -> bool:
         """Require the final-send fence and defer when a related delivery is claimed."""
         from .diagnostics import _read_installed_plugin_version
 
         installed, version, status = _read_installed_plugin_version(self.hermes_home, "astakos-followup-bridge")
-        if (installed and version != "0.1.0-rc.10") or status == "unsafe_path":
+        if (installed and version not in self._VERIFIED_DEDUP_BRIDGE_VERSIONS) or status == "unsafe_path":
             return False
         path, missing = _safe_profile_file_status(
             self.hermes_home, "plugin-data", "astakos-followup-bridge", "bridge.db",

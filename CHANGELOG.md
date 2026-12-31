@@ -2,6 +2,12 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-rc.23] - 2026-12-31
+
+- Explicitly allow both Astakos Follow-up Bridge `0.1.0-rc.10` and `0.1.0-rc.11` in `BridgeLifecycleReader.verified_dedup_ready()` so `verified_auto` duplicate resolution stays compatible with Bridge `v0.1.0-rc.11` while preserving all existing safety checks (schema v6, read-only SQLite, unsafe-path guard, claimed delivery deferral, and fail-closed rejection of unsupported versions).
+- Add regression coverage for Bridge `0.1.0-rc.10` and `0.1.0-rc.11` acceptance, unsupported version rejection, and safety checks on `rc.11`, and update CI paired delivery-fence fixture to Bridge `v0.1.0-rc.11` (`0686c46eca20f32b880e1d4e72b200136465572b`).
+- Pair with Astakos Follow-up Bridge `v0.1.0-rc.11` and Astakos Memory Explorer `v1.0.0-rc.5` (Schema v3 unchanged; zero additional LLM calls).
+
 ## [0.2.0-rc.22] - 2026-12-31
 
 - Add optional structured `followup_v1.checkin_delay_hours` (integer `1..48`) guidance to the existing single-call Memory Curator prompt for adaptive `outcome_checkin` scheduling with zero additional LLM calls, provider neutrality, no hardcoded event-type rules, and Schema v3 unchanged.
