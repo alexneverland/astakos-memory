@@ -336,7 +336,7 @@ class CuratorFollowupV1Tests(unittest.TestCase):
             self.assertEqual(rows[child_id]["relation_type"], "")
             expected = {**envelope, "status": status}
             if status == "confirmed":
-                expected.pop("start_at")
+                expected["episode_anchors"] = {"start_at": expected.pop("start_at")}
             self.assertEqual(rows[child_id]["structured_value"]["followup_v1"], expected)
             op.update(action="UPDATE", replaces_id=child_id)
 
@@ -1391,7 +1391,10 @@ class CuratorFollowupV1Tests(unittest.TestCase):
         cur_p5 = next(r for r in self.store.list_active(ctx=self.ctx, now=now) if r["slot_key"] == "mismatch.box1")
         self.assertEqual(
             cur_p5["structured_value"]["followup_v1"],
-            {"category": "delivery", "status": "delivered", "episode_key": "box1"},
+            {
+                "category": "delivery", "status": "delivered", "episode_key": "box1",
+                "episode_anchors": {"due_at": "2026-12-20T18:00:00+02:00"},
+            },
         )
         # Category-less top-level status was NOT overwritten on delivery resolution (#6)
         self.assertEqual(cur_p5["structured_value"]["status"], "delivered")  # stayed as updated in #6 without being corrupted

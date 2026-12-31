@@ -26,6 +26,32 @@ Keep `$HERMES_HOME/astakos_memory/config.json`, optional `$HERMES_HOME/astakos_m
 2. Restore `astakos_memory.db` (and remove stale `-wal` / `-shm` sidecars belonging to the replaced DB).
 3. Restart the Hermes gateway and inspect `astakos_stats`.
 
+## Legacy lifecycle downgrade gate
+
+Memory rc.18 can drop lifecycle suppression fields. Bridge rc.8 cannot enforce
+these fields or carry deduplicated episode budgets across bindings. Before
+installing either legacy component, stop the Gateway, Explorer and Bridge
+workers, keep them stopped, and make verified backups of current code and data.
+Run this command from the newer Memory source with the database offline and
+checkpointed.
+
+```bash
+python scripts/install_plugin.py --check-legacy-lifecycle-rollback --hermes-home "$HERMES_HOME"
+```
+
+Exit code 2 blocks replacement. Active or archived raw suppression markers,
+dedup episode lineage, and unreadable or unsafe database state block the
+downgrade. Use a code version that preserves those states. Keep both live
+databases, delivery attempts and lifetime budgets. Never replace the database
+with an older snapshot as part of a code rollback. Keep the same owner grants.
+The check reads the current data without cleaning up, rewriting or adding
+acknowledgment. Old records where acknowledgment was previously synthesized
+are left intact because the field cannot safely be recategorized in bulk.
+
+Exit code 0 only clears this lifecycle compatibility check. Keep writers
+stopped until the code-only rollback and separate compatibility checks finish.
+Reassess if any writer was restarted after the check.
+
 ## Rolling Back / Downgrading Recall Tracing (Mandatory Before Downgrade)
 
 Before downgrading to a pre-Phase-4 release (`v0.2.0-rc.1` or earlier) or disabling recall tracing permanently, run the mandatory rollback command so no forgotten references can survive in abandoned trace storage:

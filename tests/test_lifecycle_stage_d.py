@@ -147,7 +147,7 @@ class TestLifecycleStageD(unittest.TestCase):
                 }]
             })
 
-        out1 = verify_duplicate_pairs_semantic(self.store, pairs, policy=policy, llm_fn=_llm, provider="p", model="m", now_dt=self.now)
+        out1 = verify_duplicate_pairs_semantic(self.store, pairs, ctx=self.ctx, policy=policy, llm_fn=_llm, provider="p", model="m", now_dt=self.now)
         self.assertEqual(out1["calls"], 1)
         self.assertEqual(calls, 1)
         self.assertEqual(out1["results"][pairs[0].pair_key]["classification"], "same_episode_duplicate")
@@ -158,7 +158,7 @@ class TestLifecycleStageD(unittest.TestCase):
         self.assertIsNotNone(self.store._active_fact_by_id(f_done, self.ctx, now=self.now))
 
         # Repeated run uses revision-bound cache -> 0 LLM calls!
-        out2 = verify_duplicate_pairs_semantic(self.store, pairs, policy=policy, llm_fn=_llm, provider="p", model="m", now_dt=self.now)
+        out2 = verify_duplicate_pairs_semantic(self.store, pairs, ctx=self.ctx, policy=policy, llm_fn=_llm, provider="p", model="m", now_dt=self.now)
         self.assertEqual(out2["calls"], 0)
         self.assertEqual(out2["cache_hits"], 1)
         self.assertEqual(calls, 1)
@@ -176,7 +176,7 @@ class TestLifecycleStageD(unittest.TestCase):
             title="Cleaning shift",
         )
         pairs_extra = detect_duplicate_candidates(self.store, self.ctx, [self.store._active_fact_by_id(f_extra, self.ctx, now=self.now)], policy=policy)
-        out3 = verify_duplicate_pairs_semantic(self.store, pairs_extra, policy=policy, llm_fn=_llm, now_dt=self.now)
+        out3 = verify_duplicate_pairs_semantic(self.store, pairs_extra, ctx=self.ctx, policy=policy, llm_fn=_llm, now_dt=self.now)
         self.assertEqual(out3["calls"], 0)
         self.assertTrue(out3["daily_cap_skipped"])
         self.assertEqual(calls, 1)
@@ -217,7 +217,7 @@ class TestLifecycleStageD(unittest.TestCase):
                         "reason_code": "different_action",
                     }]
                 })
-            res = verify_duplicate_pairs_semantic(self.store, pairs, policy=policy, llm_fn=_llm, now_dt=self.now)
+            res = verify_duplicate_pairs_semantic(self.store, pairs, ctx=self.ctx, policy=policy, llm_fn=_llm, now_dt=self.now)
             self.assertEqual(res["results"][pairs[0].pair_key]["classification"], "distinct_actions")
         self.assertIsNotNone(self.store._active_fact_by_id(f_pickup, self.ctx, now=self.now))
         self.assertIsNotNone(self.store._active_fact_by_id(f_cash, self.ctx, now=self.now))
@@ -307,8 +307,7 @@ class TestLifecycleStageD(unittest.TestCase):
             )
             subprocess.check_call([sys.executable, "-c", check_code])
 
-        # 1b. Verify rollback suppression safety: pending winner with suppressed loser persists
-        # acknowledged=True and clears check_at/recheck_at so rc.18 sanitizer preserves suppression.
+        # Legacy readers cannot carry suppression safely. The gate must refuse the downgrade.
         f_sup_l = self._add_fv(
             "ep-rb-sup-l",
             "Reminder task on 2026-12-22.",
@@ -348,7 +347,7 @@ class TestLifecycleStageD(unittest.TestCase):
         w_after = self.store._active_fact_by_id(f_sup_w, self.ctx, now=self.now)
         w_fv = w_after["structured_value"]["followup_v1"]
         self.assertTrue(w_fv["notification_suppressed"])
-        self.assertTrue(w_fv["acknowledged"])
+        self.assertNotIn("acknowledged", w_fv)
         self.assertNotIn("check_at", w_fv)
         self.assertNotIn("recheck_at", w_fv)
         if has_rc18:
@@ -357,7 +356,7 @@ class TestLifecycleStageD(unittest.TestCase):
                 "from astakos_memory.followup import sanitize_followup_v1; "
                 f"raw = json.loads({repr(json.dumps(w_fv))}); "
                 "res = sanitize_followup_v1(raw); "
-                "assert res is not None and res.get('acknowledged') is True and 'check_at' not in res and 'recheck_at' not in res, res"
+                "assert res is not None and 'acknowledged' not in res and 'notification_suppressed' not in res and 'check_at' not in res and 'recheck_at' not in res, res"
             )
             subprocess.check_call([sys.executable, "-c", check_rb])
 

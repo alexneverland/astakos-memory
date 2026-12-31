@@ -94,3 +94,25 @@ curated `followup_v1` items.
 
 The flag is read at initialization and never links accounts, grants delivery,
 bypasses SQL read authorization, or backfills existing facts.
+
+
+## Follow-up lifecycle review
+
+Configure these keys in `$HERMES_HOME/astakos_memory/config.json`. A new provider
+initialization reads the settings. Review starts on eligible owner activity and
+uses the existing persisted watermark.
+
+| Key | Default | Effect |
+|---|---|---|
+| `lifecycle_review_enabled` | `true` | Allow scheduled-by-watermark diagnostic review on owner activity |
+| `lifecycle_auto_archive_enabled` | `false` | Archive eligible historical work as unconfirmed |
+| `lifecycle_agent_reconciliation_enabled` | `false` | Apply correlated execution receipts from authorized cron work |
+| `lifecycle_duplicate_detection_enabled` | `false` | Flag deterministic duplicate candidates |
+| `lifecycle_semantic_dedup_enabled` | `false` | Use the configured curator to verify candidates when duplicate detection is also enabled |
+| `dedup_resolution_mode` | `"flag_only"` | Flag findings for review. This is the supported mode. |
+
+See the [controlled upgrade procedure](INSTALLATION.md#controlled-upgrade-from-memory-rc19)
+before loading a profile with previously enabled flags. Semantic verification
+can include authorized fact excerpts and may use a remote curator provider if
+configured. It omits operational metadata and excludes private-marked and
+secret-bearing candidates.

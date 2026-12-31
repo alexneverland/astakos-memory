@@ -483,12 +483,14 @@ def invoke_hermes_aux_llm(
     *,
     config: Optional[CuratorConfig] = None,
     max_tokens: int = 1200,
+    single_dispatch: bool = False,
 ) -> Tuple[Optional[str], Dict[str, Any]]:
     """Invoke Hermes auxiliary runtime with fail-closed pre-egress provider verification.
 
     When ``allow_fallback`` is False (default), resolves and calls the pinned provider client
     directly via ``resolve_provider_client`` instead of ``call_llm()`` so Hermes's fallback
     ladder cannot transmit personal memory to any secondary provider on error/quota/402.
+    A single-dispatch caller can only opt into automatic route resolution before sending.
     """
     cfg = config or CuratorConfig()
     req_prov = (cfg.provider or "").strip().lower()
@@ -510,8 +512,8 @@ def invoke_hermes_aux_llm(
         {"role": "user", "content": user_prompt},
     ]
 
-    if not cfg.allow_fallback:
-        if not req_prov or req_prov == "auto":
+    if not cfg.allow_fallback or single_dispatch:
+        if (not req_prov or req_prov == "auto") and not cfg.allow_fallback:
             meta["outcome"] = "auth_rejected"
             return None, meta
 
@@ -519,17 +521,29 @@ def invoke_hermes_aux_llm(
         try:
             client, resolved_model = resolve_provider_client(
                 req_prov, model=req_model or None, task="compression"
-            )
+            ) if req_prov else (None, None)
         except Exception as exc:
-            meta["outcome"] = _classify_llm_exception(exc)
-            return None, meta
+            if not (single_dispatch and cfg.allow_fallback):
+                meta["outcome"] = _classify_llm_exception(exc)
+                return None, meta
+            client, resolved_model = None, None
 
+        # Use Hermes automatic route resolution only before any dispatch and only
+        # under the curator's explicit fallback opt-in. The retry ladder can send
+        # multiple requests, so it is incompatible with a one-dispatch budget.
+        if client is None and single_dispatch and cfg.allow_fallback and req_prov != "auto":
+            try:
+                client, resolved_model = resolve_provider_client("auto", task="compression")
+            except Exception as exc:
+                meta["outcome"] = _classify_llm_exception(exc)
+                return None, meta
+            req_prov, req_model = "auto", ""
         if client is None:
             meta["outcome"] = "provider_unavailable"
             return None, meta
 
         eff_prov = str(getattr(client, "_hermes_aux_effective_provider", "") or "").strip().lower()
-        if eff_prov and eff_prov != req_prov:
+        if eff_prov and req_prov != "auto" and eff_prov != req_prov:
             meta["outcome"] = "auth_rejected"
             meta["provider"] = eff_prov
             if hasattr(client, "close"):
@@ -546,7 +560,7 @@ def invoke_hermes_aux_llm(
                 return None, meta
 
         res_mod = str(resolved_model or "").strip()
-        if res_mod and req_model and res_mod.lower() != req_model.lower():
+        if req_prov != "auto" and res_mod and req_model and res_mod.lower() != req_model.lower():
             meta["outcome"] = "auth_rejected"
             meta["model"] = res_mod
             if hasattr(client, "close"):
@@ -557,10 +571,12 @@ def invoke_hermes_aux_llm(
             return None, meta
 
         target_model = res_mod or req_model
+        meta["provider"] = eff_prov or req_prov
         meta["model"] = target_model
         t0 = time.perf_counter()
+        retries = 0 if single_dispatch else cfg.max_retries
         try:
-            for attempt in range(max(1, cfg.max_retries + 1)):
+            for attempt in range(max(1, retries + 1)):
                 try:
                     call_kwargs: Dict[str, Any] = {
                         "messages": messages,
@@ -584,7 +600,7 @@ def invoke_hermes_aux_llm(
                     kind = _classify_llm_exception(exc)
                     meta["outcome"] = kind
                     meta["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
-                    if kind in {"timeout", "provider_unavailable"} and attempt < cfg.max_retries:
+                    if kind in {"timeout", "provider_unavailable"} and attempt < retries:
                         time.sleep(0.25 * (2 ** attempt))
                         continue
                     logger.warning("Astakos pinned curator call failed (%s)", kind)
@@ -1260,6 +1276,14 @@ class AstakosCurator:
             config=resolver_cfg,
             max_tokens=450,
         )
+
+    def call_lifecycle_dedup(self, system_prompt: str, user_prompt: str) -> Optional[str]:
+        if self._custom_llm is not None:
+            return self._custom_llm(system_prompt, user_prompt)
+        text, _ = invoke_hermes_aux_llm(
+            system_prompt, user_prompt, config=self.config, max_tokens=450, single_dispatch=True,
+        )
+        return text
 
     @staticmethod
     def _explicit_batch_header_scope(reference, user, titles):

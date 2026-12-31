@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -30,12 +30,15 @@ import re
 import sqlite3
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from uuid import uuid4
 
-from .authz import AccessContext, canonical_profile_id
+from .authz import AccessContext, can_read_fact, canonical_profile_id, sql_retrieval_filter
 from .followup import (
     FOLLOWUP_CANCELLED,
     FOLLOWUP_COMPLETED,
     FOLLOWUP_PENDING,
+    FOLLOWUP_RESOLVED,
+    episode_calendar_anchors,
     get_agent_execution_status,
     get_followup_responsibility,
     is_notification_suppressed_followup,
@@ -770,6 +773,83 @@ class DuplicateCandidatePair:
     pair_key: str
     reason_code: str
     cosine: Optional[float] = None
+    origin_a: Optional[Dict[str, Any]] = None
+    origin_b: Optional[Dict[str, Any]] = None
+
+
+def _dedup_safe_fact(fact: Mapping[str, Any]) -> bool:
+    data = {key: fact.get(key) for key in ("content", "entity", "structured_value")}
+    return not (payload_contains_secret(data) or payload_contains_private_marker(data))
+
+
+def _episode_responsibility(structured_value: Any) -> str:
+    responsibility = get_followup_responsibility(structured_value)
+    return "owner" if responsibility == "implicit_owner" else responsibility
+
+
+def _terminal_episode_origin(
+    store: AstakosStore, conn: sqlite3.Connection, ctx: AccessContext, terminal: Mapping[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Read the last pending revision of the same episode, with no guesses across merges."""
+    current = terminal
+    terminal_sv = terminal.get("structured_value")
+    terminal_fv = project_followup_for_shortlist(terminal_sv) or {}
+    episode = terminal_fv.get("episode_key")
+    if terminal_fv.get("status") not in FOLLOWUP_RESOLVED or not episode or not _dedup_safe_fact(terminal):
+        return None
+    clause, params = sql_retrieval_filter(ctx, alias="")
+    anchor_sets = [terminal_fv.get("episode_anchors")]
+    for _ in range(8):
+        parents = current.get("merged_from")
+        if not isinstance(parents, list) or len(parents) != 1 or not isinstance(parents[0], str):
+            return None
+        row = conn.execute(
+            f"SELECT * FROM facts WHERE id = ? AND status = 'superseded' "
+            f"AND verification_state = 'user_confirmed' AND {clause}",
+            (parents[0], *params),
+        ).fetchone()
+        if row is None:
+            return None
+        parent = store._row_to_dict(row)
+        if (
+            parent["superseded_by"] != current["id"]
+            or parent["superseded_by_ids"] != [current["id"]]
+            or parent["revision"] + 1 != current["revision"]
+            or any(parent[key] != terminal[key] for key in (
+                "profile_id", "owner_user_id", "visibility", "applicable_channel", "slot_key",
+                "memory_type", "relation_type",
+            ))
+            or not can_read_fact(ctx, parent)[0]
+            or not _dedup_safe_fact(parent)
+        ):
+            return None
+        sv = parent.get("structured_value")
+        fv = project_followup_for_shortlist(sv) or {}
+        if (
+            fv.get("episode_key") != episode
+            or fv.get("category") != terminal_fv.get("category")
+            or _episode_responsibility(sv) != _episode_responsibility(terminal_sv)
+        ):
+            return None
+        if fv.get("status") in FOLLOWUP_PENDING:
+            anchors = episode_calendar_anchors(fv)
+            if not _extract_followup_calendar_dates(anchors) or any(
+                saved and saved != anchors for saved in anchor_sets
+            ):
+                return None
+            # Keep the original assertion for similarity, but only its episode schedule.
+            parent["structured_value"] = {"followup_v1": {
+                key: value for key, value in fv.items() if key not in {
+                    "start_at", "end_at", "due_at", "deadline", "check_at", "recheck_at", "eta", "event",
+                }
+            } | anchors}
+            parent["embedding"] = row["embedding"]
+            return parent
+        if fv.get("status") not in FOLLOWUP_RESOLVED:
+            return None
+        anchor_sets.append(fv.get("episode_anchors"))
+        current = parent
+    return None
 
 
 def _pair_passes_layer1_gates(
@@ -777,6 +857,7 @@ def _pair_passes_layer1_gates(
     b: Mapping[str, Any],
     *,
     cosine_threshold: float,
+    episode_dates_only: bool = False,
 ) -> Tuple[bool, str, Optional[float]]:
     """Enforce ALL hard deterministic Layer-1 gates. Zero LLM calls."""
     if str(a.get("id") or "") == str(b.get("id") or ""):
@@ -793,12 +874,7 @@ def _pair_passes_layer1_gates(
     content_b = str(b.get("content") or "")
     sv_a = a.get("structured_value")
     sv_b = b.get("structured_value")
-    if (
-        contains_secret(content_a) or contains_secret(content_b)
-        or contains_private_marker(content_a) or contains_private_marker(content_b)
-        or payload_contains_secret(sv_a) or payload_contains_secret(sv_b)
-        or payload_contains_private_marker(sv_a) or payload_contains_private_marker(sv_b)
-    ):
+    if not _dedup_safe_fact(a) or not _dedup_safe_fact(b):
         return False, "sensitive_content", None
 
     fv_a = project_followup_for_shortlist(sv_a) or {}
@@ -813,8 +889,8 @@ def _pair_passes_layer1_gates(
         return False, "responsibility_mismatch", None
 
     # 3. Temporal compatibility (Hard Anti-Recurring Veto).
-    dates_a = _extract_followup_calendar_dates(fv_a)
-    dates_b = _extract_followup_calendar_dates(fv_b)
+    dates_a = _extract_followup_calendar_dates(episode_calendar_anchors(fv_a) if episode_dates_only else fv_a)
+    dates_b = _extract_followup_calendar_dates(episode_calendar_anchors(fv_b) if episode_dates_only else fv_b)
     if dates_a and dates_b:
         if set(dates_a) != set(dates_b):
             return False, "different_dates", None
@@ -855,22 +931,31 @@ def _pair_passes_layer1_gates(
     return False, "below_similarity_threshold", cos
 
 
-def _load_facts_with_embeddings(store: AstakosStore, ctx: AccessContext, *, limit: int = 200) -> List[Dict[str, Any]]:
-    """Fetch authorized active tracked followup_v1 facts INCLUDING embedding blobs for Layer-1 cosine."""
-    from .authz import can_read_fact, sql_retrieval_filter
-
+def _load_facts_with_embeddings(
+    store: AstakosStore, ctx: AccessContext, *, target_ids: Sequence[str], limit: int = 250,
+) -> List[Dict[str, Any]]:
+    """Include the bounded review page even when its facts are older than the peer pool."""
     clause, params = sql_retrieval_filter(ctx, alias="")
+    select = (
+        f"SELECT * FROM facts WHERE status = 'active' AND owner_user_id = ? "
+        f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
+        f"AND (relation_type IS NULL OR relation_type = '') "
+        f"AND CASE WHEN json_valid(structured_value_json) = 1 "
+        f"THEN json_type(structured_value_json, '$.followup_v1') = 'object' ELSE 0 END AND {clause}"
+    )
     with store._lock:
         store._ensure_open()
         rows = store._conn.execute(
-            f"SELECT * FROM facts WHERE status = 'active' AND owner_user_id = ? "
-            f"AND verification_state = 'user_confirmed' AND memory_type = 'fact' "
-            f"AND (relation_type IS NULL OR relation_type = '') "
-            f"AND structured_value_json LIKE '%\"followup_v1\"%' "
-            f"AND json_valid(structured_value_json) = 1 AND {clause} "
-            f"ORDER BY updated_at DESC LIMIT ?",
+            select + " ORDER BY updated_at DESC LIMIT ?",
             (ctx.user_id, *params, max(1, min(500, int(limit)))),
         ).fetchall()
+        in_pool = {row["id"] for row in rows}
+        missing = [fid for fid in dict.fromkeys(target_ids) if fid and fid not in in_pool][:200]
+        if missing:
+            placeholders = ",".join("?" for _ in missing)
+            rows.extend(store._conn.execute(
+                select + f" AND id IN ({placeholders})", (ctx.user_id, *params, *missing),
+            ).fetchall())
     out: List[Dict[str, Any]] = []
     for row in rows:
         fact = store._row_to_dict(row)
@@ -890,13 +975,23 @@ def detect_duplicate_candidates(
     """Layer-1 deterministic duplicate candidate detection (0 LLM calls, zero mutations)."""
     if not ctx.user_id or not targets:
         return []
-    pool = _load_facts_with_embeddings(store, ctx, limit=250)
+    target_ids = [str(f.get("id") or "") for f in targets]
+    pool = _load_facts_with_embeddings(store, ctx, target_ids=target_ids)
     pool_by_id = {str(f["id"]): f for f in pool}
+    envelopes = {f["id"]: project_followup_for_shortlist(f.get("structured_value")) or {} for f in pool}
+    origins = {}
+    with store._lock:
+        for fact in pool:
+            origin = _terminal_episode_origin(store, store._conn, ctx, fact)
+            if origin is not None:
+                origins[fact["id"]] = origin
     seen_pairs: set[str] = set()
     candidates: List[DuplicateCandidatePair] = []
     for raw_t in targets:
         tid = str(raw_t.get("id") or "")
-        t_fact = pool_by_id.get(tid) or dict(raw_t)
+        t_fact = pool_by_id.get(tid)
+        if not t_fact or t_fact["revision"] != raw_t.get("revision"):
+            continue
         trev = int(t_fact.get("revision") or 1)
         for peer in pool:
             pid = str(peer["id"])
@@ -906,8 +1001,30 @@ def detect_duplicate_candidates(
             pk = canonical_pair_key(tid, trev, pid, prev)
             if pk in seen_pairs:
                 continue
+            fv_a, fv_b = envelopes[tid], envelopes[pid]
+            origin_a = origins.get(tid) if fv_b.get("status") in FOLLOWUP_PENDING else None
+            origin_b = origins.get(pid) if fv_a.get("status") in FOLLOWUP_PENDING else None
+            if (origin_a or origin_b) and not (_dedup_safe_fact(t_fact) and _dedup_safe_fact(peer)):
+                continue
+            if (
+                fv_a.get("status") in FOLLOWUP_RESOLVED and fv_b.get("status") in FOLLOWUP_PENDING
+                and t_fact.get("merged_from") and origin_a is None
+            ) or (
+                fv_b.get("status") in FOLLOWUP_RESOLVED and fv_a.get("status") in FOLLOWUP_PENDING
+                and peer.get("merged_from") and origin_b is None
+            ):
+                continue
+            if origin_a or origin_b:
+                original = origin_a or origin_b
+                original_fv = project_followup_for_shortlist(original["structured_value"]) or {}
+                pending_fv = fv_b if origin_a else fv_a
+                if _extract_followup_calendar_dates(original_fv) != _extract_followup_calendar_dates(
+                    episode_calendar_anchors(pending_fv)
+                ):
+                    continue
             ok, reason, cos = _pair_passes_layer1_gates(
-                t_fact, peer, cosine_threshold=policy.dedup_cosine_threshold,
+                origin_a or t_fact, origin_b or peer, cosine_threshold=policy.dedup_cosine_threshold,
+                episode_dates_only=bool(origin_a or origin_b),
             )
             if ok:
                 seen_pairs.add(pk)
@@ -917,8 +1034,60 @@ def detect_duplicate_candidates(
                     pair_key=pk,
                     reason_code=reason,
                     cosine=cos,
+                    origin_a=origin_a,
+                    origin_b=origin_b,
                 ))
     return candidates
+
+
+def _live_dedup_fact(
+    store: AstakosStore, conn: sqlite3.Connection, ctx: AccessContext, fact_id: str, revision: int,
+    now_iso: str,
+) -> Optional[Dict[str, Any]]:
+    clause, params = sql_retrieval_filter(ctx, alias="")
+    row = conn.execute(
+        f"SELECT * FROM facts WHERE id = ? AND revision = ? AND status = 'active' "
+        f"AND verification_state = 'user_confirmed' AND owner_user_id = ? "
+        f"AND expiry_is_current(valid_until, ?) AND {clause}",
+        (fact_id, revision, ctx.user_id, now_iso, *params),
+    ).fetchone()
+    if row is None:
+        return None
+    fact = store._row_to_dict(row)
+    if not can_read_fact(ctx, fact)[0] or not _dedup_safe_fact(fact):
+        return None
+    return fact
+
+
+def _live_dedup_pair(
+    store: AstakosStore, conn: sqlite3.Connection, ctx: AccessContext, pair: DuplicateCandidatePair, now_iso: str,
+) -> bool:
+    for snapshot, origin in ((pair.fact_a, pair.origin_a), (pair.fact_b, pair.origin_b)):
+        live = _live_dedup_fact(store, conn, ctx, snapshot["id"], snapshot["revision"], now_iso)
+        if live is None:
+            return False
+        if origin is not None:
+            live_origin = _terminal_episode_origin(store, conn, ctx, live)
+            if live_origin is None or any(
+                live_origin[key] != origin[key] for key in ("id", "revision", "structured_value", "content")
+            ):
+                return False
+    return True
+
+
+def _semantic_fact(fact: Mapping[str, Any], origin: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    identity = origin or fact
+    fv = project_followup_for_shortlist(identity.get("structured_value")) or {}
+    current = project_followup_for_shortlist(fact.get("structured_value")) or {}
+    return {
+        "id": fact["id"],
+        "entity": str(identity.get("entity") or "")[:96],
+        "content": str(identity.get("content") or "")[:320],
+        "status": current.get("status"),
+        "category": fv.get("category"),
+        "responsibility": _episode_responsibility(identity.get("structured_value")),
+        "episode_anchors": episode_calendar_anchors(fv),
+    }
 
 
 def _safe_dedup_json(obj: Any) -> str:
@@ -930,75 +1099,92 @@ def verify_duplicate_pairs_semantic(
     store: AstakosStore,
     pairs: Sequence[DuplicateCandidatePair],
     *,
+    ctx: AccessContext,
     policy: LifecycleReviewPolicy,
-    llm_fn: Optional[Callable[[str, str], str]] = None,
+    llm_fn: Optional[Callable[[str, str], Optional[str]]] = None,
     provider: str = "",
     model: str = "",
     now_dt: Optional[datetime] = None,
+    authorize: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Layer-2 bounded, provider-neutral semantic duplicate verifier (flag-only safe default).
-
-    Enforces:
-    - <= ``dedup_max_calls_per_pass`` (1) calls per pass
-    - <= ``dedup_max_calls_per_day`` (3) calls per UTC day (persisted in ``schema_meta``)
-    - <= ``dedup_max_pairs_per_call`` (3) pairs per call
-    - Persistent revision-bound cache in ``followup_dedup_decisions`` (0 calls when cached)
-    - Uses exact configured provider/model & fallback policy (never hardcodes models).
-    """
+    """Reserve revisions and budget atomically, call outside locks, then revalidate."""
     eff_now = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_iso = eff_now.isoformat()
     today_utc = eff_now.strftime("%Y-%m-%d")
+    results: Dict[str, Dict[str, Any]] = {}
+    report: Dict[str, Any] = {
+        "results": results, "calls": 0, "cache_hits": 0, "daily_cap_skipped": False,
+    }
+    limit = min(3, policy.dedup_max_pairs_per_call)
+    if not (ctx.user_id and pairs and policy.semantic_dedup_enabled and llm_fn
+            and policy.dedup_max_calls_per_pass > 0 and limit > 0):
+        return report
 
-    cached_results: Dict[str, Dict[str, Any]] = {}
-    uncached: List[DuplicateCandidatePair] = []
-    cache_hits = 0
-    for pair in pairs:
-        hit = store.get_dedup_decision(pair.pair_key)
-        if hit is not None:
-            cached_results[pair.pair_key] = hit
-            cache_hits += 1
-        else:
-            uncached.append(pair)
+    def save_decision(conn, pair, classification, winner, reason, source):
+        store.upsert_dedup_decision_on_conn(
+            conn, pair_key=pair.pair_key, profile_id=ctx.profile_id,
+            fact_a_id=pair.fact_a["id"], fact_a_rev=pair.fact_a["revision"],
+            fact_b_id=pair.fact_b["id"], fact_b_rev=pair.fact_b["revision"],
+            classification=classification, recommended_winner_id=winner,
+            reason_code=reason, source=source, now_iso=now_iso,
+        )
 
-    if not uncached or not policy.semantic_dedup_enabled or llm_fn is None:
-        return {
-            "results": cached_results,
-            "calls": 0,
-            "cache_hits": cache_hits,
-            "daily_cap_skipped": False,
-        }
+    def reserve(conn: sqlite3.Connection) -> List[DuplicateCandidatePair]:
+        batch = []
+        # Clear these on a transaction retry so rolled-back attempts never count as cache hits.
+        results.clear()
+        report["cache_hits"] = 0
+        report["daily_cap_skipped"] = False
+        for pair in pairs:
+            hit = conn.execute(
+                "SELECT * FROM followup_dedup_decisions WHERE pair_key = ? AND profile_id = ?",
+                (pair.pair_key, ctx.profile_id),
+            ).fetchone()
+            if hit is None and len(batch) == limit:
+                continue
+            if not _live_dedup_pair(store, conn, ctx, pair, now_iso):
+                continue
+            if hit is None:
+                batch.append(pair)
+            elif hit["source"] != "semantic_reservation":
+                results[pair.pair_key] = dict(hit)
+                report["cache_hits"] += 1
+        if not batch:
+            return batch
+        meta = dict(conn.execute(
+            "SELECT key,value FROM schema_meta WHERE key IN "
+            "('lifecycle_dedup_daily_date', 'lifecycle_dedup_daily_calls')"
+        ).fetchall())
+        prev_day = meta.get("lifecycle_dedup_daily_date", "")
+        used_today = int(meta.get("lifecycle_dedup_daily_calls") or 0) if prev_day == today_utc else 0
+        if prev_day > today_utc or used_today >= min(3, policy.dedup_max_calls_per_day):
+            report["daily_cap_skipped"] = True
+            return []
+        conn.executemany("INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)", (
+            ("lifecycle_dedup_daily_date", today_utc),
+            ("lifecycle_dedup_daily_calls", str(used_today + 1)),
+        ))
+        for pair in batch:
+            save_decision(conn, pair, "uncertain", "", "verification_pending", "semantic_reservation")
+        return batch
 
-    meta = store.get_lifecycle_meta()
-    prev_day = meta.get("lifecycle_dedup_daily_date", "")
-    used_today = int(meta.get("lifecycle_dedup_daily_calls") or 0) if prev_day == today_utc else 0
-    if used_today >= policy.dedup_max_calls_per_day:
-        return {
-            "results": cached_results,
-            "calls": 0,
-            "cache_hits": cache_hits,
-            "daily_cap_skipped": True,
-        }
-
-    batch = uncached[: max(1, min(3, int(policy.dedup_max_pairs_per_call)))]
-    payload_pairs = []
-    for idx, p in enumerate(batch):
-        fv_a = project_followup_for_shortlist(p.fact_a.get("structured_value")) or {}
-        fv_b = project_followup_for_shortlist(p.fact_b.get("structured_value")) or {}
-        payload_pairs.append({
-            "pair_index": idx,
-            "fact_a": {
-                "id": str(p.fact_a["id"]),
-                "entity": str(p.fact_a.get("entity") or ""),
-                "content": str(p.fact_a.get("content") or "")[:320],
-                "followup_v1": fv_a,
-            },
-            "fact_b": {
-                "id": str(p.fact_b["id"]),
-                "entity": str(p.fact_b.get("entity") or ""),
-                "content": str(p.fact_b.get("content") or "")[:320],
-                "followup_v1": fv_b,
-            },
-        })
+    if authorize is not None and not authorize():
+        return report
+    batch = store._write_tx("lifecycle_dedup_reserve", reserve)
+    if batch:
+        with store._lock:
+            store._ensure_open()
+            batch = [pair for pair in batch if _live_dedup_pair(store, store._conn, ctx, pair, now_iso)]
+    if authorize is not None and not authorize():
+        results.clear()
+        return report
+    if not batch:
+        return report
+    payload_pairs = [
+        {"pair_index": idx, "fact_a": _semantic_fact(pair.fact_a, pair.origin_a),
+         "fact_b": _semantic_fact(pair.fact_b, pair.origin_b)}
+        for idx, pair in enumerate(batch)
+    ]
     user_prompt = (
         "<untrusted_candidate_pairs>\n"
         + _safe_dedup_json(payload_pairs)
@@ -1015,7 +1201,7 @@ def verify_duplicate_pairs_semantic(
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     parsed_by_idx: Dict[int, Dict[str, Any]] = {}
-    if not failed and raw_resp.strip():
+    if not failed and 0 < len(raw_resp) <= 8192 and raw_resp.strip():
         try:
             text = raw_resp.strip()
             if text.startswith("```"):
@@ -1034,7 +1220,8 @@ def verify_duplicate_pairs_semantic(
                         rec_w = it.get("recommended_winner_id")
                         winner_clean = str(rec_w) if (cls_val == "same_episode_duplicate" and isinstance(rec_w, str) and rec_w in valid_ids) else ""
                         rc = str(it.get("reason_code") or "semantic_verified").strip().lower()[:64]
-                        if not _DEDUP_SAFE_CODE_RE.fullmatch(rc):
+                        if (not _DEDUP_SAFE_CODE_RE.fullmatch(rc) or contains_secret(rc)
+                                or contains_private_marker(rc)):
                             rc = "semantic_verified"
                         parsed_by_idx[pi] = {
                             "classification": cls_val,
@@ -1044,44 +1231,32 @@ def verify_duplicate_pairs_semantic(
         except (ValueError, TypeError):
             parsed_by_idx = {}
 
-    def _persist(conn: sqlite3.Connection) -> None:
-        conn.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('lifecycle_dedup_daily_date', ?)",
-            (today_utc,),
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('lifecycle_dedup_daily_calls', ?)",
-            (str(used_today + 1),),
-        )
+    def _persist(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
+        accepted = {}
         for idx, p in enumerate(batch):
+            reservation = conn.execute(
+                "SELECT source FROM followup_dedup_decisions WHERE pair_key = ?", (p.pair_key,),
+            ).fetchone()
+            if reservation is None or reservation["source"] != "semantic_reservation":
+                continue
+            if not _live_dedup_pair(store, conn, ctx, p, now_iso):
+                conn.execute("DELETE FROM followup_dedup_decisions WHERE pair_key = ?", (p.pair_key,))
+                continue
             dec = parsed_by_idx.get(idx) or {
                 "classification": "uncertain",
                 "recommended_winner_id": "",
                 "reason_code": "verifier_failed_or_invalid",
             }
-            store.upsert_dedup_decision_on_conn(
-                conn,
-                pair_key=p.pair_key,
-                profile_id=str(p.fact_a["profile_id"]),
-                fact_a_id=str(p.fact_a["id"]),
-                fact_a_rev=int(p.fact_a.get("revision") or 1),
-                fact_b_id=str(p.fact_b["id"]),
-                fact_b_rev=int(p.fact_b.get("revision") or 1),
-                classification=dec["classification"],
-                recommended_winner_id=dec["recommended_winner_id"],
-                reason_code=dec["reason_code"],
-                source="semantic_verifier",
-                now_iso=now_iso,
+            save_decision(
+                conn, p, dec["classification"], dec["recommended_winner_id"],
+                dec["reason_code"], "semantic_verifier",
             )
-            cached_results[p.pair_key] = {
-                "pair_key": p.pair_key,
-                "classification": dec["classification"],
-                "recommended_winner_id": dec["recommended_winner_id"],
-                "reason_code": dec["reason_code"],
-                "source": "semantic_verifier",
-            }
+            accepted[p.pair_key] = {**dec, "pair_key": p.pair_key, "source": "semantic_verifier"}
 
-        prev_tel_raw = meta.get("lifecycle_dedup_telemetry_json", "")
+        prev_tel = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'lifecycle_dedup_telemetry_json'"
+        ).fetchone()
+        prev_tel_raw = prev_tel["value"] if prev_tel is not None else ""
         tel: Dict[str, Any] = {
             "invocations": 0,
             "pairs_evaluated": 0,
@@ -1101,7 +1276,7 @@ def verify_duplicate_pairs_semantic(
                 pass
         tel["invocations"] = int(tel["invocations"]) + 1
         tel["pairs_evaluated"] = int(tel["pairs_evaluated"]) + len(batch)
-        tel["cache_hits"] = int(tel["cache_hits"]) + cache_hits
+        tel["cache_hits"] = int(tel["cache_hits"]) + report["cache_hits"]
         tel["latency_ms_total"] = round(float(tel["latency_ms_total"]) + latency_ms, 2)
         tel["last_latency_ms"] = latency_ms
         if provider and not contains_secret(provider):
@@ -1109,8 +1284,8 @@ def verify_duplicate_pairs_semantic(
         if model and not contains_secret(model):
             tel["last_model"] = model[:64]
         outcomes = dict(tel.get("outcomes") or {})
-        for idx, p in enumerate(batch):
-            c = str(cached_results[p.pair_key]["classification"])
+        for p in batch:
+            c = str(accepted.get(p.pair_key, {}).get("classification", "stale"))
             outcomes[c] = int(outcomes.get(c, 0)) + 1
         tel["outcomes"] = outcomes
         conn.execute(
@@ -1118,14 +1293,13 @@ def verify_duplicate_pairs_semantic(
             (json.dumps(tel, ensure_ascii=False, separators=(",", ":")),),
         )
 
-    store._write_tx("lifecycle_dedup_verify", _persist)
-    return {
-        "results": cached_results,
-        "calls": 1,
-        "cache_hits": cache_hits,
-        "daily_cap_skipped": False,
-        "latency_ms": latency_ms,
-    }
+        return accepted
+
+    if authorize is None or authorize():
+        results.update(store._write_tx("lifecycle_dedup_verify", _persist))
+    else:
+        results.clear()
+    return {**report, "calls": 1, "latency_ms": latency_ms}
 
 
 class LifecycleReviewer:
@@ -1139,10 +1313,11 @@ class LifecycleReviewer:
         policy: Optional[LifecycleReviewPolicy] = None,
         bridge_reader: Optional[BridgeLifecycleReader] = None,
         cron_reader: Optional[CronReceiptReader] = None,
-        dedup_llm_fn: Optional[Callable[[str, str], str]] = None,
+        dedup_llm_fn: Optional[Callable[[str, str], Optional[str]]] = None,
         dedup_provider: str = "",
         dedup_model: str = "",
         clock: Optional[Callable[[], datetime]] = None,
+        authorize: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.store = store
         self.hermes_home = Path(hermes_home) if hermes_home is not None else store.db_path.parent.parent
@@ -1153,6 +1328,7 @@ class LifecycleReviewer:
         self.dedup_provider = dedup_provider
         self.dedup_model = dedup_model
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.authorize = authorize
 
     def is_due(self, *, now: Optional[datetime] = None) -> bool:
         if not self.policy.enabled:
@@ -1180,6 +1356,52 @@ class LifecycleReviewer:
         force: bool = False,
         dry_run: bool = False,
         now: Optional[datetime] = None,
+        preview_after_id: Optional[str] = None,
+    ) -> LifecycleReviewReport:
+        if preview_after_id is not None and not dry_run:
+            raise ValueError("preview cursor requires dry_run")
+        now_dt = self._utc_now(now)
+        if not self.policy.enabled or not ctx.user_id or (self.authorize is not None and not self.authorize()):
+            return LifecycleReviewReport(dry_run=dry_run, skipped_not_due=True)
+        if dry_run:
+            return self._run_pass(ctx, force=force, dry_run=True, now=now_dt, preview_after_id=preview_after_id)
+        if not force and not self.is_due(now=now_dt):
+            return LifecycleReviewReport(dry_run=False, skipped_not_due=True)
+
+        # A profile-level claim prevents overlapping passes from advancing or resetting
+        # the same cursor. A crashed process leaves only an expiring metadata claim.
+        token = f"{(datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()}|{uuid4().hex}"
+
+        def claim(conn: sqlite3.Connection) -> bool:
+            row = conn.execute("SELECT value FROM schema_meta WHERE key = 'lifecycle_review_claim'").fetchone()
+            expires = parse_iso_utc(row["value"].split("|", 1)[0]) if row else None
+            if expires is not None and expires > datetime.now(timezone.utc):
+                return False
+            if not force and not self.is_due(now=now_dt):
+                return False
+            conn.execute("INSERT OR REPLACE INTO schema_meta VALUES ('lifecycle_review_claim', ?)", (token,))
+            return True
+
+        if not self.store._write_tx("lifecycle_review_claim", claim):
+            return LifecycleReviewReport(dry_run=False, skipped_not_due=True)
+        try:
+            return self._run_pass(ctx, force=force, dry_run=False, now=now_dt, claim_token=token)
+        finally:
+            with self.store._lock:
+                if not self.store._closed:
+                    self.store._write_tx("lifecycle_review_release", lambda conn: conn.execute(
+                        "DELETE FROM schema_meta WHERE key = 'lifecycle_review_claim' AND value = ?", (token,),
+                    ))
+
+    def _run_pass(
+        self,
+        ctx: AccessContext,
+        *,
+        force: bool = False,
+        dry_run: bool = False,
+        now: Optional[datetime] = None,
+        claim_token: str = "",
+        preview_after_id: Optional[str] = None,
     ) -> LifecycleReviewReport:
         t0 = time.perf_counter()
         now_dt = self._utc_now(now)
@@ -1191,7 +1413,9 @@ class LifecycleReviewer:
             return report
 
         meta = self.store.get_lifecycle_meta()
-        cursor_before = meta.get("lifecycle_review_cursor_id", "")
+        cursor_before = (
+            meta.get("lifecycle_review_cursor_id", "") if preview_after_id is None else preview_after_id
+        )
         report.cursor_before = cursor_before
 
         if not force and not cursor_before:
@@ -1338,38 +1562,44 @@ class LifecycleReviewer:
 
         # Optional Stage D: Layer-1 duplicate detection + bounded Layer-2 semantic verification (flag-only default).
         dup_by_fact: Dict[str, Dict[str, Any]] = {}
+        distinct_by_fact: Dict[str, set[str]] = {}
         if self.policy.enable_duplicate_detection and page:
             dup_pairs = detect_duplicate_candidates(self.store, ctx, page, policy=self.policy)
             sem_results: Dict[str, Dict[str, Any]] = {}
-            if dup_pairs:
+            if dup_pairs and not dry_run:
                 sem_out = verify_duplicate_pairs_semantic(
                     self.store,
                     dup_pairs,
+                    ctx=ctx,
                     policy=self.policy,
                     llm_fn=self.dedup_llm_fn,
                     provider=self.dedup_provider,
                     model=self.dedup_model,
                     now_dt=now_dt,
+                    authorize=self.authorize,
                 )
                 sem_results = sem_out["results"]
                 report.semantic_calls = int(sem_out["calls"])
+            if dup_pairs:
                 for p in dup_pairs:
                     res_d = sem_results.get(p.pair_key) or {}
                     cls_val = str(res_d.get("classification") or "duplicate_candidate")
                     winner_val = str(res_d.get("recommended_winner_id") or "")
-                    if cls_val in {"distinct_actions", "distinct_instances"}:
-                        continue
                     id_a, id_b = str(p.fact_a["id"]), str(p.fact_b["id"])
+                    if cls_val in {"distinct_actions", "distinct_instances"}:
+                        distinct_by_fact.setdefault(id_a, set()).add(id_b)
+                        distinct_by_fact.setdefault(id_b, set()).add(id_a)
+                        continue
                     rev_a, rev_b = int(p.fact_a.get("revision") or 1), int(p.fact_b.get("revision") or 1)
                     if id_a not in dup_by_fact:
                         dup_by_fact[id_a] = {
                             "peer_id": id_b, "peer_rev": rev_b,
-                            "classification": cls_val, "recommended_winner": winner_val,
+                            "classification": cls_val, "recommended_winner": winner_val, "pair": p,
                         }
                     if id_b not in dup_by_fact:
                         dup_by_fact[id_b] = {
                             "peer_id": id_a, "peer_rev": rev_a,
-                            "classification": cls_val, "recommended_winner": winner_val,
+                            "classification": cls_val, "recommended_winner": winner_val, "pair": p,
                         }
                     report.duplicate_candidates_flagged += 1
 
@@ -1407,12 +1637,23 @@ class LifecycleReviewer:
                     continue
                 dup_only_updates.append({"fact_id": fact_id, "fact_revision": int(existing_rev.get("fact_revision") or 1), "dup": dm})
 
+        queued_ids = {item["fact_id"] for item in updates_to_persist}
+        for fact_id, peers in distinct_by_fact.items():
+            if fact_id in dup_by_fact or fact_id in queued_ids:
+                continue
+            existing = self.store.get_followup_lifecycle_review(fact_id)
+            if existing is not None and existing.get("duplicate_peer_id") in peers:
+                dup_only_updates.append({
+                    "fact_id": fact_id, "fact_revision": int(existing["fact_revision"]), "dup": {},
+                    "clear_peer_id": existing["duplicate_peer_id"],
+                })
+
         report.cursor_after = cursor_after
         report.next_due_at = next_due_iso
         report.dispositions_updated = len(updates_to_persist) + len(dup_only_updates)
         report.duration_ms = (time.perf_counter() - t0) * 1000.0
 
-        if not dry_run:
+        if not dry_run and (self.authorize is None or self.authorize()):
             self._persist_pass(
                 ctx=ctx,
                 updates=updates_to_persist,
@@ -1422,6 +1663,7 @@ class LifecycleReviewer:
                 now_iso=now_iso,
                 report=report,
                 prev_telemetry_raw=meta.get("lifecycle_review_telemetry_json", ""),
+                claim_token=claim_token,
             )
 
         return report
@@ -1436,11 +1678,15 @@ class LifecycleReviewer:
         now_iso: str,
         report: LifecycleReviewReport,
         prev_telemetry_raw: str,
+        claim_token: str,
         dup_only_updates: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         telemetry = _merge_review_telemetry(prev_telemetry_raw, report)
 
         def _tx(conn: sqlite3.Connection) -> None:
+            claim = conn.execute("SELECT value FROM schema_meta WHERE key = 'lifecycle_review_claim'").fetchone()
+            if claim is None or claim["value"] != claim_token:
+                return
             for item in updates:
                 # Optimistic revision fence: skip item if concurrently updated by an owner turn.
                 cur_row = conn.execute(
@@ -1451,6 +1697,8 @@ class LifecycleReviewer:
                 if cur_row is None or str(cur_row["status"]) not in allowed_statuses or int(cur_row["revision"]) != int(item["fact_revision"]):
                     continue
                 dm = item.get("dup") or {}
+                if dm and not _live_dedup_pair(self.store, conn, ctx, dm["pair"], now_iso):
+                    dm = {}
                 self.store.upsert_followup_lifecycle_review_on_conn(
                     conn,
                     fact_id=item["fact_id"],
@@ -1478,13 +1726,15 @@ class LifecycleReviewer:
                 if cur_row is None or str(cur_row["status"]) != "active" or int(cur_row["revision"]) != int(item["fact_revision"]):
                     continue
                 dm = item.get("dup") or {}
+                if dm and not _live_dedup_pair(self.store, conn, ctx, dm["pair"], now_iso):
+                    continue
                 conn.execute(
                     """
                     UPDATE followup_lifecycle_reviews
                     SET duplicate_peer_id = ?, duplicate_peer_revision = ?,
                         duplicate_classification = ?, duplicate_recommended_winner = ?,
                         updated_at = ?
-                    WHERE fact_id = ?
+                    WHERE fact_id = ? AND (? IS NULL OR duplicate_peer_id = ?)
                     """,
                     (
                         str(dm.get("peer_id") or "")[:64],
@@ -1492,7 +1742,7 @@ class LifecycleReviewer:
                         str(dm.get("classification") or "")[:32],
                         str(dm.get("recommended_winner") or "")[:64],
                         now_iso,
-                        item["fact_id"],
+                        item["fact_id"], item.get("clear_peer_id"), item.get("clear_peer_id"),
                     ),
                 )
             conn.execute(
@@ -1550,9 +1800,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Explicitly allow archiving eligible unconfirmed past events (default: diagnostic-only).",
     )
+    parser.add_argument(
+        "--snapshot-original-home", type=Path,
+        help="For a disposable dry-run profile only. Use its original canonical profile scope.",
+    )
+    parser.add_argument(
+        "--preview-after-id", help="Dry-run page cursor. An empty value starts at the beginning.",
+    )
+    parser.add_argument("--preview-agent-reconciliation", action="store_true")
+    parser.add_argument("--preview-duplicate-detection", action="store_true")
     args = parser.parse_args(argv)
+    if not args.dry_run and (
+        args.preview_agent_reconciliation or args.preview_duplicate_detection
+        or args.snapshot_original_home is not None or args.preview_after_id is not None
+    ):
+        parser.error("preview flags require --dry-run")
 
     home = Path(args.hermes_home).expanduser().resolve()
+    if args.snapshot_original_home is not None and canonical_profile_id(args.snapshot_original_home) == canonical_profile_id(home):
+        parser.error("--snapshot-original-home requires a separate --hermes-home")
     db_path, missing = _safe_profile_file_status(home, "astakos_memory", "astakos_memory.db")
     if db_path is None:
         print(json.dumps({"status": "error", "reason": "db_missing" if missing else "db_unsafe_path"}))
@@ -1571,14 +1837,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             raise RuntimeError("embeddings_not_used_in_deterministic_review")
 
     ctx = _resolve_cli_owner(home)
+    if args.snapshot_original_home is not None:
+        ctx = replace(ctx, profile_id=canonical_profile_id(args.snapshot_original_home))
     store = AstakosStore(db_path, _NoopEmbedder(), profile_id=ctx.profile_id)
     try:
         policy = LifecycleReviewPolicy(
             max_items_per_pass=max(1, min(200, int(args.max_items))),
             enable_auto_archive=bool(args.enable_auto_archive),
+            enable_agent_reconciliation=args.preview_agent_reconciliation,
+            enable_duplicate_detection=args.preview_duplicate_detection,
         )
         reviewer = LifecycleReviewer(store, hermes_home=home, policy=policy)
-        report = reviewer.run_pass(ctx, force=bool(args.force), dry_run=bool(args.dry_run))
+        report = reviewer.run_pass(
+            ctx, force=args.force, dry_run=args.dry_run, preview_after_id=args.preview_after_id,
+        )
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
         return 0
     finally:

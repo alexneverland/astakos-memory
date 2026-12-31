@@ -69,3 +69,45 @@ Start Hermes gateway and verify that `astakos_stats` is registered cleanly befor
 ## 7. Upgrading from v0.2.0-rc.8 to v0.2.0-rc.9
 
 Use the same stopped-host backup and installer procedure above. Schema v3 remains unchanged; the additive fact_feedback table is created on startup. Upgrade Memory before Bridge v0.1.0-rc.5; keep Explorer v1.0.0-rc.2. Verify the paired lifecycle and read-only diagnostics before resuming normal operation.
+
+
+## Controlled upgrade from Memory rc.19
+
+Earlier rc.19 runtimes could leave configured lifecycle flags ineffective. The
+fixed provider applies them at initialization and on ordinary owner activity.
+A due pass can change historical commitments as soon as the upgraded provider loads.
+
+1. Drain and stop every writer for the profile. Take verified SQLite backups of
+   Memory and Bridge and save the current plugin files and configuration.
+2. Set `"lifecycle_review_enabled": false` in
+   `$HERMES_HOME/astakos_memory/config.json` before copying any plugin files.
+   Remove any host initialization override that would turn review back on.
+   Keep the same pause for a manual installation. The Python installer rejects
+   both preview and installation when review and any lifecycle action flag are
+   already enabled in the profile file.
+3. Preview the intended deterministic policies with the candidate code on a
+   disposable profile copy with its correct canonical profile scope and owner
+   bindings. Use the same verified Bridge and cron snapshots. The standalone
+   CLI initializes a store, so run this command on the disposable copy:
+
+   ```bash
+   python -m astakos_memory.lifecycle_review --hermes-home "$PREVIEW_HOME" \
+     --snapshot-original-home "$HERMES_HOME" --preview-after-id "" \
+     --dry-run --force --enable-auto-archive --preview-agent-reconciliation \
+     --preview-duplicate-detection
+   ```
+
+   Repeat with the returned `cursor_after` as `--preview-after-id` until the
+   cursor is empty. Review the bounded aggregate counts against the authorized
+   historical commitments in the disposable profile. Confirm each proposed
+   archival with the owner and separately check evidence for agent completion.
+   Keep the action flags paused until the review is complete.
+4. Install and start with review paused. Verify health, paired Bridge access
+   and existing notification budgets before enabling lifecycle review.
+5. In a separate owner-approved operation, turn on review with the approved
+   action flags. Verify the first naturally due owner pass. Keep semantic
+   verification disabled until separately approved. Its results are flags for
+   review. Existing scheduling and Bridge delivery consent remain independent.
+
+Use the [legacy lifecycle downgrade gate](BACKUP-AND-ROLLBACK.md#legacy-lifecycle-downgrade-gate)
+before switching to a version that cannot represent suppression or lineage.

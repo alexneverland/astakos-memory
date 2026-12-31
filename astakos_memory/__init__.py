@@ -16,7 +16,7 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from .authz import (
     AccessContext,
@@ -462,7 +462,9 @@ class AstakosMemoryProvider(MemoryProvider):
         file_cfg: Dict[str, Any] = {}
         if cfg_file.exists():
             try:
-                file_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                stored_cfg = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+                if isinstance(stored_cfg, dict):
+                    file_cfg = stored_cfg
             except Exception:
                 file_cfg = {}
 
@@ -603,7 +605,7 @@ class AstakosMemoryProvider(MemoryProvider):
         curator_cfg = CuratorConfig(
             provider=str(kwargs.get("curator_provider") or file_cfg.get("curator_provider") or "openai-codex"),
             model=str(kwargs.get("curator_model") or file_cfg.get("curator_model") or "gpt-6.2-sol"),
-            allow_fallback=bool(kwargs.get("allow_fallback", file_cfg.get("allow_fallback", False))),
+            allow_fallback=_parse_bool_flag(kwargs.get("allow_fallback", file_cfg.get("allow_fallback")), default=False),
         )
         self._curator = AstakosCurator(self._store, llm_fn=kwargs.get("llm_fn"), config=curator_cfg)
         self._provider_config_snapshot = {
@@ -620,6 +622,24 @@ class AstakosMemoryProvider(MemoryProvider):
             "max_worker_context_chars": int(self._max_worker_context_chars),
             "max_worker_facts": int(self._max_worker_facts),
             "max_prefetch_chars": int(self._max_prefetch_chars),
+            "lifecycle_review_enabled": kwargs.get(
+                "lifecycle_review_enabled", file_cfg.get("lifecycle_review_enabled", True),
+            ),
+            "lifecycle_auto_archive_enabled": kwargs.get(
+                "lifecycle_auto_archive_enabled", file_cfg.get("lifecycle_auto_archive_enabled", False),
+            ),
+            "lifecycle_agent_reconciliation_enabled": kwargs.get(
+                "lifecycle_agent_reconciliation_enabled", file_cfg.get("lifecycle_agent_reconciliation_enabled", False),
+            ),
+            "lifecycle_duplicate_detection_enabled": kwargs.get(
+                "lifecycle_duplicate_detection_enabled", file_cfg.get("lifecycle_duplicate_detection_enabled", False),
+            ),
+            "lifecycle_semantic_dedup_enabled": kwargs.get(
+                "lifecycle_semantic_dedup_enabled", file_cfg.get("lifecycle_semantic_dedup_enabled", False),
+            ),
+            "dedup_resolution_mode": kwargs.get(
+                "dedup_resolution_mode", file_cfg.get("dedup_resolution_mode", "flag_only"),
+            ),
         }
         self._closed = False
         self._last_recall_status = None
@@ -637,24 +657,33 @@ class AstakosMemoryProvider(MemoryProvider):
             and not self._ctx.user_id.startswith("bot:")
         ):
             _DELEGATION_REGISTRY.register_primary(self, self._ctx)
-        self._maybe_run_lifecycle_review(self._ctx)
+        def resolve_owner() -> AccessContext:
+            return self._turn_ctx(author_id=self._init_user_id, require_live_owner_link=True)
 
-    def _maybe_run_lifecycle_review(self, ctx: Optional[AccessContext]) -> None:
-        """Lightweight, zero-network, zero-LLM watermarked piggyback lifecycle review.
+        self._maybe_run_lifecycle_review(resolve_owner(), resolve_owner=resolve_owner)
+
+    def _maybe_run_lifecycle_review(
+        self, ctx: Optional[AccessContext], *, resolve_owner: Optional[Callable[[], AccessContext]] = None,
+    ) -> None:
+        """Run watermarked lifecycle review, with network verification only by explicit opt-in.
 
         Runs strictly outside ``_write_lock`` and never fails normal turns.
         Requires Memory activity; does not run autonomously while Hermes is idle.
         """
-        if ctx is None or not ctx.is_primary_context or not ctx.user_id:
+        if ctx is None or not ctx.user_id or not self._is_verified_trace_owner(ctx, self._turn_slot_var.get()):
             return
         with self._lock:
             if self._closed or not self._owns_store or self._store is None:
                 return
             store = self._store
             home = self._hermes_home
+            curator = self._curator
             cfg = self._provider_config_snapshot
         if not _parse_bool_flag(cfg.get("lifecycle_review_enabled"), default=True):
             return
+        def authorized() -> bool:
+            return not self._closed and (resolve_owner is None or resolve_owner() == ctx)
+
         try:
             policy = LifecycleReviewPolicy(
                 enabled=True,
@@ -662,8 +691,20 @@ class AstakosMemoryProvider(MemoryProvider):
                 enable_agent_reconciliation=_parse_bool_flag(cfg.get("lifecycle_agent_reconciliation_enabled"), default=False),
                 enable_duplicate_detection=_parse_bool_flag(cfg.get("lifecycle_duplicate_detection_enabled"), default=False),
                 semantic_dedup_enabled=_parse_bool_flag(cfg.get("lifecycle_semantic_dedup_enabled"), default=False),
+                dedup_resolution_mode=str(cfg.get("dedup_resolution_mode") or "flag_only").strip(),
             )
-            reviewer = LifecycleReviewer(store, hermes_home=home, policy=policy, clock=self._now)
+            dedup_llm = (
+                curator.call_lifecycle_dedup
+                if curator and policy.enable_duplicate_detection and policy.semantic_dedup_enabled
+                else None
+            )
+            reviewer = LifecycleReviewer(
+                store, hermes_home=home, policy=policy, clock=self._now,
+                dedup_llm_fn=dedup_llm,
+                dedup_provider=curator.config.provider if dedup_llm else "",
+                dedup_model=curator.config.model if dedup_llm else "",
+                authorize=authorized,
+            )
             if not reviewer.is_due():
                 return
             reviewer.run_pass(ctx, force=False, dry_run=False)
@@ -2076,7 +2117,12 @@ class AstakosMemoryProvider(MemoryProvider):
                         if self._last_session_user.get(sess_key) == tctx.user_id:
                             self._previous_assistant_by_identity[ident_key] = clean_prev_asst[:800]
         # Run watermarked lifecycle review strictly outside _write_lock / _sync_lock.
-        self._maybe_run_lifecycle_review(tctx)
+        def resolve_owner() -> AccessContext:
+            return self._turn_ctx(session_id=session_id, turn_author=author, require_live_owner_link=True)
+
+        review_ctx = resolve_owner()
+        if review_ctx == tctx:
+            self._maybe_run_lifecycle_review(review_ctx, resolve_owner=resolve_owner)
 
     def on_memory_write(
         self,
