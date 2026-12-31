@@ -7,6 +7,7 @@ introducing any runtime dependency on the Bridge package or altering the SQLite 
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import math
 import re
 import unicodedata
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -155,6 +156,24 @@ _LIFECYCLE_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _AGENT_REF_KINDS = frozenset({"hermes_cron", "tool_receipt"})
 _AGENT_SCHEDULE_KINDS = frozenset({"once", "cron"})
 _MAX_LINEAGE_EPISODE_KEYS = 8
+CHECKIN_DELAY_HOURS_MIN = 1
+CHECKIN_DELAY_HOURS_MAX = 48
+CHECKIN_DELAY_CATEGORIES = frozenset({"outcome_checkin", "appointment", "commitment", "task"})
+
+
+def normalize_checkin_delay_hours(value: Any) -> Optional[int]:
+    """Validate optional adaptive outcome check-in delay in hours (1..48)."""
+    if type(value) is bool or value is None:
+        return None
+    if isinstance(value, int):
+        hours = value
+    elif isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        hours = int(value)
+    else:
+        return None
+    if CHECKIN_DELAY_HOURS_MIN <= hours <= CHECKIN_DELAY_HOURS_MAX:
+        return hours
+    return None
 
 
 def _norm_token(value: Any) -> str:
@@ -344,6 +363,13 @@ def sanitize_followup_v1(
             clean["notification_question"] = question
         elif allow_partial_update or allow_null_schedule:
             clean["notification_question"] = None
+
+    if "checkin_delay_hours" in raw:
+        delay = normalize_checkin_delay_hours(raw["checkin_delay_hours"])
+        if delay is not None and status in FOLLOWUP_PENDING and (not cat or cat in CHECKIN_DELAY_CATEGORIES):
+            clean["checkin_delay_hours"] = delay
+        elif allow_partial_update or allow_null_schedule:
+            clean["checkin_delay_hours"] = None
 
     for key in FOLLOWUP_SCHEDULE_KEYS:
         if key in raw:
@@ -1286,6 +1312,7 @@ def format_clarification_alternatives(
 def _strip_schedule_keys(mapping: Dict[str, Any]) -> None:
     for key in FOLLOWUP_ALL_SCHEDULE_KEYS:
         mapping.pop(key, None)
+    mapping.pop("checkin_delay_hours", None)
 
 
 def _legacy_section_matches_followup(
@@ -1524,6 +1551,12 @@ def reconcile_followup_patch(
                 merged_fv.pop("notification_question", None)
             else:
                 merged_fv["notification_question"] = question
+        if "checkin_delay_hours" in merged_fv:
+            delay = normalize_checkin_delay_hours(merged_fv["checkin_delay_hours"])
+            if delay is None or new_status in FOLLOWUP_RESOLVED or target_cat not in CHECKIN_DELAY_CATEGORIES:
+                merged_fv.pop("checkin_delay_hours", None)
+            else:
+                merged_fv["checkin_delay_hours"] = delay
         out["followup_v1"] = merged_fv
         return out
 
