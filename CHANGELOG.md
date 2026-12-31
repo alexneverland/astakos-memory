@@ -2,6 +2,13 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-rc.22] - 2026-12-31
+
+- Add optional structured `followup_v1.checkin_delay_hours` (integer `1..48`) guidance to the existing single-call Memory Curator prompt for adaptive `outcome_checkin` scheduling with zero additional LLM calls, provider neutrality, no hardcoded event-type rules, and Schema v3 unchanged.
+- Validate and sanitize `checkin_delay_hours` in `astakos_memory/followup.py` strictly for pending `outcome_checkin`, `appointment`, `commitment`, and `task` envelopes; drop invalid or out-of-range values safely without discarding valid facts, reconcile updates and explicit `null` removals in `reconcile_followup_patch()`, and strip the field on resolution.
+- Pair with Astakos Follow-up Bridge `v0.1.0-rc.11` (opt-in `automatic_adaptive_outcome_checkin: false` by default with automatic fallback to `automatic_recheck_hours.outcome_checkin`, preserving existing consent fingerprints until opted in) and remain compatible with Explorer `v1.0.0-rc.4`.
+- [Memory PR #77](https://github.com/alexneverland/astakos-memory/pull/77) passed GitHub CI (3/3) and Codex code review (0 findings). Paired Hermes runtime verification ran 679 tests with 0 failures and 0 errors.
+
 ## [0.2.0-rc.21] - 2026-12-31
 
 - Add opt-in verified automatic deduplication for unresolved duplicates of confirmed completions. Require a current positive cached semantic decision and independent evidence of the same original episode and action. Keep flag_only as the installation default.
