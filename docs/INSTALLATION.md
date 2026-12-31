@@ -22,7 +22,11 @@ Before modifying your Hermes profile:
 
 ## 3. Install Plugin Files
 
-Use the cross-platform installer script from the repository root:
+Use the cross-platform installer from the tagged checkout or the verified
+release source distribution. Verify downloaded artifacts against the
+`SHA256SUMS.txt` asset before extraction. An upgrade from Memory rc.19 must
+follow the [controlled lifecycle upgrade](#controlled-upgrade-from-memory-rc19)
+before copying files.
 
 ```bash
 # Preview changes without writing anything:
@@ -73,9 +77,11 @@ Use the same stopped-host backup and installer procedure above. Schema v3 remain
 
 ## Controlled upgrade from Memory rc.19
 
-Earlier rc.19 runtimes could leave configured lifecycle flags ineffective. The
-fixed provider applies them at initialization and on ordinary owner activity.
-A due pass can change historical commitments as soon as the upgraded provider loads.
+This procedure is mandatory when upgrading from rc.19 to rc.20 with lifecycle
+action flags already configured. Earlier rc.19 runtimes could leave those flags
+ineffective. Memory rc.20 applies them at initialization and on ordinary owner
+activity. A due pass can change historical commitments as soon as the upgraded
+provider loads.
 
 1. Drain and stop every writer for the profile. Take verified SQLite backups of
    Memory and Bridge and save the current plugin files and configuration.

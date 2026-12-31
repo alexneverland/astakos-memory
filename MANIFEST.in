@@ -1,0 +1,4 @@
+include CHANGELOG.md
+include scripts/install_plugin.py scripts/install_plugin.ps1 scripts/install_plugin.sh
+include examples/config.example.json
+include docs/INSTALLATION.md docs/BACKUP-AND-ROLLBACK.md docs/ROADMAP.md

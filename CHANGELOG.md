@@ -2,6 +2,16 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-rc.20] - 2026-12-31
+
+- Apply the configured lifecycle policy in the Hermes provider at initialization and after authorized turns. Preserve the existing diagnostic defaults, fair review cursor and safe opt-in.
+- Connect the existing semantic verifier with a persistent revision cache and daily request budget. Limit each pass to one dispatch and three pairs. Semantic duplicate decisions remain flag-only.
+- Preserve original episode calendar anchors on terminal revisions and recover missing identity only through an authorized, unambiguous revision chain. Keep separate recurring events and related commitments distinct.
+- Preserve notification suppression and lifetime send budgets independently of owner acknowledgment. The rollback gate refuses an unsafe downgrade to Memory rc.18 or Bridge rc.8.
+- Require a [controlled upgrade from rc.19](docs/INSTALLATION.md#controlled-upgrade-from-memory-rc19) when action flags were already configured. Pause review before replacing plugin files, preview on a disposable snapshot and reactivate only approved policies.
+- A synthetic real-model run through the Hermes hook flagged one duplicate in one provider dispatch (556 tokens). A second due review after reopening reused the cached decision and made zero provider calls. Both facts, their revisions and their pending outcomes were preserved.
+- Pair with Follow-up Bridge v0.1.0-rc.9 and Memory Explorer v1.0.0-rc.3. See [Memory PR #73](https://github.com/alexneverland/astakos-memory/pull/73) and [Bridge PR #40](https://github.com/alexneverland/astakos-followup-bridge/pull/40).
+
 ## [0.2.0-rc.19] - 2026-12-30
 
 Follow-up Lifecycle Management (Stages A–D, PR #71, merged at `4287b74`), paired with Follow-up Bridge `v0.1.0-rc.9` (schema v6, unchanged) and Memory Explorer `v1.0.0-rc.3` (unchanged). Schema v3 unchanged; zero new dependencies.
