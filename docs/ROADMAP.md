@@ -4,9 +4,10 @@ Phases 1 (reliability/security), 2 (memory intelligence and Bridge hardening), 3
 
 Follow-up Lifecycle Management (Stages A–D) was released in Memory `v0.2.0-rc.19` and Follow-up Bridge `v0.1.0-rc.9` (Explorer `v1.0.0-rc.3` unchanged). It adds independent multi-dimensional lifecycle tracking (`followup_lifecycle_reviews` & `followup_dedup_decisions` additive schema-v3 tables), fail-closed read-only Bridge inspection, safe diagnostic-only defaults (`enable_auto_archive=False`), fair cursor-bounded deterministic review with a 6-hour piggyback watermark and standalone local CLI (`python -m astakos_memory.lifecycle_review --dry-run` / `--enable-auto-archive`), nuanced archival (`archived_unconfirmed` with late explicit owner resolution and protected overdue/important obligations), opt-in Bridge post-event `outcome_checkin` with consent-scoped fingerprints, verified 7-state agent execution reconciliation, two-layer duplicate detection with bounded provider-neutral semantic verification (`flag_only` default), a separate `supersede_duplicate_followup()` primitive with rollback-safe suppression preservation, and companion winner `UPDATE` changelog events.
 
-The lifecycle integration update wires the real Memory hook to owner-selected
-policies, connects bounded semantic verification and recovers original episode
-identity from authorized revision lineage. See the [safe upgrade sequence](INSTALLATION.md#controlled-upgrade-from-memory-rc19)
+Memory v0.2.0-rc.20 wires the Memory hook to owner-selected lifecycle policies,
+connects bounded semantic verification and recovers original episode identity
+from authorized revision lineage. It pairs with Bridge v0.1.0-rc.9 and
+Explorer v1.0.0-rc.3. See the [safe upgrade sequence](INSTALLATION.md#controlled-upgrade-from-memory-rc19)
 and [legacy downgrade gate](BACKUP-AND-ROLLBACK.md#legacy-lifecycle-downgrade-gate).
 
 
