@@ -26,7 +26,9 @@ Use the cross-platform installer from the tagged checkout or the verified
 release source distribution. Verify downloaded artifacts against the
 `SHA256SUMS.txt` asset before extraction. An upgrade from Memory rc.19 must
 follow the [controlled lifecycle upgrade](#controlled-upgrade-from-memory-rc19)
-before copying files.
+before copying files. Upgrade from rc.20 to rc.21 with lifecycle review paused.
+Keep flag_only through verification and follow the [paired upgrade and opt-in
+instructions](#controlled-opt-in-to-verified-automatic-deduplication).
 
 ```bash
 # Preview changes without writing anything:

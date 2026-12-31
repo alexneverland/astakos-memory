@@ -11,6 +11,11 @@ Explorer v1.0.0-rc.3. See the [safe upgrade sequence](INSTALLATION.md#controlled
 and [legacy downgrade gate](BACKUP-AND-ROLLBACK.md#legacy-lifecycle-downgrade-gate).
 
 
+Memory v0.2.0-rc.21 adds opt-in verified automatic duplicate resolution with
+flag_only as the default. Bridge v0.1.0-rc.10 enforces explicit source suppression
+for follow-up creation and dispatch. Explorer v1.0.0-rc.4 reads the installed
+Bridge's consent policy for delivery status.
+
 Separately scoped follow-up items remain open for dedicated design/review: (1) date-only `appointment → outcome_checkin` category transitions, and (2) Bridge `REVOKE`/`RESTORE` proposal reactivation (kept separate so existing revocation safety invariants are not weakened).
 
 Hermes SDK/Marketplace publication remains a separate future track once the official SDK supports the required capabilities. Keep official mechanisms, avoid core patches, new dependencies or extra LLM calls without justified benefit. No hardcoded example-specific policy. Implement only reproduced gaps using isolated branches, tests and review. Release in batches.

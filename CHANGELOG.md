@@ -2,6 +2,13 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-rc.21] - 2026-12-31
+
+- Add opt-in verified automatic deduplication for unresolved duplicates of confirmed completions. Require a current positive cached semantic decision and independent evidence of the same original episode and action. Keep flag_only as the installation default.
+- Preserve canonical outcomes, history, suppression and owner acknowledgment semantics. Remove copied episode aliases across erased historical revisions while retaining a content-free delivery stop.
+- Require Bridge v0.1.0-rc.10 for automatic resolution when Bridge is installed. Pair with Explorer v1.0.0-rc.4. Follow the [controlled upgrade and opt-in instructions](docs/INSTALLATION.md#controlled-opt-in-to-verified-automatic-deduplication).
+- [Memory PR #75](https://github.com/alexneverland/astakos-memory/pull/75) passed GitHub CI and Codex review. The paired Hermes run passed 674 tests with one POSIX-only skip on Windows. The synthetic cache regression made no additional provider calls.
+
 ## [0.2.0-rc.20] - 2026-12-31
 
 - Apply the configured lifecycle policy in the Hermes provider at initialization and after authorized turns. Preserve the existing diagnostic defaults, fair review cursor and safe opt-in.
