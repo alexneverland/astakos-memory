@@ -4974,6 +4974,8 @@ class AstakosStore:
         reason: str = "duplicate_episode_supersede",
         source: str = "lifecycle_review",
         now: Optional[datetime] = None,
+        verified_review_claim: str = "",
+        authorize: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Purpose-built safe supersession primitive for duplicate ``followup_v1`` episodes.
 
@@ -4998,7 +5000,7 @@ class AstakosStore:
                 has_valid_proof = True
             elif proof_kind == "same_session_title_date" and independent_identity_proof.get("verified") is True:
                 has_valid_proof = True
-        if not (explicit_owner_confirmed is True or has_valid_proof):
+        if not (explicit_owner_confirmed is True or has_valid_proof or verified_review_claim):
             return {"status": "rejected", "reason": "requires_owner_confirmation_or_identity_proof"}
 
         clean_reason = str(reason or "duplicate_episode_supersede").strip().lower()[:64]
@@ -5046,8 +5048,50 @@ class AstakosStore:
             w_fv = dict(w_sv.get("followup_v1") or {})
             l_fv = dict(l_sv.get("followup_v1") or {})
 
+            if verified_review_claim:
+                from .lifecycle_review import verified_terminal_duplicate
+
+                lease = conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'lifecycle_review_claim'"
+                ).fetchone()
+                expiry = parse_iso_utc(verified_review_claim.split("|", 1)[0])
+                valid_claim = (
+                    lease is not None and lease[0] == verified_review_claim
+                    and expiry is not None and expiry > datetime.now(timezone.utc)
+                )
+                if (
+                    not valid_claim or (authorize is not None and not authorize())
+                    or not verified_terminal_duplicate(
+                        self, conn, ctx, winner_id, winner_expected_revision,
+                        loser_id, loser_expected_revision, now_iso,
+                    )
+                ):
+                    return {"status": "rejected", "reason": "verified_evidence_changed"}
+                # Keep the canonical assertion and its revision lineage, and do not move
+                # assertions or entities with independent provenance to the canonical row.
+                # If retiring the duplicate would hide unique graph evidence, flag it.
+                missing_rel = conn.execute(
+                    """SELECT 1 FROM entity_relationships l WHERE l.source_fact_id = ? AND l.status = 'active'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM entity_relationships w WHERE w.source_fact_id = ?
+                           AND w.status = 'active' AND w.subject_entity_id = l.subject_entity_id
+                           AND w.predicate = l.predicate AND w.object_entity_id = l.object_entity_id
+                           AND w.polarity = l.polarity AND w.valid_until IS l.valid_until
+                       ) LIMIT 1""", (loser_id, winner_id),
+                ).fetchone()
+                missing_alias = conn.execute(
+                    """SELECT 1 FROM fact_entity_aliases l WHERE l.fact_id = ? AND NOT EXISTS (
+                           SELECT 1 FROM fact_entity_aliases w WHERE w.fact_id = ?
+                           AND w.entity_id = l.entity_id AND w.alias_raw = l.alias_raw
+                       ) LIMIT 1""", (loser_id, winner_id),
+                ).fetchone()
+                if missing_rel or missing_alias:
+                    return {"status": "rejected", "reason": "independent_graph_evidence"}
+                if w_fv.get("dedup_lineage_episode_keys") or l_fv.get("dedup_lineage_episode_keys"):
+                    return {"status": "rejected", "reason": "preexisting_duplicate_lineage"}
+
             # Validate independent identity proof against actual DB records (never trust caller flag blindly).
-            if not explicit_owner_confirmed:
+            if not explicit_owner_confirmed and not verified_review_claim:
                 pk = str((independent_identity_proof or {}).get("kind") or "")
                 if pk == "same_category_episode_key":
                     if not (
@@ -5105,7 +5149,8 @@ class AstakosStore:
                 and (bridge_state.get("winner_suppressed") or bridge_state.get("loser_suppressed"))
             )
             eff_suppressed = (
-                is_notification_suppressed_followup(w_sv)
+                bool(verified_review_claim)
+                or is_notification_suppressed_followup(w_sv)
                 or is_notification_suppressed_followup(l_sv)
                 or b_sup
             )
@@ -5121,23 +5166,26 @@ class AstakosStore:
                     enriched_fv["notification_suppressed"] = True
                     changed_winner = True
                 # An owner's acknowledgment is independent of notification suppression.
-                for anchor_k in ("check_at", "recheck_at"):
+                for anchor_k in (() if verified_review_claim else ("check_at", "recheck_at")):
                     if anchor_k in enriched_fv:
                         enriched_fv.pop(anchor_k)
                         changed_winner = True
-            for opt_key in ("responsibility", "notification_title", "notification_question", "start_at", "end_at", "due_at", "deadline", "check_at", "recheck_at", "eta"):
+            optional_keys = ("responsibility", "notification_title", "notification_question", "start_at", "end_at", "due_at", "deadline", "check_at", "recheck_at", "eta")
+            for opt_key in (() if verified_review_claim else optional_keys):
                 if eff_suppressed and opt_key in ("check_at", "recheck_at"):
                     continue
                 if opt_key not in enriched_fv and l_fv.get(opt_key) is not None:
                     enriched_fv[opt_key] = l_fv[opt_key]
                     changed_winner = True
-            eff_entity = str(winner.get("entity") or "").strip() or str(loser.get("entity") or "").strip()
+            eff_entity = str(winner.get("entity") or "").strip()
+            if not verified_review_claim:
+                eff_entity = eff_entity or str(loser.get("entity") or "").strip()
             if eff_entity != str(winner.get("entity") or "").strip():
                 changed_winner = True
             eff_merged_from = list(dict.fromkeys([
                 *(str(x) for x in (winner.get("merged_from") or []) if x),
-                *(str(x) for x in (loser.get("merged_from") or []) if x),
-                loser_id,
+                *(str(x) for x in (loser.get("merged_from") or []) if x and not verified_review_claim),
+                *([] if verified_review_claim else [loser_id]),
             ]))
 
             # Inherit active relationships from loser without dropping winner's relationships.
@@ -5145,7 +5193,7 @@ class AstakosStore:
                 "SELECT * FROM entity_relationships WHERE source_fact_id = ? AND status = 'active'",
                 (loser_id,),
             ).fetchall()
-            if loser_rels:
+            if loser_rels and not verified_review_claim:
                 changed_winner = True
 
             # Record canonical winner update cleanly (keeping winner_id when possible to preserve Bridge bindings!).
@@ -5163,7 +5211,11 @@ class AstakosStore:
                         json.dumps(eff_merged_from), new_winner_rev, now_iso, winner_id,
                     ),
                 )
-            for rr in loser_rels:
+            if verified_review_claim:
+                self._retire_relationships_for_sources(conn, [loser_id], new_status="superseded", now_iso=now_iso)
+                if isinstance(self.vector_backend, SqliteVecBackend):
+                    self.vector_backend.sync_delete(conn, [loser_id])
+            for rr in (() if verified_review_claim else loser_rels):
                 # Re-point non-conflicting active relationship edges to canonical winner_id.
                 dup_edge = conn.execute(
                     "SELECT 1 FROM entity_relationships WHERE source_fact_id = ? AND subject_entity_id = ? "
@@ -5342,6 +5394,51 @@ class AstakosStore:
         )
         conn.execute(f"DELETE FROM entity_relationships WHERE source_fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_entity_aliases WHERE fact_id IN ({ph})", tuple(ids))
+        for old in rows:
+            copied = conn.execute(
+                "SELECT 1 FROM curator_log WHERE profile_id = ? AND target_id = ? "
+                "AND action = 'DEDUP_SUPERSEDE' AND source = 'verified_automatic_dedup' LIMIT 1",
+                (old["profile_id"], old["id"]),
+            ).fetchone()
+            if copied is None:
+                continue
+            old_sv = self._row_to_dict(old).get("structured_value") or {}
+            alias = (old_sv.get("followup_v1") or {}).get("episode_key")
+            if not alias:
+                continue
+            recipients = conn.execute(
+                """SELECT DISTINCT f.id, f.structured_value_json FROM facts f,
+                          json_each(CASE WHEN json_valid(f.structured_value_json) THEN f.structured_value_json ELSE '{}' END,
+                                    '$.followup_v1.dedup_lineage_episode_keys') AS lineage
+                   WHERE f.profile_id = ? AND f.owner_user_id = ? AND f.visibility = ?
+                     AND f.applicable_channel IS ? AND lineage.value = ? AND json_valid(f.structured_value_json)
+                     AND f.id IN (
+                         WITH RECURSIVE descendants(id) AS (
+                             SELECT ?
+                             UNION
+                             SELECT next.value FROM descendants d JOIN facts source ON source.id = d.id,
+                                  json_each(CASE WHEN json_valid(source.superseded_by_ids_json)
+                                                THEN source.superseded_by_ids_json ELSE '[]' END) AS next
+                             WHERE source.profile_id = ? AND source.owner_user_id = ?
+                         )
+                         SELECT id FROM descendants
+                     )""",
+                (old["profile_id"], old["owner_user_id"], old["visibility"], old["applicable_channel"], alias,
+                 old["superseded_by"], old["profile_id"], old["owner_user_id"]),
+            ).fetchall()
+            for recipient in recipients:
+                data = json.loads(recipient["structured_value_json"])
+                envelope = data["followup_v1"]
+                if envelope.get("episode_key") == alias:
+                    continue
+                envelope["dedup_lineage_episode_keys"].remove(alias)
+                envelope["notification_suppressed"] = True
+                conn.execute(
+                    "UPDATE facts SET structured_value_json = ?, "
+                    "revision = revision + (status = 'active'), updated_at = CASE WHEN status = 'active' THEN ? ELSE updated_at END "
+                    "WHERE id = ?",
+                    (json.dumps(data, ensure_ascii=False), now_iso, recipient["id"]),
+                )
         conn.execute(f"DELETE FROM facts WHERE id IN ({ph})", tuple(ids))
         conn.execute("INSERT INTO facts_fts(facts_fts) VALUES('optimize')")
 

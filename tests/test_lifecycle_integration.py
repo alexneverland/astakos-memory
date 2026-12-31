@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -181,6 +182,234 @@ class TestLifecycleIntegration(unittest.TestCase):
         self.assertEqual(self.store.get_followup_lifecycle_review(b)["duplicate_classification"], "same_episode_duplicate")
         for fid in (a, b):
             self.assertIsNotNone(self.store._active_fact_by_id(fid, self.ctx, now=self.now))
+
+    def _verified_resolution_fixture(self, *, title="Weekend cleaning shift", date="2026-12-14",
+                                     peer_date=None, peer_content=None, original_content=None, prepare=None):
+        ancestor = self.add("fixture-shift-b", original_content or "Jordan planned to cover the weekend cleaning shift.",
+                            entity="Jordan", date=date, notification_title=title)
+        pending = self.add("fixture-shift-a", peer_content or "Jordan will cover the weekend cleaning shift.",
+                           entity="Jordan", date=peer_date or date, notification_title=title)
+        if prepare is not None:
+            prepare(ancestor, pending)
+        winner = self.store.update_fact(
+            "The facility manager confirmed the work was done.", ctx=self.ctx, replaces_id=ancestor,
+            expected_revision=1, entity="Facility manager", now=self.now,
+            structured_value={"followup_v1": {
+                "category": "task", "status": "completed", "episode_key": "fixture-shift-b",
+                "responsibility": "owner", "start_at": "2026-12-30",
+            }},
+        )["id"]
+        # Match the anonymized historical shape before episode anchors were preserved.
+        terminal = self.store._active_fact_by_id(winner, self.ctx, now=self.now)
+        envelope = terminal["structured_value"]["followup_v1"]
+        envelope.pop("episode_anchors")
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE facts SET structured_value_json = ? WHERE id = ?",
+                         (json.dumps(terminal["structured_value"]), winner))
+        return ancestor, pending, winner
+
+    @staticmethod
+    def _duplicate_verdict(*_):
+        return '{"pairs":[{"pair_index":0,"classification":"same_episode_duplicate"}]}'
+
+    def test_actual_hook_resolves_verified_shift_from_cache_and_preserves_history(self):
+        ancestor, pending, winner = self._verified_resolution_fixture()
+        initial = self.store._active_fact_by_id(winner, self.ctx, now=self.now)
+        self.config(MUTATING_SETTINGS)
+        semantic = Mock(side_effect=self._duplicate_verdict)
+        self.initialize(llm=semantic).shutdown()
+        semantic.assert_called_once()
+        self.assertIsNotNone(self.store._active_fact_by_id(pending, self.ctx, now=self.now))
+
+        self.now += timedelta(hours=7)
+        self.config({**MUTATING_SETTINGS, "dedup_resolution_mode": "verified_auto"})
+        self.initialize(llm=lambda *_: self.fail("cached result must not call a model")).shutdown()
+        canonical = self.store._active_fact_by_id(winner, self.ctx, now=self.now)
+        self.assertEqual(canonical["content"], initial["content"])
+        self.assertEqual(canonical["merged_from"], [ancestor])
+        envelope = canonical["structured_value"]["followup_v1"]
+        self.assertEqual(envelope["status"], "completed")
+        self.assertNotIn("acknowledged", envelope)
+        self.assertEqual(set(envelope["dedup_lineage_episode_keys"]), {"fixture-shift-a", "fixture-shift-b"})
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT status, superseded_by FROM facts WHERE id=?", (pending,)).fetchone(),
+                             ("superseded", winner))
+            self.assertEqual(conn.execute("SELECT status, superseded_by FROM facts WHERE id=?", (ancestor,)).fetchone(),
+                             ("superseded", winner))
+        self.assertEqual(self.store.get_lifecycle_meta()["lifecycle_dedup_daily_calls"], "1")
+
+        result = self.store.erase_fact(pending, ctx=self.ctx, explicit_confirm=True, now=self.now)
+        self.assertEqual(result["status"], "erased")
+        current = self.store._active_fact_by_id(winner, self.ctx, now=self.now)["structured_value"]["followup_v1"]
+        self.assertNotIn("fixture-shift-a", current["dedup_lineage_episode_keys"])
+        self.assertTrue(current["notification_suppressed"])
+        self.assertNotIn("acknowledged", current)
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM followup_dedup_decisions").fetchone()[0], 0)
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        self.assertEqual(self.install("--check-legacy-lifecycle-rollback").returncode, 2)
+        revised = self.store.update_fact(
+            "The facility manager confirmed that the work was done.", ctx=self.ctx, replaces_id=winner,
+            expected_revision=self.store._active_fact_by_id(winner, self.ctx, now=self.now)["revision"],
+            structured_value={"followup_v1": {
+                "category": "task", "episode_key": "fixture-shift-b", "status": "completed",
+                "notification_suppressed": False, "dedup_lineage_episode_keys": [],
+            }},
+            now=self.now,
+        )
+        self.assertEqual(revised["status"], "updated", revised)
+        current = self.store._active_fact_by_id(revised["id"], self.ctx, now=self.now)["structured_value"]["followup_v1"]
+        self.assertIs(current.get("notification_suppressed"), True)
+        self.assertEqual(current["dedup_lineage_episode_keys"], ["fixture-shift-b"])
+
+
+    @unittest.skipUnless(os.environ.get("ASTAKOS_VERIFIED_DEDUP_BRIDGE_SRC"),
+                         "requires paired Bridge with the verified-dedup delivery fence")
+    def test_paired_bridge_keeps_both_histories_and_denies_another_delivery(self):
+        bridge_src = Path(os.environ["ASTAKOS_VERIFIED_DEDUP_BRIDGE_SRC"])
+        sys.path.insert(0, str(bridge_src))
+        self.addCleanup(sys.path.remove, str(bridge_src))
+        from astakos_followup_bridge.companion import Companion
+        from shutil import copy2
+
+        actor = "99887766"
+        (self.db.parent / "owner-links.json").write_text(
+            json.dumps({"telegram": {actor: self.ctx.user_id}}), encoding="utf-8",
+        )
+        manifest = self.home / "plugins" / "astakos-followup-bridge" / "plugin.yaml"
+        manifest.parent.mkdir(parents=True)
+        copy2(bridge_src / "plugin.yaml", manifest)
+        bridge_db = self.home / "plugin-data" / "astakos-followup-bridge" / "bridge.db"
+        bridge_db.parent.mkdir(parents=True)
+        bridge = Companion.load(self.home, {
+            "owner_id": self.ctx.user_id, "channel": "telegram", "recipient": actor, "language": "en",
+            "cron_enabled": True, "timezone": "UTC", "quiet_start_hour": 23, "quiet_end_hour": 8,
+        }.get)
+        bctx = bridge.interactive_context("telegram", "dm", actor, f"agent:main:telegram:dm:{actor}", actor)
+        enrollments = []
+
+        def prepare(ancestor, pending):
+            for fact in (ancestor, pending):
+                item = bstore.create_followup(
+                    ctx=bctx, fact_id=fact, title="Cleaning shift", trigger_kind="scheduled_recheck",
+                    next_eval_at=self.now.isoformat(), delivery_channel="telegram", max_sends=4, now=self.now,
+                )
+                self.assertEqual(item["status"], "created", item)
+                enrollments.append(item["id"])
+                sent_at = (self.now - timedelta(hours=1)).isoformat()
+                with bstore._conn:
+                    bstore._conn.execute(
+                        "UPDATE followups SET sends_count=1, last_sent_at_utc=? WHERE id=?", (sent_at, item["id"]),
+                    )
+                    bstore._conn.execute(
+                        """INSERT INTO delivery_attempts
+                           (attempt_id, followup_id, idempotency_key, bound_fact_id, bound_revision,
+                            target_channel, status, message_id, created_at_utc, worker_id, lease_generation, target_recipient)
+                           VALUES (?, ?, ?, ?, 1, 'telegram', 'sent', '101', ?, 'fixture', 1, ?)""",
+                        (fact, item["id"], "idem-" + fact, fact, sent_at, "telegram:" + actor),
+                    )
+
+        def paired_pass(llm):
+            provider = self.initialize(
+                llm=llm, platform="telegram", is_multiplexed=True,
+                gateway_session_key=f"agent:main:telegram:dm:{actor}",
+            )
+            with patch.object(provider._curator, "curate_turn", return_value={"status": "curated"}):
+                provider.sync_turn("Check this note.", "Sure.", session_id="s1", turn_author={"id": actor})
+            provider.shutdown()
+
+        with bridge.open() as (bstore, reconciler, runner):
+            _, pending, winner = self._verified_resolution_fixture(prepare=prepare)
+            # One prior independent delivery is quarantined pending receipt verification.
+            with bstore._conn:
+                bstore._conn.execute("UPDATE followups SET status='uncertain_sent' WHERE id=?", (enrollments[1],))
+            # The older installed contract must leave all pairs flagged even with a cached yes.
+            manifest.write_text('name: astakos-followup-bridge\nversion: "0.1.0-rc.9"\n', encoding="utf-8")
+            self.config({**MUTATING_SETTINGS, "dedup_resolution_mode": "verified_auto"})
+            paired_pass(self._duplicate_verdict)
+            self.assertIsNotNone(self.store._active_fact_by_id(pending, self.ctx, now=self.now))
+
+            self.now += timedelta(hours=7)
+            copy2(bridge_src / "plugin.yaml", manifest)
+            paired_pass(lambda *_: self.fail("cached result must not call a model"))
+            self.assertIsNone(self.store._active_fact_by_id(pending, self.ctx, now=self.now))
+            current = self.store._active_fact_by_id(winner, self.ctx, now=self.now)
+            self.assertTrue(current["structured_value"]["followup_v1"]["notification_suppressed"])
+            self.assertNotIn("acknowledged", current["structured_value"]["followup_v1"])
+
+            for item in enrollments:
+                reconciler.reconcile_followup(item, ctx=bctx, now=self.now)
+                self.assertEqual(bstore.get_followup(item, ctx=bctx)["sends_count"], 1)
+            self.assertEqual(bstore.get_followup(enrollments[1], ctx=bctx)["status"], "uncertain_sent")
+            self.assertEqual(runner.run_shadow(ctx=bctx, now=self.now).would_send_followup_ids, ())
+            self.assertEqual(bstore._conn.execute(
+                "SELECT COUNT(*) FROM delivery_attempts WHERE status='sent'",
+            ).fetchone()[0], 2)
+            result = bstore.create_followup(
+                ctx=bctx, fact_id=winner, title="Do not rearm this episode", trigger_kind="scheduled_recheck",
+                next_eval_at=self.now.isoformat(), delivery_channel="telegram", now=self.now,
+            )
+            self.assertEqual(result, {"status": "rejected", "reason": "source_notification_suppressed"})
+
+    def test_verified_auto_abstains_on_conflict_and_pending_only(self):
+        _, conflicted, winner = self._verified_resolution_fixture(
+            title="Equipment collection", date="2026-12-14T09:00:00+00:00",
+            peer_date="2026-12-14T10:00:00+00:00",
+        )
+        self.config({**MUTATING_SETTINGS, "dedup_resolution_mode": "verified_auto"})
+        self.initialize(llm=self._duplicate_verdict).shutdown()
+        self.assertIsNotNone(self.store._active_fact_by_id(conflicted, self.ctx, now=self.now))
+        self.assertIsNotNone(self.store._active_fact_by_id(winner, self.ctx, now=self.now))
+        self.assertEqual(self.store.get_followup_lifecycle_review(conflicted)["duplicate_classification"],
+                         "same_episode_duplicate")
+
+        date = "2026-12-29"
+        pickup = self.add("stools-pickup", "Pick up the kitchen stools.", date=date,
+                          notification_title="Kitchen stools", entity="Kitchen stools")
+        withdrawal = self.add("stools-cash", "Withdraw cash for the kitchen stools.", date=date,
+                              notification_title="Kitchen stools", entity="Kitchen stools")
+        self.now += timedelta(hours=7)
+        self.initialize(llm=self._duplicate_verdict).shutdown()
+        for fact_id in (pickup, withdrawal):
+            self.assertIsNotNone(self.store._active_fact_by_id(fact_id, self.ctx, now=self.now))
+
+    def test_model_yes_does_not_merge_stools_pickup_and_cash_withdrawal(self):
+        _, pickup, withdrawal = self._verified_resolution_fixture(
+            title="Kitchen stools", original_content="Withdraw cash for the kitchen stools.",
+            peer_content="Pick up the kitchen stools.",
+        )
+        self.config({**MUTATING_SETTINGS, "dedup_resolution_mode": "verified_auto"})
+        verifier = Mock(side_effect=self._duplicate_verdict)
+        self.initialize(llm=verifier).shutdown()
+        verifier.assert_called_once()
+        self.assertIsNotNone(self.store._active_fact_by_id(pickup, self.ctx, now=self.now))
+        self.assertIsNotNone(self.store._active_fact_by_id(withdrawal, self.ctx, now=self.now))
+        self.assertEqual(self.store.get_followup_lifecycle_review(pickup)["duplicate_classification"],
+                         "same_episode_duplicate")
+
+    def test_verified_auto_honors_stale_revisions(self):
+        _, pending, winner = self._verified_resolution_fixture()
+        self.config({**MUTATING_SETTINGS, "dedup_resolution_mode": "verified_auto"})
+
+        def concurrent_edit(*_):
+            edited = self.store.update_fact(
+                "Jordan is covering a different shift.", ctx=self.ctx, replaces_id=pending,
+                expected_revision=1, now=self.now,
+                structured_value={"followup_v1": {
+                    "category": "task", "episode_key": "fixture-shift-a",
+                    "status": "pending", "start_at": "2027-01-03",
+                }},
+            )
+            self.assertEqual(edited["status"], "updated")
+            return self._duplicate_verdict()
+
+        self.initialize(llm=concurrent_edit).shutdown()
+        self.assertIsNotNone(self.store._active_fact_by_id(winner, self.ctx, now=self.now))
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM followup_dedup_decisions").fetchone()[0], 0)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM curator_log WHERE action='DEDUP_SUPERSEDE'",
+            ).fetchone()[0], 0)
 
     def test_actual_hook_reconciles_verified_agent_receipt_only_when_enabled(self):
         item = self.add(

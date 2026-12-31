@@ -29,7 +29,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
 from .authz import AccessContext, can_read_fact, canonical_profile_id, sql_retrieval_filter
@@ -103,7 +103,7 @@ class LifecycleReviewPolicy:
     enable_agent_reconciliation: bool = False
     enable_duplicate_detection: bool = False
     semantic_dedup_enabled: bool = False
-    dedup_resolution_mode: str = "flag_only"  # Safe default: flag only, never auto-supersede.
+    dedup_resolution_mode: str = "flag_only"
     dedup_max_calls_per_pass: int = 1
     dedup_max_calls_per_day: int = 3
     dedup_max_pairs_per_call: int = 3
@@ -116,7 +116,7 @@ class LifecycleReviewPolicy:
             raise ValueError("min_interval_hours must be int in 1..168")
         if type(self.max_items_per_pass) is not int or not (1 <= self.max_items_per_pass <= 200):
             raise ValueError("max_items_per_pass must be int in 1..200")
-        if self.dedup_resolution_mode not in {"flag_only"}:
+        if self.dedup_resolution_mode not in {"flag_only", "verified_auto"}:
             raise ValueError("unsupported dedup_resolution_mode")
         if not (0.0 <= float(self.high_importance_floor) <= 1.0):
             raise ValueError("high_importance_floor must be in 0..1")
@@ -134,6 +134,7 @@ class LifecycleReviewPolicy:
             "ar": self.enable_agent_reconciliation,
             "dd": self.enable_duplicate_detection,
             "sd": self.semantic_dedup_enabled,
+            "dm": self.dedup_resolution_mode,
         }
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
@@ -286,6 +287,40 @@ class BridgeLifecycleReader:
                 fu = fu_by_id.get(str(cand["followup_id"]))
             by_fact[fact_id] = _derive_bridge_fact_summary(cand, fu)
         return BridgeSnapshot(available=True, reason="ok", by_fact_id=by_fact)
+
+    def verified_dedup_ready(self, ctx: AccessContext, fact_ids: Sequence[str]) -> bool:
+        """Require the final-send fence and defer when a related delivery is claimed."""
+        from .diagnostics import _read_installed_plugin_version
+
+        installed, version, status = _read_installed_plugin_version(self.hermes_home, "astakos-followup-bridge")
+        if (installed and version != "0.1.0-rc.10") or status == "unsafe_path":
+            return False
+        path, missing = _safe_profile_file_status(
+            self.hermes_home, "plugin-data", "astakos-followup-bridge", "bridge.db",
+        )
+        if path is None:
+            return missing and not installed
+        if not installed:
+            return False
+        placeholders = ",".join("?" for _ in fact_ids)
+        try:
+            with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=self.timeout_s)) as conn:
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("PRAGMA trusted_schema=OFF")
+                conn.execute("BEGIN")
+                schema = conn.execute("SELECT value FROM cursor_meta WHERE key = 'schema_version'").fetchone()
+                if schema is None or str(schema[0]) != str(EXPECTED_BRIDGE_SCHEMA):
+                    return False
+                claimed = conn.execute(
+                    "SELECT 1 FROM delivery_attempts a JOIN followups f ON f.id = a.followup_id "
+                    "WHERE f.profile_id = ? AND f.owner_user_id = ? AND a.status = 'claimed' AND "
+                    f"(f.bound_fact_id IN ({placeholders}) OR f.root_fact_id IN ({placeholders}) OR EXISTS ("
+                    f"SELECT 1 FROM followup_fact_links l WHERE l.followup_id = f.id AND l.fact_id IN ({placeholders}))) LIMIT 1",
+                    (ctx.profile_id, ctx.user_id, *fact_ids, *fact_ids, *fact_ids),
+                ).fetchone()
+                return claimed is None
+        except sqlite3.Error:
+            return False
 
 
 def _derive_bridge_fact_summary(
@@ -523,6 +558,7 @@ class LifecycleReviewReport:
     agent_reconciled: int = 0
     duplicate_candidates_flagged: int = 0
     semantic_calls: int = 0
+    duplicates_superseded: int = 0
     cursor_before: str = ""
     cursor_after: str = ""
     next_due_at: str = ""
@@ -544,6 +580,7 @@ class LifecycleReviewReport:
             "agent_reconciled": self.agent_reconciled,
             "duplicate_candidates_flagged": self.duplicate_candidates_flagged,
             "semantic_calls": self.semantic_calls,
+            "duplicates_superseded": self.duplicates_superseded,
             "cursor_before": self.cursor_before,
             "cursor_after": self.cursor_after,
             "next_due_at": self.next_due_at,
@@ -562,6 +599,7 @@ def _merge_review_telemetry(existing_raw: str, report: LifecycleReviewReport) ->
         "stale_unresolved_count": 0,
         "agent_reconciled_count": 0,
         "duplicate_candidates_flagged": 0,
+        "duplicates_superseded": 0,
         "bridge_unavailable_passes": 0,
         "duration_ms_total": 0.0,
         "duration_ms_last": 0.0,
@@ -582,6 +620,7 @@ def _merge_review_telemetry(existing_raw: str, report: LifecycleReviewReport) ->
     base["stale_unresolved_count"] = int(base["stale_unresolved_count"]) + report.stale_unresolved
     base["agent_reconciled_count"] = int(base["agent_reconciled_count"]) + report.agent_reconciled
     base["duplicate_candidates_flagged"] = int(base["duplicate_candidates_flagged"]) + report.duplicate_candidates_flagged
+    base["duplicates_superseded"] = int(base["duplicates_superseded"]) + report.duplicates_superseded
     if not report.bridge_available:
         base["bridge_unavailable_passes"] = int(base["bridge_unavailable_passes"]) + 1
     total_ms = float(base["duration_ms_total"]) + float(report.duration_ms)
@@ -1059,6 +1098,75 @@ def _live_dedup_fact(
     return fact
 
 
+def verified_terminal_duplicate(
+    store: AstakosStore, conn: sqlite3.Connection, ctx: AccessContext,
+    winner_id: str, winner_revision: int, loser_id: str, loser_revision: int, now_iso: str,
+) -> bool:
+    """Revalidate the cache and independent episode evidence in the mutation transaction."""
+    winner = _live_dedup_fact(store, conn, ctx, winner_id, winner_revision, now_iso)
+    loser = _live_dedup_fact(store, conn, ctx, loser_id, loser_revision, now_iso)
+    if winner is None or loser is None:
+        return False
+    key = canonical_pair_key(winner_id, winner_revision, loser_id, loser_revision)
+    decision = conn.execute(
+        "SELECT * FROM followup_dedup_decisions WHERE pair_key = ? AND profile_id = ? "
+        "AND classification = 'same_episode_duplicate' AND source = 'semantic_verifier'",
+        (key, ctx.profile_id),
+    ).fetchone()
+    if decision is None or {
+        (decision["fact_a_id"], decision["fact_a_rev"]), (decision["fact_b_id"], decision["fact_b_rev"]),
+    } != {(winner_id, winner_revision), (loser_id, loser_revision)}:
+        return False
+
+    original = _terminal_episode_origin(store, conn, ctx, winner)
+    if original is None:
+        return False
+    a = project_followup_for_shortlist(original["structured_value"]) or {}
+    b = project_followup_for_shortlist(loser["structured_value"]) or {}
+    resolved = project_followup_for_shortlist(winner["structured_value"]) or {}
+    if (
+        resolved.get("status") not in FOLLOWUP_COMPLETED
+        or b.get("status") not in FOLLOWUP_PENDING
+        or not a.get("category") or a.get("category") != b.get("category")
+        or not a.get("episode_key") or not b.get("episode_key")
+        or not original.get("session_id") or original["session_id"] != loser.get("session_id")
+        or _episode_responsibility(original["structured_value"]) != "owner"
+        or _episode_responsibility(loser["structured_value"]) != "owner"
+        or not episode_calendar_anchors(a)
+        or episode_calendar_anchors(a) != episode_calendar_anchors(b)
+    ):
+        return False
+    ok, reason, _ = _pair_passes_layer1_gates(original, loser, cosine_threshold=1.0, episode_dates_only=True)
+    if not ok or reason != "same_title_date_category":
+        return False
+
+    # Compare domain-specific structured assertions and stable identifiers independently of the model.
+    original_raw = conn.execute("SELECT structured_value_json FROM facts WHERE id = ?", (original["id"],)).fetchone()
+    stored_origin = json.loads(original_raw[0])
+    loser_sv = loser["structured_value"]
+    if {k: v for k, v in stored_origin.items() if k != "followup_v1"} != {
+        k: v for k, v in loser_sv.items() if k != "followup_v1"
+    }:
+        return False
+    original_envelope = stored_origin.get("followup_v1") or {}
+    pending_envelope = loser_sv.get("followup_v1") or {}
+    for key in ("agent_execution_ref", "agent_execution", "requires_preparation"):
+        if original_envelope.get(key) != pending_envelope.get(key):
+            return False
+    if extract_comparison_signals(original["content"]) != extract_comparison_signals(loser["content"]):
+        return False
+
+    # Ignore episode aliases and per-reminder state, but reject differing signals in the original assertions.
+    def identifiers(fact):
+        return {
+            word.casefold() for word in re.findall(r"(?u)\b[\w][\w./-]*[\w]\b", fact["content"])
+            if any(c.isdigit() for c in word) and any(c.isalpha() for c in word)
+        }
+    words_a, words_b = (set(re.findall(r"[^\W_]+", fold_greek(f["content"]))) for f in (original, loser))
+    shared, all_words = words_a & words_b, words_a | words_b
+    return len(shared) >= 4 and len(shared) / len(all_words) >= 0.65 and identifiers(original) == identifiers(loser)
+
+
 def _live_dedup_pair(
     store: AstakosStore, conn: sqlite3.Connection, ctx: AccessContext, pair: DuplicateCandidatePair, now_iso: str,
 ) -> bool:
@@ -1116,7 +1224,7 @@ def verify_duplicate_pairs_semantic(
         "results": results, "calls": 0, "cache_hits": 0, "daily_cap_skipped": False,
     }
     limit = min(3, policy.dedup_max_pairs_per_call)
-    if not (ctx.user_id and pairs and policy.semantic_dedup_enabled and llm_fn
+    if not (ctx.user_id and pairs and policy.semantic_dedup_enabled
             and policy.dedup_max_calls_per_pass > 0 and limit > 0):
         return report
 
@@ -1144,9 +1252,9 @@ def verify_duplicate_pairs_semantic(
                 continue
             if not _live_dedup_pair(store, conn, ctx, pair, now_iso):
                 continue
-            if hit is None:
+            if hit is None and llm_fn is not None:
                 batch.append(pair)
-            elif hit["source"] != "semantic_reservation":
+            elif hit is not None and hit["source"] != "semantic_reservation":
                 results[pair.pair_key] = dict(hit)
                 report["cache_hits"] += 1
         if not batch:
@@ -1580,6 +1688,11 @@ class LifecycleReviewer:
                 )
                 sem_results = sem_out["results"]
                 report.semantic_calls = int(sem_out["calls"])
+            if not dry_run and self.policy.dedup_resolution_mode == "verified_auto" and sem_results:
+                resolved = self._resolve_verified_duplicates(ctx, dup_pairs, sem_results, now_dt, claim_token)
+                report.duplicates_superseded = len(resolved) // 2
+                updates_to_persist = [item for item in updates_to_persist if item["fact_id"] not in resolved]
+                dup_pairs = [pair for pair in dup_pairs if pair.fact_a["id"] not in resolved and pair.fact_b["id"] not in resolved]
             if dup_pairs:
                 for p in dup_pairs:
                     res_d = sem_results.get(p.pair_key) or {}
@@ -1667,6 +1780,38 @@ class LifecycleReviewer:
             )
 
         return report
+
+    def _resolve_verified_duplicates(
+        self, ctx: AccessContext, pairs: Sequence[DuplicateCandidatePair],
+        results: Mapping[str, Mapping[str, Any]], now: datetime, claim_token: str,
+    ) -> Set[str]:
+        degrees: Dict[str, int] = {}
+        for pair in pairs:
+            for fact in (pair.fact_a, pair.fact_b):
+                degrees[fact["id"]] = degrees.get(fact["id"], 0) + 1
+        resolved: Set[str] = set()
+        for pair in pairs:
+            result = results.get(pair.pair_key) or {}
+            if (
+                result.get("classification") != "same_episode_duplicate"
+                or result.get("source") != "semantic_verifier"
+                or (pair.origin_a is None) == (pair.origin_b is None)
+                or degrees[pair.fact_a["id"]] != 1 or degrees[pair.fact_b["id"]] != 1
+            ):
+                continue
+            winner, loser = (pair.fact_a, pair.fact_b) if pair.origin_a else (pair.fact_b, pair.fact_a)
+            origin = pair.origin_a or pair.origin_b
+            ids = [winner["id"], loser["id"], origin["id"]]
+            if not self.bridge_reader.verified_dedup_ready(ctx, ids):
+                continue
+            outcome = self.store.supersede_duplicate_followup(
+                winner["id"], winner["revision"], loser["id"], loser["revision"],
+                ctx=ctx, verified_review_claim=claim_token,
+                authorize=self.authorize, source="verified_automatic_dedup", now=now,
+            )
+            if outcome["status"] == "superseded":
+                resolved.update((winner["id"], loser["id"]))
+        return resolved
 
     def _persist_pass(
         self,
