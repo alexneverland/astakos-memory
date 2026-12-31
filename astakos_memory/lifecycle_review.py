@@ -22,6 +22,7 @@ import argparse
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 import hashlib
 import json
 import os
@@ -1156,15 +1157,64 @@ def verified_terminal_duplicate(
     if extract_comparison_signals(original["content"]) != extract_comparison_signals(loser["content"]):
         return False
 
-    # Ignore episode aliases and per-reminder state, but reject differing signals in the original assertions.
-    def identifiers(fact):
+    # Ignore episode aliases and per-reminder state, but reject differing signals,
+    # word-order inversions, participant swaps, or polarity changes in the original assertions.
+    def _identifiers(fact: Mapping[str, Any]) -> Set[str]:
         return {
             word.casefold() for word in re.findall(r"(?u)\b[\w][\w./-]*[\w]\b", fact["content"])
             if any(c.isdigit() for c in word) and any(c.isalpha() for c in word)
         }
-    words_a, words_b = (set(re.findall(r"[^\W_]+", fold_greek(f["content"]))) for f in (original, loser))
-    shared, all_words = words_a & words_b, words_a | words_b
-    return len(shared) >= 4 and len(shared) / len(all_words) >= 0.65 and identifiers(original) == identifiers(loser)
+
+    def _cap_seq(text: str) -> List[str]:
+        return [
+            fold_greek(tok)
+            for tok in re.findall(r"[^\W_]+", text)
+            if len(tok) >= 2 and tok[0].isupper()
+        ]
+
+    if _identifiers(original) != _identifiers(loser):
+        return False
+    if _cap_seq(original["content"]) != _cap_seq(loser["content"]):
+        return False
+
+    tokens_a = re.findall(r"[^\W_]+", fold_greek(original["content"]))
+    tokens_b = re.findall(r"[^\W_]+", fold_greek(loser["content"]))
+    if len(tokens_a) < 4 or len(tokens_b) < 4:
+        return False
+
+    sm = SequenceMatcher(None, tokens_a, tokens_b, autojunk=False)
+    blocks = [b for b in sm.get_matching_blocks() if b.size > 0]
+    matched_len = sum(b.size for b in blocks)
+    max_block = max((b.size for b in blocks), default=0)
+    if (
+        matched_len < 4
+        or max_block < 3
+        or matched_len / max(len(tokens_a), len(tokens_b)) < 0.65
+        or sm.ratio() < 0.70
+    ):
+        return False
+
+    matched_a_idx = {i for b in blocks for i in range(b.a, b.a + b.size)}
+    matched_b_idx = {j for b in blocks for j in range(b.b, b.b + b.size)}
+    unmatched_a = [tokens_a[i] for i in range(len(tokens_a)) if i not in matched_a_idx]
+    unmatched_b = [tokens_b[j] for j in range(len(tokens_b)) if j not in matched_b_idx]
+    if set(unmatched_a) & set(unmatched_b):
+        return False
+
+    negation_tokens = frozenset({
+        "not", "no", "never", "dont", "wont", "cant",
+        "δεν", "μην", "μη", "οχι", "den", "min", "oxi",
+    })
+    if (set(unmatched_a) | set(unmatched_b)) & negation_tokens:
+        return False
+
+    unique_shared = {
+        w for w in (set(tokens_a) & set(tokens_b))
+        if tokens_a.count(w) == 1 and tokens_b.count(w) == 1
+    }
+    if [w for w in tokens_a if w in unique_shared] != [w for w in tokens_b if w in unique_shared]:
+        return False
+    return True
 
 
 def _live_dedup_pair(

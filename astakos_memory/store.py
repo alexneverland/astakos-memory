@@ -5394,6 +5394,24 @@ class AstakosStore:
         )
         conn.execute(f"DELETE FROM entity_relationships WHERE source_fact_id IN ({ph})", tuple(ids))
         conn.execute(f"DELETE FROM fact_entity_aliases WHERE fact_id IN ({ph})", tuple(ids))
+        def _direct_successors(row_obj: sqlite3.Row) -> List[str]:
+            succ: List[str] = []
+            raw_ids = row_obj["superseded_by_ids_json"]
+            if isinstance(raw_ids, str) and raw_ids.strip():
+                try:
+                    parsed = json.loads(raw_ids)
+                except (ValueError, TypeError):
+                    parsed = []
+                if isinstance(parsed, list):
+                    for val in parsed:
+                        sv = str(val or "").strip()
+                        if sv and sv != str(row_obj["id"]) and sv not in succ:
+                            succ.append(sv)
+            primary = str(row_obj["superseded_by"] or "").strip()
+            if primary and primary != str(row_obj["id"]) and primary not in succ:
+                succ.insert(0, primary)
+            return succ
+
         for old in rows:
             copied = conn.execute(
                 "SELECT 1 FROM curator_log WHERE profile_id = ? AND target_id = ? "
@@ -5406,32 +5424,42 @@ class AstakosStore:
             alias = (old_sv.get("followup_v1") or {}).get("episode_key")
             if not alias:
                 continue
+            seeds = _direct_successors(old)
+            if not seeds:
+                continue
+            seed_sql = " UNION ".join("SELECT ?" for _ in seeds)
             recipients = conn.execute(
-                """SELECT DISTINCT f.id, f.structured_value_json FROM facts f,
-                          json_each(CASE WHEN json_valid(f.structured_value_json) THEN f.structured_value_json ELSE '{}' END,
+                f"""SELECT DISTINCT f.id, f.structured_value_json FROM facts f,
+                          json_each(CASE WHEN json_valid(f.structured_value_json) THEN f.structured_value_json ELSE '{{}}' END,
                                     '$.followup_v1.dedup_lineage_episode_keys') AS lineage
                    WHERE f.profile_id = ? AND f.owner_user_id = ? AND f.visibility = ?
                      AND f.applicable_channel IS ? AND lineage.value = ? AND json_valid(f.structured_value_json)
+                     AND f.id NOT IN ({ph})
                      AND f.id IN (
                          WITH RECURSIVE descendants(id) AS (
-                             SELECT ?
+                             {seed_sql}
                              UNION
                              SELECT next.value FROM descendants d JOIN facts source ON source.id = d.id,
                                   json_each(CASE WHEN json_valid(source.superseded_by_ids_json)
                                                 THEN source.superseded_by_ids_json ELSE '[]' END) AS next
                              WHERE source.profile_id = ? AND source.owner_user_id = ?
+                             UNION
+                             SELECT source.superseded_by FROM descendants d JOIN facts source ON source.id = d.id
+                             WHERE source.profile_id = ? AND source.owner_user_id = ?
+                               AND source.superseded_by IS NOT NULL AND source.superseded_by != ''
                          )
                          SELECT id FROM descendants
                      )""",
                 (old["profile_id"], old["owner_user_id"], old["visibility"], old["applicable_channel"], alias,
-                 old["superseded_by"], old["profile_id"], old["owner_user_id"]),
+                 *ids, *seeds, old["profile_id"], old["owner_user_id"], old["profile_id"], old["owner_user_id"]),
             ).fetchall()
             for recipient in recipients:
                 data = json.loads(recipient["structured_value_json"])
                 envelope = data["followup_v1"]
                 if envelope.get("episode_key") == alias:
                     continue
-                envelope["dedup_lineage_episode_keys"].remove(alias)
+                if alias in envelope["dedup_lineage_episode_keys"]:
+                    envelope["dedup_lineage_episode_keys"].remove(alias)
                 envelope["notification_suppressed"] = True
                 conn.execute(
                     "UPDATE facts SET structured_value_json = ?, "
@@ -5439,6 +5467,66 @@ class AstakosStore:
                     "WHERE id = ?",
                     (json.dumps(data, ensure_ascii=False), now_iso, recipient["id"]),
                 )
+
+        # Splice surviving lineage successor pointers across erased intermediate revisions
+        # so later erasures of retired duplicates can still reach surviving descendants
+        # without retaining any content or metadata from deleted rows.
+        erased_by_owner: Dict[Tuple[str, str], Dict[str, List[str]]] = {}
+        for old in rows:
+            owner_key = (str(old["profile_id"]), str(old["owner_user_id"] or ""))
+            erased_by_owner.setdefault(owner_key, {})[str(old["id"])] = _direct_successors(old)
+        for (p_id, o_uid), adj in erased_by_owner.items():
+            group_ids = sorted(adj)
+            group_set = set(group_ids)
+            surviving_successors: Dict[str, List[str]] = {}
+            for eid in group_ids:
+                visited = {eid}
+                stack = list(adj[eid])
+                reached: List[str] = []
+                while stack:
+                    nxt = stack.pop(0)
+                    if not nxt or nxt in visited:
+                        continue
+                    visited.add(nxt)
+                    if nxt in group_set:
+                        stack.extend(adj[nxt])
+                    elif nxt not in reached:
+                        reached.append(nxt)
+                surviving_successors[eid] = reached
+            gph = ",".join("?" for _ in group_ids)
+            parents = conn.execute(
+                f"""SELECT id, superseded_by, superseded_by_ids_json FROM facts
+                    WHERE profile_id = ? AND owner_user_id = ? AND id NOT IN ({ph})
+                      AND (
+                          superseded_by IN ({gph})
+                          OR EXISTS (
+                              SELECT 1 FROM json_each(
+                                  CASE WHEN json_valid(superseded_by_ids_json)
+                                       THEN superseded_by_ids_json ELSE '[]' END
+                              ) WHERE value IN ({gph})
+                          )
+                      )""",
+                (p_id, o_uid, *ids, *group_ids, *group_ids),
+            ).fetchall()
+            for parent in parents:
+                pid_str = str(parent["id"])
+                orig_succ = _direct_successors(parent)
+                new_ids: List[str] = []
+                for target in orig_succ:
+                    expanded = surviving_successors[target] if target in group_set else [target]
+                    for dst in expanded:
+                        if dst and dst != pid_str and dst not in group_set and dst not in new_ids:
+                            new_ids.append(dst)
+                orig_primary = str(parent["superseded_by"] or "").strip()
+                if orig_primary in group_set:
+                    new_primary = new_ids[0] if new_ids else None
+                else:
+                    new_primary = orig_primary or None
+                conn.execute(
+                    "UPDATE facts SET superseded_by = ?, superseded_by_ids_json = ? WHERE id = ?",
+                    (new_primary, json.dumps(new_ids), pid_str),
+                )
+
         conn.execute(f"DELETE FROM facts WHERE id IN ({ph})", tuple(ids))
         conn.execute("INSERT INTO facts_fts(facts_fts) VALUES('optimize')")
 

@@ -387,6 +387,111 @@ class TestLifecycleIntegration(unittest.TestCase):
         self.assertEqual(self.store.get_followup_lifecycle_review(pickup)["duplicate_classification"],
                          "same_episode_duplicate")
 
+    def test_verified_auto_abstains_on_word_order_inversion_participant_swap_and_negation(self):
+        cases = (
+            (
+                "Delivery handoff",
+                "Jordan will deliver the documents to Morgan.",
+                "Morgan will deliver the documents to Jordan.",
+                True,
+            ),
+            (
+                "Delivery handoff",
+                "Jordan will deliver the documents to Morgan.",
+                "Jordan will deliver the documents to Taylor.",
+                True,
+            ),
+            (
+                "Weekend cleaning shift",
+                "Jordan will cover the weekend cleaning shift.",
+                "Jordan will not cover the weekend cleaning shift.",
+                False,  # Already rejected at Layer-1 before semantic verifier egress.
+            ),
+        )
+        for idx, (title, orig_text, peer_text, expect_verifier_call) in enumerate(cases):
+            with self.subTest(case=idx):
+                self.tearDown()
+                self.setUp()
+                _, pending, winner = self._verified_resolution_fixture(
+                    title=title,
+                    original_content=orig_text,
+                    peer_content=peer_text,
+                )
+                self.config({**MUTATING_SETTINGS, "dedup_resolution_mode": "verified_auto"})
+                verifier = Mock(side_effect=self._duplicate_verdict)
+                self.initialize(llm=verifier).shutdown()
+                if expect_verifier_call:
+                    verifier.assert_called_once()
+                    self.assertEqual(
+                        self.store.get_followup_lifecycle_review(pending)["duplicate_classification"],
+                        "same_episode_duplicate",
+                    )
+                else:
+                    verifier.assert_not_called()
+                self.assertIsNotNone(self.store._active_fact_by_id(pending, self.ctx, now=self.now))
+                self.assertIsNotNone(self.store._active_fact_by_id(winner, self.ctx, now=self.now))
+                with closing(sqlite3.connect(self.db)) as conn:
+                    self.assertEqual(
+                        conn.execute("SELECT COUNT(*) FROM curator_log WHERE action='DEDUP_SUPERSEDE'").fetchone()[0],
+                        0,
+                    )
+
+    def test_erasing_intermediate_canonical_revisions_preserves_duplicate_alias_cleanup(self):
+        # Single intermediate: B -> W -> W2; erase W, then erase B -> W2 drops B's alias and stays suppressed.
+        _, pending, winner = self._verified_resolution_fixture()
+        self.config({**MUTATING_SETTINGS, "dedup_resolution_mode": "verified_auto"})
+        self.initialize(llm=self._duplicate_verdict).shutdown()
+        self.assertIsNone(self.store._active_fact_by_id(pending, self.ctx, now=self.now))
+
+        w_rev = self.store._active_fact_by_id(winner, self.ctx, now=self.now)["revision"]
+        w2 = self.store.update_fact(
+            "The facility manager confirmed completion in writing.", ctx=self.ctx, replaces_id=winner,
+            expected_revision=w_rev, now=self.now,
+            structured_value={"followup_v1": {
+                "category": "task", "episode_key": "fixture-shift-b", "status": "completed",
+            }},
+        )["id"]
+        w2_before = self.store._active_fact_by_id(w2, self.ctx, now=self.now)
+        self.assertIn("fixture-shift-a", w2_before["structured_value"]["followup_v1"]["dedup_lineage_episode_keys"])
+
+        self.assertEqual(self.store.erase_fact(winner, ctx=self.ctx, explicit_confirm=True, now=self.now)["status"], "erased")
+        self.assertEqual(self.store.erase_fact(pending, ctx=self.ctx, explicit_confirm=True, now=self.now)["status"], "erased")
+
+        w2_after = self.store._active_fact_by_id(w2, self.ctx, now=self.now)
+        fv2 = w2_after["structured_value"]["followup_v1"]
+        self.assertNotIn("fixture-shift-a", fv2["dedup_lineage_episode_keys"])
+        self.assertIs(fv2.get("notification_suppressed"), True)
+        self.assertEqual(w2_after["revision"], w2_before["revision"] + 1)
+
+        # Multi-hop intermediate: B -> W -> W1 -> W2; erase W then W1, then erase B.
+        self.tearDown()
+        self.setUp()
+        _, b_id, w_id = self._verified_resolution_fixture()
+        self.config({**MUTATING_SETTINGS, "dedup_resolution_mode": "verified_auto"})
+        self.initialize(llm=self._duplicate_verdict).shutdown()
+        w1_id = self.store.update_fact(
+            "Facility manager confirmed the shift (note 1).", ctx=self.ctx, replaces_id=w_id,
+            expected_revision=self.store._active_fact_by_id(w_id, self.ctx, now=self.now)["revision"],
+            now=self.now,
+            structured_value={"followup_v1": {
+                "category": "task", "episode_key": "fixture-shift-b", "status": "completed",
+            }},
+        )["id"]
+        w2_id = self.store.update_fact(
+            "Facility manager confirmed the shift (note 2).", ctx=self.ctx, replaces_id=w1_id,
+            expected_revision=self.store._active_fact_by_id(w1_id, self.ctx, now=self.now)["revision"],
+            now=self.now,
+            structured_value={"followup_v1": {
+                "category": "task", "episode_key": "fixture-shift-b", "status": "completed",
+            }},
+        )["id"]
+        self.assertEqual(self.store.erase_fact(w_id, ctx=self.ctx, explicit_confirm=True, now=self.now)["status"], "erased")
+        self.assertEqual(self.store.erase_fact(w1_id, ctx=self.ctx, explicit_confirm=True, now=self.now)["status"], "erased")
+        self.assertEqual(self.store.erase_fact(b_id, ctx=self.ctx, explicit_confirm=True, now=self.now)["status"], "erased")
+        w2_mh = self.store._active_fact_by_id(w2_id, self.ctx, now=self.now)["structured_value"]["followup_v1"]
+        self.assertNotIn("fixture-shift-a", w2_mh["dedup_lineage_episode_keys"])
+        self.assertIs(w2_mh.get("notification_suppressed"), True)
+
     def test_verified_auto_honors_stale_revisions(self):
         _, pending, winner = self._verified_resolution_fixture()
         self.config({**MUTATING_SETTINGS, "dedup_resolution_mode": "verified_auto"})
