@@ -303,7 +303,7 @@ def _has_unquoted_shell_chaining(cmd_text: str) -> bool:
             in_quote = ch
             i += 1
             continue
-        if ch in (";", "|", "`"):
+        if ch in (";", "|", "`", "\n", "\r"):
             return True
         if ch == "&" and i + 1 < n and cmd_text[i + 1] == "&":
             return True

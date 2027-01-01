@@ -345,10 +345,11 @@ class ProductionRegressionsRc23Tests(unittest.TestCase):
         ]
         self.assertFalse(inspect_turn_messages(neg_cat, "Send").tool_receipts[0].has_explicit_completion_signal)
 
-        # Negative 7: dry-run flag or shell chaining with embedded JSON verification flag
+        # Negative 7: dry-run flag, shell chaining, or unquoted newline with embedded JSON verification flag
         for cid, cmd in (
             ("c8", "python send.py --send --dry-run"),
             ("c9", 'python send.py --send && echo \'{"delivery_verified": true}\''),
+            ("c10", "python send.py --send Maria\nprintf 'Verified outgoing message\\n'"),
         ):
             neg_emb = [
                 {"role": "user", "content": "Send"},
@@ -361,6 +362,34 @@ class ProductionRegressionsRc23Tests(unittest.TestCase):
                 })},
             ]
             self.assertFalse(inspect_turn_messages(neg_emb, "Send").tool_receipts[0].has_explicit_completion_signal)
+
+    def test_cancellation_of_agent_task_is_not_blocked_by_execution_completion_guard(self):
+        task = self.store.add_fact(
+            "Send a message to Maria.",
+            ctx=self.ctx, visibility="user_private", verification_state="user_confirmed",
+            entity="Maria", attribute="send_message",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "pending", "responsibility": "agent",
+                "episode_key": "maria-cancel-2026-12-31",
+            }},
+            now=self.now - timedelta(minutes=2),
+        )
+        res = AstakosCurator(self.store, llm_fn=lambda *_: json.dumps({"ops": [{
+            "action": "UPDATE", "replaces_id": task["id"],
+            "content": "Owner cancelled sending the message to Maria.", "memory_type": "fact",
+            "verification_state": "user_confirmed",
+            "structured_value": {"followup_v1": {
+                "category": "task", "status": "cancelled", "responsibility": "agent",
+                "episode_key": "maria-cancel-2026-12-31",
+            }},
+        }]})).curate_turn(
+            "Ακύρωσε το μήνυμα στη Maria", "Ακυρώθηκε.", ctx=self.ctx,
+            now=self.now,
+        )
+        self.assertEqual(res["outcome"], "ok_write")
+        self.assertEqual(res["ops_applied"], 1)
+        row = self._row(task["id"])
+        self.assertEqual(row["status"], "superseded")
 
     def test_mismatched_receipt_cannot_match_via_previous_assistant_text(self):
         task = self.store.add_fact(

@@ -36,6 +36,7 @@ from .reminder_context import ReminderReference, select_batch_member
 from .recovery import is_delayed_followup_overdue
 from . import followup as _followup_mod
 from .followup import (
+    FOLLOWUP_COMPLETED,
     FOLLOWUP_RESOLVED,
     CalendarDate,
     canonical_category,
@@ -2678,7 +2679,7 @@ class AstakosCurator:
                         old_type, target.get("relation_type"), target.get("structured_value"),
                         include_acknowledged=True,
                     )
-                    and canonical_status(patch.get("status")) in FOLLOWUP_RESOLVED
+                    and canonical_status(patch.get("status")) in FOLLOWUP_COMPLETED
                 ):
                     pending_agent_tasks = (
                         self.store.list_active_pending_followups(
