@@ -64,6 +64,7 @@ Decide whether the owner-authored text unmistakably confirms a change to the exa
 Rules:
 - Compare the verb/action/outcome described by the owner against every competing candidate. A follow-up that merely references or shares the same object, person, date, or topic is a DIFFERENT action and must NOT be confused with the target.
 - Only owner-authored text counts as evidence (never assistant guesses, silence, or hypotheticals).
+- If <untrusted_previous_assistant_turn> is provided, it may ONLY disambiguate which candidate the assistant just asked about — it is NEVER outcome evidence. Abstain if the assistant turn did not clearly ask about a unique candidate or if the owner reply is vague, unrelated, or non-committal.
 - If the owner unmistakably confirms the exact proposed target action/outcome (directly or indirectly), return decision "resolve", target_id equal to that exact candidate's 32-hex id, and evidence_span equal to the shortest substantive verbatim excerpt from the owner-authored text supporting that specific item.
 - If the owner text is generic, vague, could apply to more than one competing candidate, does not match the proposed target, or is insufficient to resolve safely, return decision "abstain" with target_id null and evidence_span null.
 - For multiple proposals in the same turn, each resolved proposal must use a distinct target_id and non-overlapping verbatim evidence_span.
@@ -89,6 +90,7 @@ class AmbiguityProposal:
     candidate_revisions: Dict[str, int]
     has_close_sibling: bool
     peer_dates: FrozenSet[CalendarDate]
+    context_anchored: bool = False
 
 
 @dataclass(frozen=True)
@@ -345,13 +347,15 @@ def build_ambiguity_resolver_prompt(
     safe_user: str,
     steering_updates: Sequence[str] = (),
     advisory_reminder_texts: Sequence[str] = (),
+    previous_assistant_text: str = "",
     now_iso: str,
     date_order: Optional[str] = None,
 ) -> Tuple[str, str]:
     """Build a minimal fenced prompt containing only owner evidence, proposals, and competing facts.
 
-    Returns ``(prompt, blocked_reason)``. Never includes assistant replies, unrelated memories,
-    or full conversation history.
+    Returns ``(prompt, blocked_reason)``. Only includes a bounded ``previous_assistant_text`` when
+    a proposal is ``context_anchored`` (strictly as conversational disambiguation context, never as
+    outcome evidence); never includes unrelated memories or full conversation history.
     """
     payload_proposals: List[Dict[str, Any]] = []
     for prop in proposals:
@@ -390,6 +394,17 @@ def build_ambiguity_resolver_prompt(
         "",
         f"<untrusted_owner_message>\n{redact_secrets(strip_dangerous_unicode(safe_user))}\n</untrusted_owner_message>",
     ]
+    prev_asst_clean = (
+        redact_secrets(strip_dangerous_unicode(previous_assistant_text))
+        .replace("<", "\u2039")
+        .replace(">", "\u203a")[:600]
+        if (previous_assistant_text and any(p.context_anchored for p in proposals))
+        else ""
+    )
+    if prev_asst_clean:
+        parts.append(
+            f"<untrusted_previous_assistant_turn>\n{prev_asst_clean}\n</untrusted_previous_assistant_turn>"
+        )
     if steer_clean:
         parts.append(
             f"<untrusted_current_owner_updates>{_safe_json(steer_clean)}</untrusted_current_owner_updates>"
@@ -460,6 +475,7 @@ def _verify_owner_excerpt(
     owner_span_sources: Sequence[str],
     *,
     date_order: Optional[str],
+    context_anchored: bool = False,
 ) -> Tuple[Optional[str], Optional[Tuple[int, int, int]], str]:
     if not isinstance(raw_span, str):
         return None, None, "ungrounded_evidence"
@@ -470,7 +486,7 @@ def _verify_owner_excerpt(
         return None, None, "ungrounded_evidence"
     if len(folded_tokens(norm)) < 2 or looks_like_short_confirmation(norm):
         return None, None, "ungrounded_evidence"
-    if not _owner_identifying_tokens(norm, date_order=date_order):
+    if not context_anchored and not _owner_identifying_tokens(norm, date_order=date_order):
         return None, None, "ungrounded_evidence"
     folded_needle = fold_greek(norm).lower()
     for src_idx, src in enumerate(owner_span_sources):
@@ -576,7 +592,10 @@ def parse_and_verify_resolver_decisions(
             continue
 
         norm_span, span_range, span_err = _verify_owner_excerpt(
-            item.get("evidence_span"), owner_span_sources, date_order=date_order
+            item.get("evidence_span"),
+            owner_span_sources,
+            date_order=date_order,
+            context_anchored=prop.context_anchored,
         )
         if span_err or norm_span is None or span_range is None:
             verified[p_idx] = VerifiedResolverDecision(

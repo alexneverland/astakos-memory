@@ -2051,6 +2051,22 @@ class AstakosMemoryProvider(MemoryProvider):
                         display_metadata=slot.display_metadata if slot_same_sess else None,
                         recalled_contents=recalled_items,
                         memory_read_tools_used=mem_tools_used,
+                        tool_receipts=(
+                            ()
+                            if (
+                                turn_had_private
+                                or asst_had_private
+                                or turn_hygiene.has_private_tool_content
+                                or turn_hygiene.has_secret_tool_content
+                            )
+                            else turn_hygiene.tool_receipts
+                        ),
+                        allow_tool_receipts=not (
+                            turn_had_private
+                            or asst_had_private
+                            or turn_hygiene.has_private_tool_content
+                            or turn_hygiene.has_secret_tool_content
+                        ),
                         **({"reminder_reference": reminder} if reminder is not None else {}),
                         **({"steering_updates": clean_steer_updates, "verified_steering": True} if has_verified_steer else {}),
                         **({"committed_schedule": committed_schedule} if committed_schedule is not None else {}),

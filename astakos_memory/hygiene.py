@@ -21,6 +21,7 @@ from .text_norm import (
     contains_secret,
     fold_greek,
     payload_contains_private_marker,
+    redact_secrets,
     strip_dangerous_unicode,
     strip_private_blocks,
 )
@@ -131,6 +132,41 @@ MEMORY_READ_TOOLS = frozenset({
     "session_search",
 })
 
+_READ_ONLY_TOOLS = frozenset({
+    "skill_view",
+    "read_file",
+    "view_file",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
+    "search_web",
+    "web_search",
+    "browser_snapshot",
+}) | MEMORY_READ_TOOLS
+
+_UNTRUSTED_SHELL_TOOLS = frozenset({
+    "terminal",
+    "execute_code",
+    "bash",
+    "shell",
+    "powershell",
+    "cmd",
+})
+
+_SAFE_RECEIPT_META_KEYS = (
+    "recipient",
+    "to",
+    "target",
+    "channel",
+    "platform",
+    "subject",
+    "title",
+    "action",
+    "job_id",
+    "task_id",
+    "episode_key",
+)
+
 
 @dataclass(frozen=True)
 class RecalledMemoryItem:
@@ -173,6 +209,10 @@ class ToolExecutionReceipt:
     output_digest: str = ""
     has_explicit_completion_signal: bool = False
     partial: bool = False
+    action_summary: str = ""
+    verified_evidence: str = ""
+    had_private: bool = False
+    had_secret: bool = False
 
 
 @dataclass(frozen=True)
@@ -186,15 +226,92 @@ class TurnHygieneInfo:
     recalled_tool_contents: Tuple[str, ...] = ()
     recalled_tool_items: Tuple[RecalledMemoryItem, ...] = ()
     tool_receipts: Tuple[ToolExecutionReceipt, ...] = ()
+    has_private_tool_content: bool = False
+    has_secret_tool_content: bool = False
 
 
-def _extract_tool_execution_receipt(tool_name: str, item: Mapping[str, Any]) -> ToolExecutionReceipt:
-    """Extract sanitized receipt metadata from a tool message without storing raw secrets/prose."""
+def _raw_args_text(call_args: Any) -> str:
+    if call_args is None:
+        return ""
+    if isinstance(call_args, str):
+        return call_args
+    try:
+        return json.dumps(call_args, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return str(call_args)
+
+
+def _sanitize_receipt_metadata_summary(
+    call_args: Any,
+    parsed: Optional[Mapping[str, Any]],
+) -> str:
+    """Build a bounded summary strictly from safe non-body metadata keys."""
+    sources: list[Mapping[str, Any]] = []
+    if isinstance(call_args, Mapping):
+        sources.append(call_args)
+    elif isinstance(call_args, str):
+        stripped = call_args.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed_args = json.loads(stripped)
+            except (ValueError, TypeError):
+                parsed_args = None
+            if isinstance(parsed_args, Mapping):
+                sources.append(parsed_args)
+    if isinstance(parsed, Mapping):
+        sources.append(parsed)
+
+    parts: list[str] = []
+    seen_values: set[str] = set()
+    for src in sources:
+        for key in _SAFE_RECEIPT_META_KEYS:
+            val = src.get(key)
+            if not isinstance(val, str):
+                continue
+            cleaned, had_priv = strip_private_blocks(val)
+            cleaned = strip_dangerous_unicode(cleaned)
+            if had_priv or contains_private_marker(cleaned) or contains_secret(cleaned):
+                return ""
+            cleaned = redact_secrets(cleaned)
+            cleaned = " ".join(cleaned.replace("<", "\u2039").replace(">", "\u203a").split())[:80]
+            if not cleaned:
+                continue
+            entry = f"{key}={cleaned}"
+            if entry not in seen_values:
+                seen_values.add(entry)
+                parts.append(entry)
+    return " ".join(parts)[:160]
+
+
+def _extract_tool_execution_receipt(
+    tool_name: str,
+    item: Mapping[str, Any],
+    *,
+    call_args: Any = None,
+) -> ToolExecutionReceipt:
+    """Extract sanitized receipt metadata from a tool message without storing raw secrets/prose.
+
+    Only non-read-only, non-shell structured tools returning explicit top-level JSON
+    verification fields may assert ``has_explicit_completion_signal=True``. Arbitrary
+    shell/terminal stdout heuristics are never trusted as completion proof.
+    """
     call_id = str(item.get("tool_call_id") or "")[:128]
     raw_content = item.get("content")
     text = raw_content if isinstance(raw_content, str) else json.dumps(raw_content or "", ensure_ascii=False)
-    # Strip <private> blocks before hashing/inspecting.
-    clean_text, _ = strip_private_blocks(text)
+    args_text = _raw_args_text(call_args)
+
+    clean_text, out_had_priv = strip_private_blocks(text)
+    _, args_had_priv = strip_private_blocks(args_text)
+    had_private = bool(
+        out_had_priv
+        or args_had_priv
+        or contains_private_marker(text)
+        or contains_private_marker(args_text)
+    )
+    had_secret = bool(
+        contains_secret(strip_dangerous_unicode(text))
+        or contains_secret(strip_dangerous_unicode(args_text))
+    )
     digest = hashlib.sha256(clean_text.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
     status = "unknown"
@@ -202,7 +319,10 @@ def _extract_tool_execution_receipt(tool_name: str, item: Mapping[str, Any]) -> 
     schedule_kind = ""
     expected_run_at = ""
     has_explicit_completion = False
+    verified_evidence = ""
     partial = False
+    is_read_only = tool_name in _READ_ONLY_TOOLS
+    is_untrusted_shell = tool_name in _UNTRUSTED_SHELL_TOOLS
 
     parsed: Optional[Mapping[str, Any]] = None
     if isinstance(raw_content, Mapping):
@@ -214,6 +334,12 @@ def _extract_tool_execution_receipt(tool_name: str, item: Mapping[str, Any]) -> 
                 parsed = obj
         except (ValueError, TypeError):
             parsed = None
+
+    action_summary = (
+        ""
+        if (is_read_only or is_untrusted_shell or had_private or had_secret)
+        else _sanitize_receipt_metadata_summary(call_args, parsed)
+    )
 
     if parsed is not None:
         raw_st = str(parsed.get("status") or "").strip().lower()
@@ -230,9 +356,9 @@ def _extract_tool_execution_receipt(tool_name: str, item: Mapping[str, Any]) -> 
             except (ValueError, TypeError):
                 status = "unknown"
 
-        # Generic exit_code == 0 NEVER counts as explicit task completion.
+        # Generic exit_code == 0 and arbitrary shell stdout NEVER count as task completion.
         # Only cronjob_manage metadata is parsed for scheduling correlation.
-        if tool_name == "cronjob_manage":
+        if tool_name == "cronjob_manage" and not had_private and not had_secret:
             jid = parsed.get("job_id") or parsed.get("id")
             if isinstance(jid, str) and jid.strip() and len(jid.strip()) <= 128 and not contains_secret(jid.strip()):
                 cron_job_id = jid.strip()
@@ -244,8 +370,27 @@ def _extract_tool_execution_receipt(tool_name: str, item: Mapping[str, Any]) -> 
                 ra = sched.get("run_at")
                 if isinstance(ra, str) and ra.strip() and len(ra.strip()) <= 64 and not contains_secret(ra.strip()):
                     expected_run_at = ra.strip()
-        if parsed.get("task_outcome_verified") is True and status == "ok" and not partial:
-            has_explicit_completion = True
+        if (
+            not is_read_only
+            and not is_untrusted_shell
+            and not had_private
+            and not had_secret
+            and status == "ok"
+            and not partial
+            and not parsed.get("error")
+        ):
+            for key in ("task_outcome_verified", "delivery_verified", "outcome_verified"):
+                if parsed.get(key) is True:
+                    has_explicit_completion = True
+                    verified_evidence = key
+                    break
+            if not has_explicit_completion and parsed.get("sent") is True:
+                for id_key in ("message_id", "delivery_id", "receipt_id"):
+                    id_val = parsed.get(id_key)
+                    if isinstance(id_val, str) and id_val.strip():
+                        has_explicit_completion = True
+                        verified_evidence = "delivery_verified"
+                        break
 
     return ToolExecutionReceipt(
         tool_name=tool_name,
@@ -257,6 +402,10 @@ def _extract_tool_execution_receipt(tool_name: str, item: Mapping[str, Any]) -> 
         output_digest=digest,
         has_explicit_completion_signal=has_explicit_completion,
         partial=partial,
+        action_summary=action_summary,
+        verified_evidence=verified_evidence,
+        had_private=had_private,
+        had_secret=had_secret,
     )
 
 
@@ -475,6 +624,28 @@ def inspect_turn_messages(
     else:
         scan_slice = tail
 
+    tool_call_args_by_id: dict[str, Any] = {}
+    for item in scan_slice:
+        if not isinstance(item, Mapping) or item.get("role") != "assistant":
+            continue
+        raw_tcs = item.get("tool_calls")
+        if isinstance(raw_tcs, str):
+            try:
+                parsed_tcs = json.loads(raw_tcs)
+            except (ValueError, TypeError):
+                parsed_tcs = None
+            raw_tcs = parsed_tcs
+        if not isinstance(raw_tcs, list):
+            continue
+        for tc in raw_tcs:
+            if not isinstance(tc, Mapping):
+                continue
+            tc_id = str(tc.get("id") or tc.get("call_id") or "").strip()
+            fn = tc.get("function")
+            if not tc_id or not isinstance(fn, Mapping):
+                continue
+            tool_call_args_by_id[tc_id] = fn.get("arguments")
+
     for item in scan_slice:
         if not isinstance(item, Mapping) or item.get("role") != "tool":
             continue
@@ -487,7 +658,14 @@ def inspect_turn_messages(
                     break
                 recalled_items.append(recalled_item)
         elif tname and len(tool_receipts) < 32:
-            tool_receipts.append(_extract_tool_execution_receipt(tname, item))
+            tc_id = str(item.get("tool_call_id") or "").strip()
+            tool_receipts.append(
+                _extract_tool_execution_receipt(
+                    tname,
+                    item,
+                    call_args=tool_call_args_by_id.get(tc_id) if tc_id else None,
+                )
+            )
 
     return TurnHygieneInfo(
         display_kind=display_kind,
@@ -497,6 +675,8 @@ def inspect_turn_messages(
         recalled_tool_contents=tuple(item.content for item in recalled_items),
         recalled_tool_items=tuple(recalled_items),
         tool_receipts=tuple(tool_receipts),
+        has_private_tool_content=any(r.had_private for r in tool_receipts),
+        has_secret_tool_content=any(r.had_secret for r in tool_receipts),
     )
 
 
