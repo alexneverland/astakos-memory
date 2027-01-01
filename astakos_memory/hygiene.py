@@ -415,7 +415,12 @@ def _extract_tool_execution_receipt(
                 cmd_text = _extract_command_text(call_args) if tool_name == "terminal" else ""
                 is_terminal_spoofable = (
                     tool_name == "terminal"
-                    and (not cmd_text or bool(_READ_OR_PRINT_CMD_RE.match(cmd_text)))
+                    and (
+                        not cmd_text
+                        or bool(_READ_OR_PRINT_CMD_RE.match(cmd_text))
+                        or bool(_DRY_RUN_FLAG_RE.search(cmd_text))
+                        or _has_unquoted_shell_chaining(cmd_text)
+                    )
                 )
                 emb_sig = "" if is_terminal_spoofable else _parse_embedded_verified_signal(out_text)
                 if emb_sig:

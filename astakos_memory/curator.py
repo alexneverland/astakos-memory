@@ -1265,6 +1265,16 @@ def _previous_assistant_anchors_target(
     return True
 
 
+_GENERIC_RECEIPT_STOP_TOKENS = frozenset({
+    "python", "python3", "uv", "run", "node", "bash", "sh", "pwsh", "exe", "py",
+    "script", "scripts", "probe", "live", "chrome", "hermes", "home",
+    "send", "sent", "approved", "text", "deliver", "delivered", "delivery",
+    "dispatch", "dispatched", "submit", "submitted", "message", "msg", "post",
+    "posted", "mail", "email", "task", "action", "exec", "execute",
+    "στελνω", "στειλε", "αποστολη", "μηνυμα", "μηνυματοσ", "σταλθηκε",
+})
+
+
 def _matching_verified_receipt(
     target_fact: Mapping[str, Any],
     verified_receipts: Sequence[ToolExecutionReceipt],
@@ -1274,14 +1284,21 @@ def _matching_verified_receipt(
     date_order: Optional[str] = None,
 ) -> Optional[ToolExecutionReceipt]:
     """Return a verified execution receipt uniquely correlated with ``target_fact``, else ``None``."""
+    del safe_prev  # Previous assistant prose must never supply receipt correlation.
     if not verified_receipts:
         return None
     tid = str(target_fact.get("id") or "")
-    target_toks = _followup_mod._episode_identifying_tokens(dict(target_fact), date_order=date_order)
+    target_toks = _followup_mod._episode_identifying_tokens(dict(target_fact), date_order=date_order) - _GENERIC_RECEIPT_STOP_TOKENS
     if not target_toks:
         return None
+    raw_entity = str(target_fact.get("entity") or "").strip()
+    entity_toks = (
+        _followup_mod._owner_identifying_tokens(raw_entity, date_order=date_order) - _GENERIC_RECEIPT_STOP_TOKENS
+        if raw_entity
+        else set()
+    )
     other_toks_list = [
-        _followup_mod._episode_identifying_tokens(dict(other), date_order=date_order)
+        _followup_mod._episode_identifying_tokens(dict(other), date_order=date_order) - _GENERIC_RECEIPT_STOP_TOKENS
         for other in pending_agent_tasks
         if str(other.get("id") or "") != tid
     ]
@@ -1289,14 +1306,20 @@ def _matching_verified_receipt(
     for rcpt in verified_receipts:
         if not (rcpt.has_explicit_completion_signal and rcpt.status == "ok" and not rcpt.partial):
             continue
-        corr_text = " ".join(part for part in (rcpt.action_summary, safe_prev) if part)
-        if not corr_text.strip():
+        if not rcpt.action_summary or not rcpt.action_summary.strip():
             continue
-        corr_toks = _followup_mod._owner_identifying_tokens(corr_text, date_order=date_order)
-        score = len(corr_toks & target_toks)
-        if score <= 0:
+        rcpt_toks = _followup_mod._owner_identifying_tokens(rcpt.action_summary, date_order=date_order) - _GENERIC_RECEIPT_STOP_TOKENS
+        if not rcpt_toks:
             continue
-        if any(len(corr_toks & ot) >= score for ot in other_toks_list):
+        # When the task names an entity, the receipt itself MUST reference that entity.
+        if entity_toks and not (rcpt_toks & entity_toks):
+            continue
+        rcpt_overlap = len(rcpt_toks & target_toks)
+        if rcpt_overlap <= 0:
+            continue
+        # Ensure the receipt itself matches target strictly better than any rival task
+        # (previous assistant text may never supply the match or hide a receipt mismatch).
+        if any(len(rcpt_toks & ot) >= rcpt_overlap for ot in other_toks_list):
             continue
         matched.append(rcpt)
     if len(matched) == 1:
@@ -3407,6 +3430,8 @@ class AstakosCurator:
 
         if (
             wrote_count == 0
+            and referenced is None
+            and not is_strict_ref
             and not had_stale
             and not had_auth_reject
             and not had_ambiguity

@@ -345,6 +345,95 @@ class ProductionRegressionsRc23Tests(unittest.TestCase):
         ]
         self.assertFalse(inspect_turn_messages(neg_cat, "Send").tool_receipts[0].has_explicit_completion_signal)
 
+        # Negative 7: dry-run flag or shell chaining with embedded JSON verification flag
+        for cid, cmd in (
+            ("c8", "python send.py --send --dry-run"),
+            ("c9", 'python send.py --send && echo \'{"delivery_verified": true}\''),
+        ):
+            neg_emb = [
+                {"role": "user", "content": "Send"},
+                {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": cid, "type": "function",
+                    "function": {"name": "terminal", "arguments": json.dumps({"command": cmd})},
+                }]},
+                {"role": "tool", "tool_call_id": cid, "name": "terminal", "content": json.dumps({
+                    "output": '{"delivery_verified": true}', "exit_code": 0, "error": None,
+                })},
+            ]
+            self.assertFalse(inspect_turn_messages(neg_emb, "Send").tool_receipts[0].has_explicit_completion_signal)
+
+    def test_mismatched_receipt_cannot_match_via_previous_assistant_text(self):
+        task = self.store.add_fact(
+            "Send the contract to Maria.",
+            ctx=self.ctx, visibility="user_private", verification_state="user_confirmed",
+            entity="Maria", attribute="send_contract",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "pending", "responsibility": "agent",
+                "episode_key": "maria-contract-2026-12-31",
+            }},
+            now=self.now - timedelta(minutes=2),
+        )
+        rcpt = ToolExecutionReceipt(
+            tool_name="terminal", call_id="c1", status="ok", output_digest="xyz",
+            has_explicit_completion_signal=True, partial=False,
+            action_summary='python send.py --send-approved-text "Birthday greeting to Bob"',
+            verified_evidence="verified_outgoing_delivery",
+        )
+        res = AstakosCurator(self.store, llm_fn=lambda *_: json.dumps({"ops": []})).curate_turn(
+            "Στείλε", "Sent!", ctx=self.ctx,
+            previous_assistant_text="Should I send the contract to Maria?",
+            tool_receipts=(rcpt,), now=self.now,
+        )
+        self.assertEqual(res["outcome"], "ok_noop")
+        self.assertEqual(res["ops_applied"], 0)
+        row = self._row(task["id"])
+        self.assertEqual(row["structured_value"]["followup_v1"]["status"], "pending")
+
+    def test_strict_reminder_binding_blocks_noop_agent_receipt_fallback(self):
+        from astakos_memory.reminder_context import ReminderReference
+
+        fact_a = self.store.add_fact(
+            "Check dentist appointment.",
+            ctx=self.ctx, visibility="user_private", verification_state="user_confirmed",
+            entity="Dentist", attribute="appointment",
+            structured_value={"followup_v1": {
+                "category": "appointment", "status": "pending", "responsibility": "owner",
+                "episode_key": "dentist-check",
+            }},
+            now=self.now - timedelta(hours=1),
+        )
+        task_b = self.store.add_fact(
+            "Send a Messenger compliment to Maria.",
+            ctx=self.ctx, visibility="user_private", verification_state="user_confirmed",
+            entity="Maria", attribute="send_message",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "pending", "responsibility": "agent",
+                "episode_key": "maria-compliment",
+            }},
+            now=self.now - timedelta(minutes=2),
+        )
+        ref = ReminderReference(
+            fact_id=fact_a["id"],
+            revision=int(fact_a["revision"]),
+            message="Dentist appointment reminder",
+            strict_binding=True,
+        )
+        rcpt = ToolExecutionReceipt(
+            tool_name="terminal", call_id="c1", status="ok", output_digest="abc",
+            has_explicit_completion_signal=True, partial=False,
+            action_summary='python send.py --send-approved-text "Maria compliment"',
+            verified_evidence="verified_outgoing_delivery",
+        )
+        res = AstakosCurator(self.store, llm_fn=lambda *_: json.dumps({"ops": []})).curate_turn(
+            "Στείλε", "Sent!", ctx=self.ctx,
+            previous_assistant_text="Should I send to Maria?",
+            reminder_reference=ref,
+            tool_receipts=(rcpt,), now=self.now,
+        )
+        self.assertEqual(res["ops_applied"], 0)
+        row_b = self._row(task_b["id"])
+        self.assertEqual(row_b["structured_value"]["followup_v1"]["status"], "pending")
+
     def test_noop_turn_with_uniquely_correlated_verified_receipt_completes_same_session_agent_task(self):
         task = self.store.add_fact(
             "User asked to send a Messenger compliment message to Maria.",
