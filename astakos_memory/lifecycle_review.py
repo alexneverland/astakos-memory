@@ -289,7 +289,7 @@ class BridgeLifecycleReader:
             by_fact[fact_id] = _derive_bridge_fact_summary(cand, fu)
         return BridgeSnapshot(available=True, reason="ok", by_fact_id=by_fact)
 
-    _VERIFIED_DEDUP_BRIDGE_VERSIONS = frozenset({"0.1.0-rc.10", "0.1.0-rc.11"})
+    _VERIFIED_DEDUP_BRIDGE_VERSIONS = frozenset({"0.1.0-rc.10", "0.1.0-rc.11", "0.1.0-rc.12"})
 
     def verified_dedup_ready(self, ctx: AccessContext, fact_ids: Sequence[str]) -> bool:
         """Require the final-send fence and defer when a related delivery is claimed."""

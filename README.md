@@ -162,7 +162,7 @@ First-turn memory injection runs **entirely locally** with zero LLM calls:
 
 - **Python**: `>=3.11, <3.15` (CI verified on Python 3.11–3.12)
 - **Hermes Agent**: External `MemoryProvider` contract (`plugins/memory`, `agent/memory_provider.py`, `agent/memory_manager.py`, `agent/auxiliary_client.py`); compatible with Hermes workspaces exposing `MemoryProvider` and `MemoryManager`.
-- **Paired Astakos Ecosystem**: Tested with Astakos Follow-up Bridge `v0.1.0-rc.11` and compatible with Astakos Memory Explorer `v1.0.0-rc.5` (Schema v3 unchanged; additive `followup_lifecycle_reviews` & `followup_dedup_decisions` tables).
+- **Paired Astakos Ecosystem**: Tested with Astakos Follow-up Bridge `v0.1.0-rc.12` and compatible with Astakos Memory Explorer `v1.0.0-rc.6` (Schema v3 unchanged; additive `followup_lifecycle_reviews` & `followup_dedup_decisions` tables).
 - **Dependencies**: `numpy>=1.26.0,<3`, `fastembed>=0.5.0,<1`; optional `sqlite-vec>=0.1.6`.
 - **Disk & RAM**: ~1.1 GB disk space for the cached `paraphrase-multilingual-mpnet-base-v2` ONNX model; ~600–900 MB RSS when ONNX Runtime loads the 768-dim encoder.
 - **Offline Usage**: Works completely offline on reads once the ONNX model is cached (`local_files_only: true`).
@@ -176,7 +176,7 @@ First-turn memory injection runs **entirely locally** with zero LLM calls:
 1. Start from the released source and follow the [installation prerequisites](docs/INSTALLATION.md). Use the actual Hermes Python environment; the standalone source installer copies plugin files but does not install dependencies.
 
    ```bash
-   git clone --branch v0.2.0-rc.23 https://github.com/alexneverland/astakos-memory.git
+   git clone --branch v0.2.0-rc.24 https://github.com/alexneverland/astakos-memory.git
    cd astakos-memory
    ```
 

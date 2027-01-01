@@ -2,6 +2,14 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-rc.24] - 2027-01-01
+
+- Fix contextual short-reply resolution, scope `arrived` -> `in_progress` strictly to event-like categories (`outcome_checkin`, `appointment`, `commitment`) without altering `delivery` completion semantics, and flatten nested `event.{start_at,end_at}` timestamps ([PR #80](https://github.com/alexneverland/astakos-memory/pull/80)).
+- Harden tool execution receipts by removing all arbitrary shell/terminal stdout heuristics (`_UNTRUSTED_SHELL_TOOLS`), requiring non-shell structured JSON verification flags with action-level metadata correlation (recipient alone is never sufficient), propagating the `allow_tool_receipts` privacy veto (`had_private`/`had_secret`) into `curate_turn()`, neutralizing `<`/`>` inside `<untrusted_previous_assistant_turn>`, and reporting `stale_revision` accurately in the NOOP fallback.
+- Extend `BridgeLifecycleReader.verified_dedup_ready()` allowlist to accept Astakos Follow-up Bridge `0.1.0-rc.10`, `0.1.0-rc.11`, and `0.1.0-rc.12` while preserving all fail-closed safety checks (schema v6, read-only SQLite, unsafe-path guard, claimed delivery deferral, and rejection of unsupported versions). Update CI paired delivery-fence fixture to Bridge `bf7c5091b3703fe30b9595f6f2f11cdb3759c1e2`.
+- Pair with Astakos Follow-up Bridge `v0.1.0-rc.12` and Astakos Memory Explorer `v1.0.0-rc.6` (Schema v3 unchanged; zero extra LLM calls on normal turns).
+- Future enhancements documented (not implemented yet): (1) dedicated structured execution receipt for `personal-messenger` without weakening shell-output safeguards, and (2) explicit capability-based compatibility negotiation between Memory, Bridge, and Explorer so compatible Bridge releases do not repeatedly require version allowlist updates.
+
 ## [0.2.0-rc.23] - 2026-12-31
 
 - Explicitly allow both Astakos Follow-up Bridge `0.1.0-rc.10` and `0.1.0-rc.11` in `BridgeLifecycleReader.verified_dedup_ready()` so `verified_auto` duplicate resolution stays compatible with Bridge `v0.1.0-rc.11` while preserving all existing safety checks (schema v6, read-only SQLite, unsafe-path guard, claimed delivery deferral, and fail-closed rejection of unsupported versions).

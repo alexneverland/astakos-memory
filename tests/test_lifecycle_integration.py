@@ -373,18 +373,18 @@ class TestLifecycleIntegration(unittest.TestCase):
             )
 
         reader = BridgeLifecycleReader(self.home)
-        for supported in ("0.1.0-rc.10", "0.1.0-rc.11"):
+        for supported in ("0.1.0-rc.10", "0.1.0-rc.11", "0.1.0-rc.12"):
             with self.subTest(supported=supported):
                 manifest.write_text(f'name: astakos-followup-bridge\nversion: "{supported}"\n', encoding="utf-8")
                 self.assertTrue(reader.verified_dedup_ready(self.ctx, ("f-1", "f-2")))
 
-        for unsupported in ("0.1.0-rc.8", "0.1.0-rc.9", "0.1.0-rc.12", "0.1.0-rc.99", ""):
+        for unsupported in ("0.1.0-rc.8", "0.1.0-rc.9", "0.1.0-rc.13", "0.1.0-rc.99", ""):
             with self.subTest(unsupported=unsupported):
                 manifest.write_text(f'name: astakos-followup-bridge\nversion: "{unsupported}"\n', encoding="utf-8")
                 self.assertFalse(reader.verified_dedup_ready(self.ctx, ("f-1", "f-2")))
 
-        # Preserve existing safety checks on rc.11: claimed delivery or wrong schema must fail closed.
-        manifest.write_text('name: astakos-followup-bridge\nversion: "0.1.0-rc.11"\n', encoding="utf-8")
+        # Preserve existing safety checks on rc.12: claimed delivery or wrong schema must fail closed.
+        manifest.write_text('name: astakos-followup-bridge\nversion: "0.1.0-rc.12"\n', encoding="utf-8")
         with closing(sqlite3.connect(bridge_db)) as conn, conn:
             conn.execute(
                 "INSERT INTO followups VALUES ('fu-1', ?, ?, 'f-1', 'f-1')",

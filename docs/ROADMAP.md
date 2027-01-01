@@ -24,6 +24,28 @@ fingerprint, fallback to `automatic_recheck_hours.outcome_checkin`). Memory v0.2
 accept both Bridge v0.1.0-rc.10 and v0.1.0-rc.11; Explorer v1.0.0-rc.5 adds
 authoritative Bridge v0.1.0-rc.11 live and automatic policy status support.
 
+Memory `v0.2.0-rc.24` (PR #80) fixes contextual short-reply resolution, scopes
+`arrived` to event-like categories, flattens nested `event.{start_at,end_at}`
+timestamps, hardens structured tool execution receipts without shell stdout
+heuristics, enforces the `allow_tool_receipts` privacy veto, and extends
+`verified_auto` to accept Bridge `v0.1.0-rc.10`, `v0.1.0-rc.11`, and
+`v0.1.0-rc.12`. Paired Bridge `v0.1.0-rc.12` (PR #45) adds bounded
+consent-renewal grant reconciliation without resetting schedules or send
+budgets, and Explorer `v1.0.0-rc.6` adds authoritative Bridge `v0.1.0-rc.12`
+policy status support.
+
+Planned future enhancements (documented only, not yet implemented):
+
+1. **Dedicated structured execution receipt for `personal-messenger`**: expose
+   an explicit, non-shell structured JSON receipt contract with action-level
+   correlation and verification flags, without weakening existing shell-output
+   safeguards.
+2. **Explicit capability-based compatibility negotiation**: replace repeated
+   hardcoded Bridge version allowlists in Memory (`_VERIFIED_DEDUP_BRIDGE_VERSIONS`)
+   and Explorer (`_SUPPORTED_BRIDGE_POLICY`) with an explicit, versioned
+   capability manifest/contract so compatible Bridge releases do not repeatedly
+   require lockstep allowlist updates while preserving fail-closed safety gates.
+
 Separately scoped follow-up items remain open for dedicated design/review: (1) date-only `appointment → outcome_checkin` category transitions, and (2) Bridge `REVOKE`/`RESTORE` proposal reactivation (kept separate so existing revocation safety invariants are not weakened).
 
 Hermes SDK/Marketplace publication remains a separate future track once the official SDK supports the required capabilities. Keep official mechanisms, avoid core patches, new dependencies or extra LLM calls without justified benefit. No hardcoded example-specific policy. Implement only reproduced gaps using isolated branches, tests and review. Release in batches.
