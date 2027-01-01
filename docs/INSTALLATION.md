@@ -28,11 +28,33 @@ release source distribution. Verify downloaded artifacts against the
 follow the [controlled lifecycle upgrade](#controlled-upgrade-from-memory-rc19)
 before copying files. Upgrade from rc.20 to rc.21 with lifecycle review paused.
 Keep flag_only through verification and follow the [paired upgrade and opt-in
-instructions](#controlled-opt-in-to-verified-automatic-deduplication). Upgrading
-from rc.21/rc.22 to rc.23 preserves Schema v3 and existing records, enables
-`verified_auto` compatibility with both Bridge v0.1.0-rc.10 and v0.1.0-rc.11,
-and keeps adaptive outcome check-in delays opt-in
-(`automatic_adaptive_outcome_checkin: false` by default) in Bridge v0.1.0-rc.11.
+instructions](#controlled-opt-in-to-verified-automatic-deduplication). Upgrading from rc.21/rc.22/rc.23 to rc.24 preserves Schema v3 and existing
+records, enables `verified_auto` compatibility with Bridge `v0.1.0-rc.10`,
+`v0.1.0-rc.11`, and `v0.1.0-rc.12`, pairs with Explorer `v1.0.0-rc.6`, and
+keeps adaptive outcome check-in delays opt-in
+(`automatic_adaptive_outcome_checkin: false` by default) in Bridge
+`v0.1.0-rc.11`/`v0.1.0-rc.12`.
+
+### Safe deployment sequence for already-confirmed commitments (Bridge `rc.12`)
+
+Bridge `v0.1.0-rc.12` reconciles eligible active follow-ups whose stored grant
+belongs to an older consent epoch. If an underlying commitment was already
+confirmed in conversation but remains `active`/`committed` in Memory with a
+past-due scheduled evaluation time, the first Bridge `rc.12` tick after
+reconciliation can queue an overdue notification.
+
+To avoid an unwanted overdue notification during deployment (requires separate
+explicit owner approval before any production change):
+
+1. Pause the Bridge cron job and back up both SQLite databases cleanly.
+2. Upgrade Astakos Memory (`v0.2.0-rc.24`), Follow-up Bridge (`v0.1.0-rc.12`),
+   and Memory Explorer (`v1.0.0-rc.6`).
+3. Before resuming Bridge cron, resolve any already-confirmed commitment via
+   an authorized, owner-approved Memory update (`status=completed`,
+   `verification_state=user_confirmed`) — do not directly edit SQLite or
+   fabricate receipts.
+4. Resume the Bridge cron job so its first `rc.12` tick closes the follow-up
+   cleanly as `confirmed_completion` with zero notification.
 
 ```bash
 # Preview changes without writing anything:
