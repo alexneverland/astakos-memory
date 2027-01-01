@@ -119,6 +119,12 @@ FOLLOWUP_STATUS_ALIASES = {
     "abandoned": "cancelled",
     "εγκαταλειφθηκε": "cancelled",
     "egkataleifthike": "cancelled",
+    "started": "in_progress",
+    "underway": "in_progress",
+    "ongoing": "in_progress",
+    "arrived": "in_progress",
+    "ξεκινησε": "in_progress",
+    "σε_εξελιξη": "in_progress",
 }
 
 FOLLOWUP_RESOLVED = FOLLOWUP_COMPLETED | FOLLOWUP_CANCELLED
@@ -306,9 +312,36 @@ def sanitize_followup_v1(
         # A natural check-in has event boundaries or no anchors. Explicit
         # reminders and deadlines continue through their existing categories.
         if raw.get("requires_preparation") is True or any(
-            raw.get(key) is not None for key in ("check_at", "recheck_at", "due_at", "deadline", "eta", "event")
+            raw.get(key) is not None for key in ("check_at", "recheck_at", "due_at", "deadline", "eta")
         ):
             return None
+        raw_ev = raw.get("event")
+        if raw_ev is not None:
+            if not isinstance(raw_ev, dict) or not raw_ev or set(raw_ev.keys()) - {"start_at", "end_at"}:
+                return None
+            flattened = dict(raw)
+            flattened.pop("event", None)
+            for ev_key in ("start_at", "end_at"):
+                if ev_key not in raw_ev:
+                    continue
+                ev_val = raw_ev[ev_key]
+                if ev_val is None:
+                    if not allow_null_schedule:
+                        return None
+                    if flattened.get(ev_key) is not None:
+                        return None
+                    flattened[ev_key] = None
+                    continue
+                clean_ev = _clean_schedule_str(ev_val)
+                if clean_ev is None:
+                    return None
+                if flattened.get(ev_key) is not None:
+                    top_clean = _clean_schedule_str(flattened[ev_key])
+                    if top_clean != clean_ev:
+                        return None
+                else:
+                    flattened[ev_key] = clean_ev
+            raw = flattened
         if any(raw.get(key) is not None and _clean_schedule_str(raw[key]) is None for key in ("start_at", "end_at")):
             return None
 
