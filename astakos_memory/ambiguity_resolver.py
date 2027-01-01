@@ -395,7 +395,9 @@ def build_ambiguity_resolver_prompt(
         f"<untrusted_owner_message>\n{redact_secrets(strip_dangerous_unicode(safe_user))}\n</untrusted_owner_message>",
     ]
     prev_asst_clean = (
-        redact_secrets(strip_dangerous_unicode(previous_assistant_text))[:600]
+        redact_secrets(strip_dangerous_unicode(previous_assistant_text))
+        .replace("<", "\u2039")
+        .replace(">", "\u203a")[:600]
         if (previous_assistant_text and any(p.context_anchored for p in proposals))
         else ""
     )

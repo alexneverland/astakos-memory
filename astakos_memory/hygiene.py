@@ -144,28 +144,27 @@ _READ_ONLY_TOOLS = frozenset({
     "browser_snapshot",
 }) | MEMORY_READ_TOOLS
 
-_OUTBOUND_SEND_FLAG_RE = re.compile(
-    r"(?:^|\s)(?:--send-approved-text|--send|--deliver|--dispatch|--submit)(?:=|\s|$)",
-    re.IGNORECASE,
-)
-_READ_OR_PRINT_CMD_RE = re.compile(
-    r"^\s*(?:echo|printf|cat|type|curl|wget|head|tail|grep|rg|findstr|select-string|get-content|"
-    r"write-output|write-host|print)\b",
-    re.IGNORECASE,
-)
-_DRY_RUN_FLAG_RE = re.compile(
-    r"(?:^|\s)(?:--dry-run|--dryrun|--probe|--preview|--simulate|--no-send|--check-only)(?:=|\s|$)",
-    re.IGNORECASE,
-)
-_VERIFIED_DELIVERY_LINE_RE = re.compile(
-    r"^verified\b.*\b(?:outgoing|sent|deliver(?:ed|y)?|dispatched|posted|submitted)\b",
-    re.IGNORECASE,
-)
-_FAILURE_OR_NOT_SENT_RE = re.compile(
-    r"\b(?:not\s+sent|nothing\s+(?:typed\s+or\s+)?sent|failed|failure|error|"
-    r"dry[\s-]*run|simulated|skipped|aborted|cancelled|canceled|denied|rejected|"
-    r"unauthorized|login\s+form)\b",
-    re.IGNORECASE,
+_UNTRUSTED_SHELL_TOOLS = frozenset({
+    "terminal",
+    "execute_code",
+    "bash",
+    "shell",
+    "powershell",
+    "cmd",
+})
+
+_SAFE_RECEIPT_META_KEYS = (
+    "recipient",
+    "to",
+    "target",
+    "channel",
+    "platform",
+    "subject",
+    "title",
+    "action",
+    "job_id",
+    "task_id",
+    "episode_key",
 )
 
 
@@ -212,6 +211,8 @@ class ToolExecutionReceipt:
     partial: bool = False
     action_summary: str = ""
     verified_evidence: str = ""
+    had_private: bool = False
+    had_secret: bool = False
 
 
 @dataclass(frozen=True)
@@ -225,17 +226,29 @@ class TurnHygieneInfo:
     recalled_tool_contents: Tuple[str, ...] = ()
     recalled_tool_items: Tuple[RecalledMemoryItem, ...] = ()
     tool_receipts: Tuple[ToolExecutionReceipt, ...] = ()
+    has_private_tool_content: bool = False
+    has_secret_tool_content: bool = False
 
 
-def _sanitize_action_summary(call_args: Any) -> str:
+def _raw_args_text(call_args: Any) -> str:
     if call_args is None:
         return ""
-    raw = ""
+    if isinstance(call_args, str):
+        return call_args
+    try:
+        return json.dumps(call_args, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return str(call_args)
+
+
+def _sanitize_receipt_metadata_summary(
+    call_args: Any,
+    parsed: Optional[Mapping[str, Any]],
+) -> str:
+    """Build a bounded summary strictly from safe non-body metadata keys."""
+    sources: list[Mapping[str, Any]] = []
     if isinstance(call_args, Mapping):
-        if isinstance(call_args.get("command"), str):
-            raw = call_args["command"]
-        else:
-            raw = json.dumps(call_args, ensure_ascii=False, separators=(",", ":"))
+        sources.append(call_args)
     elif isinstance(call_args, str):
         stripped = call_args.strip()
         if stripped.startswith("{"):
@@ -243,93 +256,31 @@ def _sanitize_action_summary(call_args: Any) -> str:
                 parsed_args = json.loads(stripped)
             except (ValueError, TypeError):
                 parsed_args = None
-            if isinstance(parsed_args, Mapping) and isinstance(parsed_args.get("command"), str):
-                raw = parsed_args["command"]
-            else:
-                raw = stripped
-        else:
-            raw = stripped
-    else:
-        return ""
-    cleaned, _ = strip_private_blocks(raw)
-    cleaned = strip_dangerous_unicode(cleaned)
-    cleaned = redact_secrets(cleaned)
-    cleaned = " ".join(cleaned.split())
-    if not cleaned or contains_secret(cleaned) or contains_private_marker(cleaned):
-        return ""
-    return cleaned[:160]
-
-
-def _extract_command_text(call_args: Any) -> str:
-    if isinstance(call_args, Mapping):
-        return str(call_args.get("command") or "")
-    if isinstance(call_args, str):
-        stripped = call_args.strip()
-        if stripped.startswith("{"):
-            try:
-                parsed_args = json.loads(stripped)
-            except (ValueError, TypeError):
-                parsed_args = None
             if isinstance(parsed_args, Mapping):
-                return str(parsed_args.get("command") or "")
-        return stripped
-    return ""
+                sources.append(parsed_args)
+    if isinstance(parsed, Mapping):
+        sources.append(parsed)
 
-
-def _has_unquoted_shell_chaining(cmd_text: str) -> bool:
-    """True when ``cmd_text`` contains shell chaining or substitution outside quotes."""
-    in_quote: Optional[str] = None
-    escaped = False
-    i = 0
-    n = len(cmd_text)
-    while i < n:
-        ch = cmd_text[i]
-        if escaped:
-            escaped = False
-            i += 1
-            continue
-        if ch == "\\" and in_quote != "'":
-            escaped = True
-            i += 1
-            continue
-        if in_quote is not None:
-            if ch == in_quote:
-                in_quote = None
-            elif in_quote == '"' and (ch == "`" or (ch == "$" and i + 1 < n and cmd_text[i + 1] == "(")):
-                return True
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            in_quote = ch
-            i += 1
-            continue
-        if ch in (";", "|", "`", "\n", "\r"):
-            return True
-        if ch == "&" and i + 1 < n and cmd_text[i + 1] == "&":
-            return True
-        if ch == "$" and i + 1 < n and cmd_text[i + 1] == "(":
-            return True
-        i += 1
-    return False
-
-
-def _parse_embedded_verified_signal(output_text: str) -> str:
-    if not output_text:
-        return ""
-    for line in output_text.splitlines():
-        cand = line.strip()
-        if not (cand.startswith("{") and cand.endswith("}")):
-            continue
-        try:
-            obj = json.loads(cand)
-        except (ValueError, TypeError):
-            continue
-        if not isinstance(obj, Mapping):
-            continue
-        for key in ("task_outcome_verified", "delivery_verified", "outcome_verified"):
-            if obj.get(key) is True:
-                return key
-    return ""
+    parts: list[str] = []
+    seen_values: set[str] = set()
+    for src in sources:
+        for key in _SAFE_RECEIPT_META_KEYS:
+            val = src.get(key)
+            if not isinstance(val, str):
+                continue
+            cleaned, had_priv = strip_private_blocks(val)
+            cleaned = strip_dangerous_unicode(cleaned)
+            if had_priv or contains_private_marker(cleaned) or contains_secret(cleaned):
+                return ""
+            cleaned = redact_secrets(cleaned)
+            cleaned = " ".join(cleaned.replace("<", "\u2039").replace(">", "\u203a").split())[:80]
+            if not cleaned:
+                continue
+            entry = f"{key}={cleaned}"
+            if entry not in seen_values:
+                seen_values.add(entry)
+                parts.append(entry)
+    return " ".join(parts)[:160]
 
 
 def _extract_tool_execution_receipt(
@@ -338,12 +289,29 @@ def _extract_tool_execution_receipt(
     *,
     call_args: Any = None,
 ) -> ToolExecutionReceipt:
-    """Extract sanitized receipt metadata from a tool message without storing raw secrets/prose."""
+    """Extract sanitized receipt metadata from a tool message without storing raw secrets/prose.
+
+    Only non-read-only, non-shell structured tools returning explicit top-level JSON
+    verification fields may assert ``has_explicit_completion_signal=True``. Arbitrary
+    shell/terminal stdout heuristics are never trusted as completion proof.
+    """
     call_id = str(item.get("tool_call_id") or "")[:128]
     raw_content = item.get("content")
     text = raw_content if isinstance(raw_content, str) else json.dumps(raw_content or "", ensure_ascii=False)
-    # Strip <private> blocks before hashing/inspecting.
-    clean_text, _ = strip_private_blocks(text)
+    args_text = _raw_args_text(call_args)
+
+    clean_text, out_had_priv = strip_private_blocks(text)
+    _, args_had_priv = strip_private_blocks(args_text)
+    had_private = bool(
+        out_had_priv
+        or args_had_priv
+        or contains_private_marker(text)
+        or contains_private_marker(args_text)
+    )
+    had_secret = bool(
+        contains_secret(strip_dangerous_unicode(text))
+        or contains_secret(strip_dangerous_unicode(args_text))
+    )
     digest = hashlib.sha256(clean_text.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
     status = "unknown"
@@ -354,7 +322,7 @@ def _extract_tool_execution_receipt(
     verified_evidence = ""
     partial = False
     is_read_only = tool_name in _READ_ONLY_TOOLS
-    action_summary = "" if is_read_only else _sanitize_action_summary(call_args)
+    is_untrusted_shell = tool_name in _UNTRUSTED_SHELL_TOOLS
 
     parsed: Optional[Mapping[str, Any]] = None
     if isinstance(raw_content, Mapping):
@@ -366,6 +334,12 @@ def _extract_tool_execution_receipt(
                 parsed = obj
         except (ValueError, TypeError):
             parsed = None
+
+    action_summary = (
+        ""
+        if (is_read_only or is_untrusted_shell or had_private or had_secret)
+        else _sanitize_receipt_metadata_summary(call_args, parsed)
+    )
 
     if parsed is not None:
         raw_st = str(parsed.get("status") or "").strip().lower()
@@ -382,9 +356,9 @@ def _extract_tool_execution_receipt(
             except (ValueError, TypeError):
                 status = "unknown"
 
-        # Generic exit_code == 0 NEVER counts as explicit task completion.
+        # Generic exit_code == 0 and arbitrary shell stdout NEVER count as task completion.
         # Only cronjob_manage metadata is parsed for scheduling correlation.
-        if tool_name == "cronjob_manage":
+        if tool_name == "cronjob_manage" and not had_private and not had_secret:
             jid = parsed.get("job_id") or parsed.get("id")
             if isinstance(jid, str) and jid.strip() and len(jid.strip()) <= 128 and not contains_secret(jid.strip()):
                 cron_job_id = jid.strip()
@@ -396,7 +370,15 @@ def _extract_tool_execution_receipt(
                 ra = sched.get("run_at")
                 if isinstance(ra, str) and ra.strip() and len(ra.strip()) <= 64 and not contains_secret(ra.strip()):
                     expected_run_at = ra.strip()
-        if not is_read_only and status == "ok" and not partial and not parsed.get("error"):
+        if (
+            not is_read_only
+            and not is_untrusted_shell
+            and not had_private
+            and not had_secret
+            and status == "ok"
+            and not partial
+            and not parsed.get("error")
+        ):
             for key in ("task_outcome_verified", "delivery_verified", "outcome_verified"):
                 if parsed.get(key) is True:
                     has_explicit_completion = True
@@ -409,48 +391,6 @@ def _extract_tool_execution_receipt(
                         has_explicit_completion = True
                         verified_evidence = "delivery_verified"
                         break
-            if not has_explicit_completion:
-                raw_out = parsed.get("output")
-                out_text = str(raw_out) if isinstance(raw_out, str) else ""
-                cmd_text = _extract_command_text(call_args) if tool_name == "terminal" else ""
-                is_terminal_spoofable = (
-                    tool_name == "terminal"
-                    and (
-                        not cmd_text
-                        or bool(_READ_OR_PRINT_CMD_RE.match(cmd_text))
-                        or bool(_DRY_RUN_FLAG_RE.search(cmd_text))
-                        or _has_unquoted_shell_chaining(cmd_text)
-                    )
-                )
-                emb_sig = "" if is_terminal_spoofable else _parse_embedded_verified_signal(out_text)
-                if emb_sig:
-                    has_explicit_completion = True
-                    verified_evidence = emb_sig
-                elif (
-                    parsed.get("exit_code") == 0
-                    and out_text
-                    and call_args is not None
-                    and not is_terminal_spoofable
-                ):
-                    if not cmd_text:
-                        cmd_text = _extract_command_text(call_args)
-                    if (
-                        cmd_text
-                        and not _READ_OR_PRINT_CMD_RE.match(cmd_text)
-                        and not _DRY_RUN_FLAG_RE.search(cmd_text)
-                        and not _has_unquoted_shell_chaining(cmd_text)
-                        and _OUTBOUND_SEND_FLAG_RE.search(cmd_text)
-                    ):
-                        clean_out, _ = strip_private_blocks(out_text)
-                        non_empty = [ln.strip() for ln in clean_out.splitlines() if ln.strip()]
-                        if non_empty:
-                            last_line = non_empty[-1]
-                            if (
-                                _VERIFIED_DELIVERY_LINE_RE.match(last_line)
-                                and not _FAILURE_OR_NOT_SENT_RE.search(last_line)
-                            ):
-                                has_explicit_completion = True
-                                verified_evidence = "verified_outgoing_delivery"
 
     return ToolExecutionReceipt(
         tool_name=tool_name,
@@ -464,6 +404,8 @@ def _extract_tool_execution_receipt(
         partial=partial,
         action_summary=action_summary,
         verified_evidence=verified_evidence,
+        had_private=had_private,
+        had_secret=had_secret,
     )
 
 
@@ -733,6 +675,8 @@ def inspect_turn_messages(
         recalled_tool_contents=tuple(item.content for item in recalled_items),
         recalled_tool_items=tuple(recalled_items),
         tool_receipts=tuple(tool_receipts),
+        has_private_tool_content=any(r.had_private for r in tool_receipts),
+        has_secret_tool_content=any(r.had_secret for r in tool_receipts),
     )
 
 

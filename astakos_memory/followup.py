@@ -122,10 +122,11 @@ FOLLOWUP_STATUS_ALIASES = {
     "started": "in_progress",
     "underway": "in_progress",
     "ongoing": "in_progress",
-    "arrived": "in_progress",
     "ξεκινησε": "in_progress",
     "σε_εξελιξη": "in_progress",
 }
+
+_ARRIVED_IN_PROGRESS_CATEGORIES = frozenset({"outcome_checkin", "appointment", "commitment"})
 
 FOLLOWUP_RESOLVED = FOLLOWUP_COMPLETED | FOLLOWUP_CANCELLED
 
@@ -197,8 +198,10 @@ def canonical_category(value: Any) -> str:
     return FOLLOWUP_CATEGORY_ALIASES.get(token, "")
 
 
-def canonical_status(value: Any) -> str:
+def canonical_status(value: Any, *, category: str = "") -> str:
     token = _norm_token(value)
+    if token == "arrived":
+        return "in_progress" if canonical_category(category) in _ARRIVED_IN_PROGRESS_CATEGORIES else ""
     if token in FOLLOWUP_STATUS_ALIASES:
         return FOLLOWUP_STATUS_ALIASES[token]
     if token in FOLLOWUP_PENDING or token in FOLLOWUP_RESOLVED:
@@ -305,7 +308,7 @@ def sanitize_followup_v1(
     raw_status = raw.get("status", raw.get("state"))
     if not has_status_field and isinstance(base, dict):
         raw_status = base.get("status", base.get("state"))
-    status = canonical_status(raw_status)
+    status = canonical_status(raw_status, category=cat)
     if not status:
         return None
     if cat == "outcome_checkin" and status in FOLLOWUP_PENDING:
