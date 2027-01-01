@@ -473,7 +473,7 @@ class ProductionRegressionsRc23Tests(unittest.TestCase):
         rcpt = ToolExecutionReceipt(
             tool_name="messenger_send", call_id="c1", status="ok", output_digest="abc",
             has_explicit_completion_signal=True, partial=False,
-            action_summary="recipient=Maria channel=messenger",
+            action_summary="recipient=Maria channel=messenger subject=compliment",
             verified_evidence="delivery_verified",
         )
         orig_record = self.store.record_agent_execution_outcome
@@ -534,21 +534,69 @@ class ProductionRegressionsRc23Tests(unittest.TestCase):
             }},
             now=self.now - timedelta(minutes=2),
         )
-        rcpt = ToolExecutionReceipt(
-            tool_name="terminal", call_id="c1", status="ok", output_digest="xyz",
+        # 1) Different recipient, assistant text names Maria.
+        rcpt_bob = ToolExecutionReceipt(
+            tool_name="messenger_send", call_id="c1", status="ok", output_digest="xyz",
             has_explicit_completion_signal=True, partial=False,
-            action_summary='python send.py --send-approved-text "Birthday greeting to Bob"',
-            verified_evidence="verified_outgoing_delivery",
+            action_summary="recipient=Bob subject=Birthday greeting",
+            verified_evidence="delivery_verified",
         )
         res = AstakosCurator(self.store, llm_fn=lambda *_: json.dumps({"ops": []})).curate_turn(
             "Στείλε", "Sent!", ctx=self.ctx,
             previous_assistant_text="Should I send the contract to Maria?",
-            tool_receipts=(rcpt,), now=self.now,
+            tool_receipts=(rcpt_bob,), now=self.now,
         )
         self.assertEqual(res["outcome"], "ok_noop")
         self.assertEqual(res["ops_applied"], 0)
-        row = self._row(task["id"])
-        self.assertEqual(row["structured_value"]["followup_v1"]["status"], "pending")
+        self.assertEqual(self._row(task["id"])["structured_value"]["followup_v1"]["status"], "pending")
+
+        # 2) Same recipient Maria, but contradictory subject (Birthday greeting vs contract).
+        rcpt_wrong_action = ToolExecutionReceipt(
+            tool_name="messenger_send", call_id="c2", status="ok", output_digest="uvw",
+            has_explicit_completion_signal=True, partial=False,
+            action_summary="recipient=Maria subject=Birthday greeting",
+            verified_evidence="delivery_verified",
+        )
+        res2 = AstakosCurator(self.store, llm_fn=lambda *_: json.dumps({"ops": []})).curate_turn(
+            "Στείλε", "Sent!", ctx=self.ctx,
+            previous_assistant_text="Should I send the contract to Maria?",
+            tool_receipts=(rcpt_wrong_action,), now=self.now,
+        )
+        self.assertEqual(res2["outcome"], "ok_noop")
+        self.assertEqual(res2["ops_applied"], 0)
+        self.assertEqual(self._row(task["id"])["structured_value"]["followup_v1"]["status"], "pending")
+
+    def test_provider_privacy_veto_blocks_raw_messages_receipt_fallback(self):
+        task = self.store.add_fact(
+            "Send a Messenger compliment to Maria.",
+            ctx=self.ctx, visibility="user_private", verification_state="user_confirmed",
+            entity="Maria", attribute="send_message",
+            structured_value={"followup_v1": {
+                "category": "task", "status": "pending", "responsibility": "agent",
+                "episode_key": "maria-veto-2026-12-31",
+            }},
+            now=self.now - timedelta(minutes=2),
+        )
+        msgs = [
+            {"role": "user", "content": "Στείλε"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "c1", "type": "function",
+                "function": {"name": "messenger_send", "arguments": json.dumps({
+                    "recipient": "Maria", "channel": "messenger", "subject": "compliment",
+                })},
+            }]},
+            {"role": "tool", "tool_call_id": "c1", "name": "messenger_send", "content": json.dumps({
+                "status": "ok", "delivery_verified": True, "recipient": "Maria", "message_id": "m-veto",
+            })},
+        ]
+        # Simulate provider stripping <private> from user_text while forwarding raw messages.
+        res = AstakosCurator(self.store, llm_fn=lambda *_: json.dumps({"ops": []})).curate_turn(
+            "Στείλε", "Sent!", ctx=self.ctx,
+            previous_assistant_text="Να στείλω στη Maria;",
+            messages=msgs, tool_receipts=(), allow_tool_receipts=False, now=self.now,
+        )
+        self.assertEqual(res["ops_applied"], 0)
+        self.assertEqual(self._row(task["id"])["structured_value"]["followup_v1"]["status"], "pending")
 
     def test_strict_reminder_binding_blocks_noop_agent_receipt_fallback(self):
         from astakos_memory.reminder_context import ReminderReference
@@ -618,7 +666,7 @@ class ProductionRegressionsRc23Tests(unittest.TestCase):
             {"role": "assistant", "content": "", "tool_calls": [{
                 "id": "c1", "type": "function",
                 "function": {"name": "messenger_send", "arguments": json.dumps({
-                    "recipient": "Maria", "channel": "messenger", "body": "private body excluded",
+                    "recipient": "Maria", "channel": "messenger", "subject": "compliment", "body": "private body excluded",
                 })},
             }]},
             {"role": "tool", "tool_call_id": "c1", "name": "messenger_send", "content": json.dumps({

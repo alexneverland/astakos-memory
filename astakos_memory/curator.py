@@ -1272,8 +1272,15 @@ _GENERIC_RECEIPT_STOP_TOKENS = frozenset({
     "send", "sent", "approved", "text", "deliver", "delivered", "delivery",
     "dispatch", "dispatched", "submit", "submitted", "message", "msg", "post",
     "posted", "mail", "email", "task", "action", "exec", "execute",
+    "recipient", "to", "target", "channel", "platform", "subject", "title",
+    "job_id", "task_id", "episode_key",
     "στελνω", "στειλε", "αποστολη", "μηνυμα", "μηνυματοσ", "σταλθηκε",
 })
+
+_RECEIPT_KV_RE = re.compile(
+    r"(recipient|to|target|channel|platform|subject|title|action|job_id|task_id|episode_key)=([^\s]+(?:\s+(?!(?:recipient|to|target|channel|platform|subject|title|action|job_id|task_id|episode_key)=)[^\s]+)*)",
+    re.IGNORECASE,
+)
 
 
 def _matching_verified_receipt(
@@ -1298,6 +1305,9 @@ def _matching_verified_receipt(
         if raw_entity
         else set()
     )
+    non_entity_target_toks = target_toks - entity_toks
+    target_fv = project_followup_for_shortlist(target_fact.get("structured_value")) or {}
+    target_ep_key = str(target_fv.get("episode_key") or "").strip().lower()
     other_toks_list = [
         _followup_mod._episode_identifying_tokens(dict(other), date_order=date_order) - _GENERIC_RECEIPT_STOP_TOKENS
         for other in pending_agent_tasks
@@ -1313,18 +1323,36 @@ def _matching_verified_receipt(
             continue
         if not rcpt.action_summary or not rcpt.action_summary.strip():
             continue
+        kv_pairs = [(m.group(1).lower(), m.group(2).strip()) for m in _RECEIPT_KV_RE.finditer(rcpt.action_summary)]
+        action_vals = [v for k, v in kv_pairs if k in {"subject", "title", "action", "episode_key", "task_id", "job_id"}]
+        id_vals = {v.lower() for k, v in kv_pairs if k in {"episode_key", "task_id", "job_id"}}
         rcpt_toks = _followup_mod._owner_identifying_tokens(rcpt.action_summary, date_order=date_order) - _GENERIC_RECEIPT_STOP_TOKENS
         if not rcpt_toks:
             continue
         # When the task names an entity, the receipt itself MUST reference that entity.
         if entity_toks and not (rcpt_toks & entity_toks):
             continue
+        # A matching recipient/entity alone is NEVER sufficient: require action/task-level
+        # correlation (or an exact episode/task ID match) from the receipt metadata itself.
+        exact_ep_match = bool(target_ep_key and target_ep_key in id_vals)
+        if not exact_ep_match:
+            if not non_entity_target_toks:
+                continue
+            action_toks = (
+                _followup_mod._owner_identifying_tokens(" ".join(action_vals), date_order=date_order)
+                - _GENERIC_RECEIPT_STOP_TOKENS
+                - entity_toks
+                if action_vals
+                else (rcpt_toks - entity_toks)
+            )
+            if not (action_toks & non_entity_target_toks):
+                continue
         rcpt_overlap = len(rcpt_toks & target_toks)
         if rcpt_overlap <= 0:
             continue
         # Ensure the receipt itself matches target strictly better than any rival task
         # (previous assistant text may never supply the match or hide a receipt mismatch).
-        if any(len(rcpt_toks & ot) >= rcpt_overlap for ot in other_toks_list):
+        if not exact_ep_match and any(len(rcpt_toks & ot) >= rcpt_overlap for ot in other_toks_list):
             continue
         matched.append(rcpt)
     if len(matched) == 1:
@@ -1520,6 +1548,7 @@ class AstakosCurator:
         recalled_contents: Sequence[Union[str, RecalledMemoryItem]] = (),
         memory_read_tools_used: Sequence[str] = (),
         tool_receipts: Sequence[ToolExecutionReceipt] = (),
+        allow_tool_receipts: bool = True,
         network_window: Callable[[], ContextManager[None]] = nullcontext,
         replay_observed_at: Optional[datetime] = None,
     ) -> Dict[str, Any]:
@@ -1620,7 +1649,7 @@ class AstakosCurator:
             or turn_info.has_private_tool_content
         )
         verified_receipts: List[ToolExecutionReceipt] = []
-        if not any_private_turn and not turn_info.has_secret_tool_content:
+        if allow_tool_receipts and not any_private_turn and not turn_info.has_secret_tool_content:
             seen_rcpt_keys: Set[Tuple[str, str, str]] = set()
             for rcpt in (*tool_receipts, *turn_info.tool_receipts):
                 if (
