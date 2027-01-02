@@ -2,6 +2,15 @@
 
 All notable changes to Astakos Memory are documented in this file.
 
+## [0.2.0-rc.25] - 2027-01-02
+
+- Replace hardcoded Bridge release-version allowlists in `BridgeLifecycleReader.verified_dedup_ready()` with explicit, versioned capability-based compatibility negotiation (`astakos_capabilities.json`, `contract_version: 1`, `verified_dedup_safety.version: 1`, `schema.bridge_db: 6`, `schema.memory_db: 3`) via `inspect_bridge_capabilities()` in `astakos_memory/diagnostics.py` ([PR #82](https://github.com/alexneverland/astakos-memory/pull/82)).
+- Retain the bounded legacy release-version allowlist (`0.1.0-rc.10`–`0.1.0-rc.12`) strictly when `astakos_capabilities.json` is genuinely absent. When the manifest exists, is malformed, oversized, deeply nested, symlinked, or incompatible, fail closed with zero fallback to the legacy allowlist.
+- Harden capability manifest parsing with bounded reads (`fh.read(_MAX_CAPABILITIES_BYTES + 1)`), `RecursionError` handling, duplicate-key/non-finite rejection, strict integer/bool type checks, and symlink guards.
+- Strengthen runtime `verified_dedup_ready()` safety gates in `lifecycle_review.py` to also check `claimed`/`uncertain` `delivery_attempts`, `uncertain_sent`, active/corrupt leases, and overlapping active/quarantined `owner_delivery_reservations`.
+- Surface read-only `capability_negotiation` metadata in unified diagnostics without PII.
+- Pair with Astakos Follow-up Bridge `v0.1.0-rc.13` (CI pinned to immutable merged Bridge commit `8ceb4ee9911392049fd6ec299e2232d1c6891624`) and Astakos Memory Explorer `v1.0.0-rc.7` (Schema v3 unchanged, zero new dependencies, zero extra LLM calls).
+
 ## [0.2.0-rc.24] - 2027-01-01
 
 - Fix contextual short-reply resolution, scope `arrived` -> `in_progress` strictly to event-like categories (`outcome_checkin`, `appointment`, `commitment`) without altering `delivery` completion semantics, and flatten nested `event.{start_at,end_at}` timestamps ([PR #80](https://github.com/alexneverland/astakos-memory/pull/80)).
