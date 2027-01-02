@@ -30,7 +30,14 @@ from .text_norm import contains_secret
 
 EXPECTED_MEMORY_SCHEMA = SCHEMA_VERSION
 EXPECTED_BRIDGE_SCHEMA = 6
+BRIDGE_PLUGIN_NAME = "astakos-followup-bridge"
+BRIDGE_CAPABILITIES_FILENAME = "astakos_capabilities.json"
+CAPABILITY_CONTRACT_VERSION = 1
+VERIFIED_DEDUP_SAFETY_VERSION = 1
+_MAX_CAPABILITIES_BYTES = 65536
+_LEGACY_VERIFIED_DEDUP_BRIDGE_VERSIONS = frozenset({"0.1.0-rc.10", "0.1.0-rc.11", "0.1.0-rc.12"})
 _VALID_OWNER_LINK_CHANNELS = frozenset({"local", "desktop", "telegram", "whatsapp"})
+_YAML_NAME_RE = re.compile(r'^\s*name\s*:\s*["\']?([^"\'#\r\n]+)["\']?\s*(?:#.*)?$', re.MULTILINE)
 _YAML_VERSION_RE = re.compile(r'^\s*version\s*:\s*["\']?([^"\'#\r\n]+)["\']?\s*(?:#.*)?$', re.MULTILINE)
 _FALSE_STRINGS = frozenset({"false", "0", "no", "off"})
 _TRUE_STRINGS = frozenset({"true", "1", "yes", "on"})
@@ -52,12 +59,12 @@ def _parse_bool_flag(value: Any, default: bool) -> bool:
     return default
 
 
-def _read_yaml_version(path: Path) -> Optional[str]:
+def _read_yaml_scalar(path: Path, pattern: re.Pattern[str]) -> Optional[str]:
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
         return None
-    m = _YAML_VERSION_RE.search(text)
+    m = pattern.search(text)
     if not m:
         return None
     val = m.group(1).strip()
@@ -66,8 +73,31 @@ def _read_yaml_version(path: Path) -> Optional[str]:
     return val
 
 
+def _read_yaml_version(path: Path) -> Optional[str]:
+    return _read_yaml_scalar(path, _YAML_VERSION_RE)
+
+
+def _read_yaml_name(path: Path) -> Optional[str]:
+    return _read_yaml_scalar(path, _YAML_NAME_RE)
+
+
 def _read_package_manifest_version() -> Optional[str]:
     return _read_yaml_version(Path(__file__).resolve().parent / "plugin.yaml")
+
+
+def _parse_json_no_duplicates(raw: str) -> Any:
+    def _no_dups(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        obj: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError("duplicate_json_key")
+            obj[k] = v
+        return obj
+
+    def _bad_const(_token: str) -> Any:
+        raise ValueError("non_finite_json_constant")
+
+    return json.loads(raw, object_pairs_hook=_no_dups, parse_constant=_bad_const)
 
 
 def _read_installed_plugin_version(home: Path, plugin_name: str) -> Tuple[bool, Optional[str], str]:
@@ -76,6 +106,212 @@ def _read_installed_plugin_version(home: Path, plugin_name: str) -> Tuple[bool, 
     if p is None:
         return (False, None, "missing" if missing else "unsafe_path")
     return (True, _read_yaml_version(p), "present")
+
+
+def inspect_bridge_capabilities(home: Path) -> Dict[str, Any]:
+    """Validate Bridge ``astakos_capabilities.json`` with bounded legacy fallback.
+
+    Fail closed whenever the manifest exists (or its path is unsafe, symlinked,
+    oversized, malformed, or incompatible): NEVER fall back to the legacy version
+    allowlist when a capability manifest is present or unsafe.
+    """
+    manifest_path, manifest_missing = _safe_profile_file_status(
+        home, "plugins", BRIDGE_PLUGIN_NAME, "plugin.yaml",
+    )
+    if manifest_path is None:
+        if manifest_missing:
+            return {
+                "installed": False,
+                "compatible": None,
+                "source": "none",
+                "reason": "not_installed",
+                "contract_version": None,
+                "verified_dedup_safety_version": None,
+                "bridge_version": None,
+            }
+        return {
+            "installed": False,
+            "compatible": False,
+            "source": "none",
+            "reason": "unsafe_plugin_path",
+            "contract_version": None,
+            "verified_dedup_safety_version": None,
+            "bridge_version": None,
+        }
+
+    plugin_name = _read_yaml_name(manifest_path)
+    bridge_version = _read_yaml_version(manifest_path)
+    if plugin_name != BRIDGE_PLUGIN_NAME:
+        return {
+            "installed": True,
+            "compatible": False,
+            "source": "none",
+            "reason": "plugin_name_mismatch",
+            "contract_version": None,
+            "verified_dedup_safety_version": None,
+            "bridge_version": bridge_version,
+        }
+
+    # Check raw presence via lexists before safe-path check so broken symlinks never trigger legacy fallback.
+    raw_caps = home / "plugins" / BRIDGE_PLUGIN_NAME / BRIDGE_CAPABILITIES_FILENAME
+    caps_path, caps_missing = _safe_profile_file_status(
+        home, "plugins", BRIDGE_PLUGIN_NAME, BRIDGE_CAPABILITIES_FILENAME,
+    )
+    if caps_path is None:
+        if not caps_missing or os.path.lexists(raw_caps):
+            return {
+                "installed": True,
+                "compatible": False,
+                "source": "capability_manifest",
+                "reason": "unsafe_capability_path",
+                "contract_version": None,
+                "verified_dedup_safety_version": None,
+                "bridge_version": bridge_version,
+            }
+        # Genuinely absent: bounded legacy allowlist fallback only.
+        ok = bridge_version in _LEGACY_VERIFIED_DEDUP_BRIDGE_VERSIONS
+        return {
+            "installed": True,
+            "compatible": ok,
+            "source": "legacy_version_allowlist",
+            "reason": "legacy_allowlist" if ok else "unsupported_bridge_version",
+            "contract_version": None,
+            "verified_dedup_safety_version": None,
+            "bridge_version": bridge_version,
+        }
+
+    try:
+        raw_bytes = caps_path.read_bytes()
+    except OSError:
+        return {
+            "installed": True,
+            "compatible": False,
+            "source": "capability_manifest",
+            "reason": "capability_unreadable",
+            "contract_version": None,
+            "verified_dedup_safety_version": None,
+            "bridge_version": bridge_version,
+        }
+    if len(raw_bytes) > _MAX_CAPABILITIES_BYTES:
+        return {
+            "installed": True,
+            "compatible": False,
+            "source": "capability_manifest",
+            "reason": "capability_oversized",
+            "contract_version": None,
+            "verified_dedup_safety_version": None,
+            "bridge_version": bridge_version,
+        }
+    try:
+        payload = _parse_json_no_duplicates(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {
+            "installed": True,
+            "compatible": False,
+            "source": "capability_manifest",
+            "reason": "malformed_capability_manifest",
+            "contract_version": None,
+            "verified_dedup_safety_version": None,
+            "bridge_version": bridge_version,
+        }
+
+    if not isinstance(payload, Mapping):
+        return {
+            "installed": True,
+            "compatible": False,
+            "source": "capability_manifest",
+            "reason": "invalid_capability_payload",
+            "contract_version": None,
+            "verified_dedup_safety_version": None,
+            "bridge_version": bridge_version,
+        }
+
+    cv = payload.get("contract_version")
+    cv_out = cv if type(cv) is int else None
+    if type(cv) is not int or cv != CAPABILITY_CONTRACT_VERSION:
+        return {
+            "installed": True,
+            "compatible": False,
+            "source": "capability_manifest",
+            "reason": "unsupported_contract_version",
+            "contract_version": cv_out,
+            "verified_dedup_safety_version": None,
+            "bridge_version": bridge_version,
+        }
+    if payload.get("plugin") != BRIDGE_PLUGIN_NAME:
+        return {
+            "installed": True,
+            "compatible": False,
+            "source": "capability_manifest",
+            "reason": "capability_plugin_mismatch",
+            "contract_version": cv_out,
+            "verified_dedup_safety_version": None,
+            "bridge_version": bridge_version,
+        }
+
+    schema = payload.get("schema")
+    if (
+        not isinstance(schema, Mapping)
+        or type(schema.get("bridge_db")) is not int
+        or schema.get("bridge_db") != EXPECTED_BRIDGE_SCHEMA
+        or type(schema.get("memory_db")) is not int
+        or schema.get("memory_db") != EXPECTED_MEMORY_SCHEMA
+    ):
+        return {
+            "installed": True,
+            "compatible": False,
+            "source": "capability_manifest",
+            "reason": "incompatible_schema_contract",
+            "contract_version": cv_out,
+            "verified_dedup_safety_version": None,
+            "bridge_version": bridge_version,
+        }
+
+    caps = payload.get("capabilities")
+    vd = caps.get("verified_dedup_safety") if isinstance(caps, Mapping) else None
+    if not isinstance(vd, Mapping):
+        return {
+            "installed": True,
+            "compatible": False,
+            "source": "capability_manifest",
+            "reason": "missing_verified_dedup_safety",
+            "contract_version": cv_out,
+            "verified_dedup_safety_version": None,
+            "bridge_version": bridge_version,
+        }
+    vd_ver = vd.get("version")
+    vd_ver_out = vd_ver if type(vd_ver) is int else None
+    if type(vd_ver) is not int or vd_ver != VERIFIED_DEDUP_SAFETY_VERSION:
+        return {
+            "installed": True,
+            "compatible": False,
+            "source": "capability_manifest",
+            "reason": "unsupported_verified_dedup_safety_version",
+            "contract_version": cv_out,
+            "verified_dedup_safety_version": vd_ver_out,
+            "bridge_version": bridge_version,
+        }
+    for flag in ("suppression_enforcement", "final_send_fencing", "lineage_budget_preservation"):
+        if vd.get(flag) is not True:
+            return {
+                "installed": True,
+                "compatible": False,
+                "source": "capability_manifest",
+                "reason": f"disabled_{flag}",
+                "contract_version": cv_out,
+                "verified_dedup_safety_version": vd_ver_out,
+                "bridge_version": bridge_version,
+            }
+
+    return {
+        "installed": True,
+        "compatible": True,
+        "source": "capability_manifest",
+        "reason": "ok",
+        "contract_version": cv_out,
+        "verified_dedup_safety_version": vd_ver_out,
+        "bridge_version": bridge_version,
+    }
 
 
 def _read_hermes_version() -> Optional[str]:
@@ -454,6 +690,8 @@ def collect_unified_diagnostics(
 
     explorer_info = _read_explorer_info(explorer_dir)
     bridge_info = _inspect_bridge_db(home, bridge_installed=bridge_installed)
+    bridge_caps = inspect_bridge_capabilities(home)
+    bridge_info["capability_negotiation"] = bridge_caps
     cfg_health = _inspect_config_health(home, cfg)
 
     mem_md_path, mem_md_missing = _safe_profile_file_status(home, "memories", "MEMORY.md")

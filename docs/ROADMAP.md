@@ -40,11 +40,7 @@ Planned future enhancements (documented only, not yet implemented):
    an explicit, non-shell structured JSON receipt contract with action-level
    correlation and verification flags, without weakening existing shell-output
    safeguards.
-2. **Explicit capability-based compatibility negotiation**: replace repeated
-   hardcoded Bridge version allowlists in Memory (`_VERIFIED_DEDUP_BRIDGE_VERSIONS`)
-   and Explorer (`_SUPPORTED_BRIDGE_POLICY`) with an explicit, versioned
-   capability manifest/contract so compatible Bridge releases do not repeatedly
-   require lockstep allowlist updates while preserving fail-closed safety gates.
+2. **Explicit capability-based compatibility negotiation** *(implemented on feature branches across Bridge, Memory, and Explorer)*: Bridge publishes `astakos_capabilities.json` (`contract_version: 1`) with independently versioned `verified_dedup_safety` and `authoritative_policy_status` contracts. Memory and Explorer validate these contracts first (with strict fail-closed rejection and zero fallback when present/malformed/unsafe) and retain bounded legacy version allowlists solely for older Bridge releases lacking the manifest. Breaking changes to `contract_version`, schema versions, or capability versions legitimately require upgrading consumers.
 
 Separately scoped follow-up items remain open for dedicated design/review: (1) date-only `appointment → outcome_checkin` category transitions, and (2) Bridge `REVOKE`/`RESTORE` proposal reactivation (kept separate so existing revocation safety invariants are not weakened).
 
