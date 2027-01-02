@@ -30,7 +30,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: alexneverland/astakos-followup-bridge
-          ref: 3ed98c0f9938a7535eb35f0af505d87cb818c28e
+          ref: 8ceb4ee9911392049fd6ec299e2232d1c6891624
           path: paired-verified-bridge
           persist-credentials: false
 

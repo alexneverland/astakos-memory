@@ -28,12 +28,13 @@ release source distribution. Verify downloaded artifacts against the
 follow the [controlled lifecycle upgrade](#controlled-upgrade-from-memory-rc19)
 before copying files. Upgrade from rc.20 to rc.21 with lifecycle review paused.
 Keep flag_only through verification and follow the [paired upgrade and opt-in
-instructions](#controlled-opt-in-to-verified-automatic-deduplication). Upgrading from rc.21/rc.22/rc.23 to rc.24 preserves Schema v3 and existing
-records, enables `verified_auto` compatibility with Bridge `v0.1.0-rc.10`,
-`v0.1.0-rc.11`, and `v0.1.0-rc.12`, pairs with Explorer `v1.0.0-rc.6`, and
-keeps adaptive outcome check-in delays opt-in
-(`automatic_adaptive_outcome_checkin: false` by default) in Bridge
-`v0.1.0-rc.11`/`v0.1.0-rc.12`.
+instructions](#controlled-opt-in-to-verified-automatic-deduplication). Upgrading from rc.21–rc.24 to `v0.2.0-rc.25` preserves Schema v3 and existing
+records, enables capability-based `verified_auto` compatibility with Bridge
+`v0.1.0-rc.13` and future compatible releases via `astakos_capabilities.json`
+(retaining the bounded legacy allowlist for Bridge `v0.1.0-rc.10`–`rc.12`),
+pairs with Explorer `v1.0.0-rc.7`, and keeps adaptive outcome check-in delays
+opt-in (`automatic_adaptive_outcome_checkin: false` by default) in Bridge
+`v0.1.0-rc.11`+.
 
 ### Safe deployment sequence for already-confirmed commitments (Bridge `rc.12`)
 
@@ -58,7 +59,8 @@ explicit owner approval before any production change):
 
 ### Capability-based Bridge compatibility (`astakos_capabilities.json`)
 
-Starting with the capability-negotiation releases, Astakos Memory validates
+Starting with Memory `v0.2.0-rc.25`, Bridge `v0.1.0-rc.13`, and Explorer
+`v1.0.0-rc.7`, Astakos Memory validates
 Bridge's sibling `astakos_capabilities.json` (`contract_version: 1`,
 `verified_dedup_safety.version: 1`, `schema.bridge_db: 6`, `schema.memory_db: 3`)
 rather than requiring hardcoded Bridge release-version updates. Existing Bridge
