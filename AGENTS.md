@@ -114,3 +114,9 @@ Rules when editing tests:
   1. Update version in `pyproject.toml` and `astakos_memory/plugin.yaml`, plus `CHANGELOG.md` and README badge. Keep runtime dependency bounds consistent between the manifest and pyproject.
   2. Run full test suite + privacy/secret grep checks (ensure zero `.db`, `.onnx`, `.env`, or local path artifacts).
   3. Verify clean install into an isolated temporary `$HERMES_HOME` via `scripts/install_plugin.py --dry-run`.
+
+## 8. Bridge Capability-Based Compatibility Negotiation
+
+- `astakos_memory/diagnostics.py:inspect_bridge_capabilities()` validates `$HERMES_HOME/plugins/astakos-followup-bridge/astakos_capabilities.json` (`contract_version: 1`, `verified_dedup_safety.version: 1`, `schema.bridge_db: 6`, `schema.memory_db: 3`, exact `int`/`bool` types, duplicate-key rejection, symlink/size safety).
+- When `astakos_capabilities.json` exists or its path is unsafe, NEVER fall back to `_LEGACY_VERIFIED_DEDUP_BRIDGE_VERSIONS` (`0.1.0-rc.10`–`rc.12`); fail closed instead. Legacy allowlist applies strictly when the capability manifest is genuinely absent.
+- `BridgeLifecycleReader.verified_dedup_ready()` still enforces every runtime safety check (read-only SQLite, schema v6, `claimed`/`uncertain` delivery attempts, `uncertain_sent`, active/corrupt delivery leases, and active/quarantined `owner_delivery_reservations`) regardless of capability declarations.

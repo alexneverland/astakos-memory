@@ -289,39 +289,119 @@ class BridgeLifecycleReader:
             by_fact[fact_id] = _derive_bridge_fact_summary(cand, fu)
         return BridgeSnapshot(available=True, reason="ok", by_fact_id=by_fact)
 
-    _VERIFIED_DEDUP_BRIDGE_VERSIONS = frozenset({"0.1.0-rc.10", "0.1.0-rc.11", "0.1.0-rc.12"})
+    def verified_dedup_ready(
+        self,
+        ctx: AccessContext,
+        fact_ids: Sequence[str],
+        *,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Validate Bridge capability contract and enforce all runtime delivery safety checks."""
+        from .diagnostics import inspect_bridge_capabilities
+        from .recovery import parse_iso_utc
 
-    def verified_dedup_ready(self, ctx: AccessContext, fact_ids: Sequence[str]) -> bool:
-        """Require the final-send fence and defer when a related delivery is claimed."""
-        from .diagnostics import _read_installed_plugin_version
-
-        installed, version, status = _read_installed_plugin_version(self.hermes_home, "astakos-followup-bridge")
-        if (installed and version not in self._VERIFIED_DEDUP_BRIDGE_VERSIONS) or status == "unsafe_path":
+        ids = [str(fid) for fid in fact_ids if str(fid).strip()]
+        if not ids:
+            return False
+        caps = inspect_bridge_capabilities(self.hermes_home)
+        installed = bool(caps.get("installed"))
+        if caps.get("compatible") is False:
             return False
         path, missing = _safe_profile_file_status(
             self.hermes_home, "plugin-data", "astakos-followup-bridge", "bridge.db",
         )
         if path is None:
             return missing and not installed
-        if not installed:
+        if not installed or caps.get("compatible") is not True:
             return False
-        placeholders = ",".join("?" for _ in fact_ids)
+
+        now_utc = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+        placeholders = ",".join("?" for _ in ids)
+        link_clause = (
+            f"(f.bound_fact_id IN ({placeholders}) OR f.root_fact_id IN ({placeholders}) OR EXISTS ("
+            f"SELECT 1 FROM followup_fact_links l WHERE l.followup_id = f.id AND l.fact_id IN ({placeholders})))"
+        )
+        id_params = (*ids, *ids, *ids)
         try:
             with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=self.timeout_s)) as conn:
+                conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA query_only=ON")
                 conn.execute("PRAGMA trusted_schema=OFF")
                 conn.execute("BEGIN")
-                schema = conn.execute("SELECT value FROM cursor_meta WHERE key = 'schema_version'").fetchone()
-                if schema is None or str(schema[0]) != str(EXPECTED_BRIDGE_SCHEMA):
-                    return False
-                claimed = conn.execute(
-                    "SELECT 1 FROM delivery_attempts a JOIN followups f ON f.id = a.followup_id "
-                    "WHERE f.profile_id = ? AND f.owner_user_id = ? AND a.status = 'claimed' AND "
-                    f"(f.bound_fact_id IN ({placeholders}) OR f.root_fact_id IN ({placeholders}) OR EXISTS ("
-                    f"SELECT 1 FROM followup_fact_links l WHERE l.followup_id = f.id AND l.fact_id IN ({placeholders}))) LIMIT 1",
-                    (ctx.profile_id, ctx.user_id, *fact_ids, *fact_ids, *fact_ids),
-                ).fetchone()
-                return claimed is None
+                try:
+                    schema = conn.execute("SELECT value FROM cursor_meta WHERE key = 'schema_version'").fetchone()
+                    if schema is None or str(schema[0]) != str(EXPECTED_BRIDGE_SCHEMA):
+                        return False
+
+                    # Block on both active ('claimed') and ambiguous ('uncertain') delivery attempts.
+                    blocked_attempt = conn.execute(
+                        "SELECT 1 FROM delivery_attempts a JOIN followups f ON f.id = a.followup_id "
+                        "WHERE f.profile_id = ? AND f.owner_user_id = ? "
+                        "AND a.status IN ('claimed', 'uncertain') AND "
+                        f"{link_clause} LIMIT 1",
+                        (ctx.profile_id, ctx.user_id, *id_params),
+                    ).fetchone()
+                    if blocked_attempt is not None:
+                        return False
+
+                    # Require schema-v6 lease/status columns and block on uncertain_sent or active leases.
+                    fu_cols = {
+                        str(r[1]) for r in conn.execute("PRAGMA table_info(followups)").fetchall()
+                    }
+                    if not {"id", "status", "lease_owner", "lease_until_utc"}.issubset(fu_cols):
+                        return False
+                    related_rows = conn.execute(
+                        f"SELECT f.id, f.status, f.lease_owner, f.lease_until_utc FROM followups f "
+                        f"WHERE f.profile_id = ? AND f.owner_user_id = ? AND {link_clause}",
+                        (ctx.profile_id, ctx.user_id, *id_params),
+                    ).fetchall()
+                    related_ids: Set[str] = set()
+                    for row in related_rows:
+                        related_ids.add(str(row["id"]))
+                        if str(row["status"] or "").strip().lower() == "uncertain_sent":
+                            return False
+                        lease_owner = str(row["lease_owner"] or "").strip()
+                        lease_until = str(row["lease_until_utc"] or "").strip()
+                        if lease_owner or lease_until:
+                            parsed_until = parse_iso_utc(lease_until) if lease_until else None
+                            if parsed_until is None or parsed_until > now_utc:
+                                return False
+
+                    # Check owner delivery reservations (active lease or quarantined) overlapping related follow-ups.
+                    if related_ids:
+                        has_res = conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'owner_delivery_reservations'"
+                        ).fetchone()
+                        if has_res is not None:
+                            res_rows = conn.execute(
+                                "SELECT status, lease_until_utc, followup_ids_json "
+                                "FROM owner_delivery_reservations "
+                                "WHERE profile_id = ? AND owner_user_id = ? "
+                                "AND status IN ('active', 'quarantined')",
+                                (ctx.profile_id, ctx.user_id),
+                            ).fetchall()
+                            for rr in res_rows:
+                                rstatus = str(rr["status"] or "").strip().lower()
+                                r_active = rstatus == "quarantined"
+                                if not r_active:
+                                    r_until = parse_iso_utc(str(rr["lease_until_utc"] or "").strip())
+                                    r_active = r_until is None or r_until > now_utc
+                                if not r_active:
+                                    continue
+                                try:
+                                    r_ids = json.loads(str(rr["followup_ids_json"] or ""))
+                                except (ValueError, TypeError):
+                                    return False
+                                if not isinstance(r_ids, list):
+                                    return False
+                                if related_ids.intersection(str(x) for x in r_ids):
+                                    return False
+                    return True
+                finally:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
         except sqlite3.Error:
             return False
 
@@ -1854,7 +1934,7 @@ class LifecycleReviewer:
             winner, loser = (pair.fact_a, pair.fact_b) if pair.origin_a else (pair.fact_b, pair.fact_a)
             origin = pair.origin_a or pair.origin_b
             ids = [winner["id"], loser["id"], origin["id"]]
-            if not self.bridge_reader.verified_dedup_ready(ctx, ids):
+            if not self.bridge_reader.verified_dedup_ready(ctx, ids, now=now):
                 continue
             outcome = self.store.supersede_duplicate_followup(
                 winner["id"], winner["revision"], loser["id"], loser["revision"],

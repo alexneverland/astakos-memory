@@ -56,6 +56,19 @@ explicit owner approval before any production change):
 4. Resume the Bridge cron job so its first `rc.12` tick closes the follow-up
    cleanly as `confirmed_completion` with zero notification.
 
+### Capability-based Bridge compatibility (`astakos_capabilities.json`)
+
+Starting with the capability-negotiation releases, Astakos Memory validates
+Bridge's sibling `astakos_capabilities.json` (`contract_version: 1`,
+`verified_dedup_safety.version: 1`, `schema.bridge_db: 6`, `schema.memory_db: 3`)
+rather than requiring hardcoded Bridge release-version updates. Existing Bridge
+`v0.1.0-rc.10`–`rc.12` installs without `astakos_capabilities.json` continue to
+work through the bounded legacy allowlist. A malformed, symlinked, or
+incompatible capability manifest fails closed without falling back to the legacy
+allowlist, and all runtime delivery/lease/reservation safety checks remain
+mandatory. A future breaking capability version bump requires upgrading Memory
+and Explorer together.
+
 ```bash
 # Preview changes without writing anything:
 python scripts/install_plugin.py --hermes-home ~/.hermes --dry-run

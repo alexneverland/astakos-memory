@@ -279,6 +279,9 @@ class TestLifecycleIntegration(unittest.TestCase):
         manifest = self.home / "plugins" / "astakos-followup-bridge" / "plugin.yaml"
         manifest.parent.mkdir(parents=True)
         copy2(bridge_src / "plugin.yaml", manifest)
+        caps_src = bridge_src / "astakos_capabilities.json"
+        if caps_src.is_file():
+            copy2(caps_src, manifest.parent / "astakos_capabilities.json")
         bridge_db = self.home / "plugin-data" / "astakos-followup-bridge" / "bridge.db"
         bridge_db.parent.mkdir(parents=True)
         bridge = Companion.load(self.home, {
@@ -323,14 +326,31 @@ class TestLifecycleIntegration(unittest.TestCase):
             # One prior independent delivery is quarantined pending receipt verification.
             with bstore._conn:
                 bstore._conn.execute("UPDATE followups SET status='uncertain_sent' WHERE id=?", (enrollments[1],))
-            # The older installed contract must leave all pairs flagged even with a cached yes.
+            # The older installed contract (no capability manifest) must leave all pairs flagged.
+            caps_dst = manifest.parent / "astakos_capabilities.json"
+            had_caps = caps_dst.is_file()
+            if had_caps:
+                caps_dst.unlink()
             manifest.write_text('name: astakos-followup-bridge\nversion: "0.1.0-rc.9"\n', encoding="utf-8")
             self.config({**MUTATING_SETTINGS, "dedup_resolution_mode": "verified_auto"})
             paired_pass(self._duplicate_verdict)
             self.assertIsNotNone(self.store._active_fact_by_id(pending, self.ctx, now=self.now))
 
+            # Even with a valid capability contract, quarantined uncertain_sent defers verified_auto.
             self.now += timedelta(hours=7)
             copy2(bridge_src / "plugin.yaml", manifest)
+            if had_caps:
+                copy2(bridge_src / "astakos_capabilities.json", caps_dst)
+                from astakos_memory.diagnostics import inspect_bridge_capabilities
+                self.assertEqual(inspect_bridge_capabilities(self.home)["source"], "capability_manifest")
+            paired_pass(lambda *_: self.fail("cached result must not call a model"))
+            self.assertIsNotNone(self.store._active_fact_by_id(pending, self.ctx, now=self.now))
+            self.assertEqual(bstore.get_followup(enrollments[1], ctx=bctx)["status"], "uncertain_sent")
+
+            # Once the quarantined delivery is resolved (no longer uncertain_sent), verified_auto proceeds.
+            self.now += timedelta(hours=7)
+            with bstore._conn:
+                bstore._conn.execute("UPDATE followups SET status='active' WHERE id=?", (enrollments[1],))
             paired_pass(lambda *_: self.fail("cached result must not call a model"))
             self.assertIsNone(self.store._active_fact_by_id(pending, self.ctx, now=self.now))
             current = self.store._active_fact_by_id(winner, self.ctx, now=self.now)
@@ -340,7 +360,6 @@ class TestLifecycleIntegration(unittest.TestCase):
             for item in enrollments:
                 reconciler.reconcile_followup(item, ctx=bctx, now=self.now)
                 self.assertEqual(bstore.get_followup(item, ctx=bctx)["sends_count"], 1)
-            self.assertEqual(bstore.get_followup(enrollments[1], ctx=bctx)["status"], "uncertain_sent")
             self.assertEqual(runner.run_shadow(ctx=bctx, now=self.now).would_send_followup_ids, ())
             self.assertEqual(bstore._conn.execute(
                 "SELECT COUNT(*) FROM delivery_attempts WHERE status='sent'",
@@ -363,7 +382,8 @@ class TestLifecycleIntegration(unittest.TestCase):
             conn.execute("INSERT INTO cursor_meta VALUES ('schema_version', '6')")
             conn.execute(
                 "CREATE TABLE followups (id TEXT PRIMARY KEY, profile_id TEXT, owner_user_id TEXT, "
-                "bound_fact_id TEXT, root_fact_id TEXT)"
+                "bound_fact_id TEXT, root_fact_id TEXT, status TEXT DEFAULT 'active', "
+                "lease_owner TEXT DEFAULT '', lease_until_utc TEXT DEFAULT '')"
             )
             conn.execute(
                 "CREATE TABLE delivery_attempts (attempt_id TEXT PRIMARY KEY, followup_id TEXT, status TEXT)"
@@ -387,7 +407,7 @@ class TestLifecycleIntegration(unittest.TestCase):
         manifest.write_text('name: astakos-followup-bridge\nversion: "0.1.0-rc.12"\n', encoding="utf-8")
         with closing(sqlite3.connect(bridge_db)) as conn, conn:
             conn.execute(
-                "INSERT INTO followups VALUES ('fu-1', ?, ?, 'f-1', 'f-1')",
+                "INSERT INTO followups VALUES ('fu-1', ?, ?, 'f-1', 'f-1', 'active', '', '')",
                 (self.ctx.profile_id, self.ctx.user_id),
             )
             conn.execute("INSERT INTO delivery_attempts VALUES ('att-1', 'fu-1', 'claimed')")
