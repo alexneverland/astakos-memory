@@ -181,7 +181,8 @@ def inspect_bridge_capabilities(home: Path) -> Dict[str, Any]:
         }
 
     try:
-        raw_bytes = caps_path.read_bytes()
+        with caps_path.open("rb") as fh:
+            raw_bytes = fh.read(_MAX_CAPABILITIES_BYTES + 1)
     except OSError:
         return {
             "installed": True,
@@ -204,7 +205,7 @@ def inspect_bridge_capabilities(home: Path) -> Dict[str, Any]:
         }
     try:
         payload = _parse_json_no_duplicates(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return {
             "installed": True,
             "compatible": False,

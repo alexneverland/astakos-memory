@@ -155,17 +155,20 @@ class TestBridgeCapabilityNegotiation(unittest.TestCase):
                 self.assertEqual(info["source"], "capability_manifest")
                 self.assertFalse(self.reader.verified_dedup_ready(self.ctx, ("f-1",), now=self.now))
 
-        for label, raw in [
-            ("invalid_json", "{not-json"),
-            ("duplicate_keys", '{"contract_version": 1, "contract_version": 1}'),
-            ("oversized", " " * 66000),
-            ("nan_const", '{"contract_version": NaN}'),
+        for label, raw, expected_reasons in [
+            ("invalid_json", "{not-json", {"malformed_capability_manifest"}),
+            ("duplicate_keys", '{"contract_version": 1, "contract_version": 1}', {"malformed_capability_manifest"}),
+            ("oversized", " " * 66000, {"capability_oversized"}),
+            ("nan_const", '{"contract_version": NaN}', {"malformed_capability_manifest"}),
+            ("deeply_nested_dict", ('{"a":' * 10000) + "1" + ("}" * 10000), {"malformed_capability_manifest"}),
+            ("deeply_nested_list", ("[" * 10000) + ("]" * 10000), {"malformed_capability_manifest", "invalid_capability_payload"}),
         ]:
             with self.subTest(raw_case=label):
                 self._write_plugin("0.1.0-rc.12", raw_caps=raw)
                 info = inspect_bridge_capabilities(self.home)
                 self.assertFalse(info["compatible"], f"{label} bypassed validation: {info}")
                 self.assertEqual(info["source"], "capability_manifest")
+                self.assertIn(info["reason"], expected_reasons, f"{label}: {info}")
                 self.assertFalse(self.reader.verified_dedup_ready(self.ctx, ("f-1",), now=self.now))
 
     def test_symlinked_capabilities_manifest_fails_closed(self):
